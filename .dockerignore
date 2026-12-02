@@ -97,6 +97,7 @@ database/
 !database/migrations/061_dusk_retirement_receipts.sql
 !database/migrations/062_dusk_browser_preview_origins.sql
 !database/migrations/063_dusk_portfolio_evidence_integrity.sql
+!database/migrations/064_dusk_concentration_ramps.sql
 !database/dusk-migrations.txt
 
 # Other language artifacts

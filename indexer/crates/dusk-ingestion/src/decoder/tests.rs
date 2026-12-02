@@ -1309,3 +1309,217 @@ fn accrued_interest_candidate_events_and_operator_claims_decode_losslessly() {
     assert_eq!(decoded["sealed"], true);
     assert_eq!(decoded["bump"], "254");
 }
+
+const CONCENTRATION_RAMP_CANDIDATE_IDL: &[u8] = include_bytes!(
+    "../../../../../protocol/candidates/next-2026-12-02-concentration-ramp/idl/dusk.json"
+);
+const CONCENTRATION_RAMP_CANDIDATE_DELEGATE_IDL: &[u8] = include_bytes!(
+    "../../../../../protocol/candidates/next-2026-12-02-concentration-ramp/idl/leverage_delegate.json"
+);
+const CONCENTRATION_RAMP_CANDIDATE_MANIFEST: &str = include_str!(
+    "../../../../../protocol/candidates/next-2026-12-02-concentration-ramp/candidate.json"
+);
+const CONCENTRATION_RAMP_FIXTURE: &str = include_str!(
+    "../../../../../protocol/candidates/next-2026-12-02-concentration-ramp/fixtures/concentration-ramp-scheduled.json"
+);
+const CONCENTRATION_RAMP_DISCRIMINATOR: [u8; 8] = [103, 172, 251, 204, 20, 155, 96, 29];
+
+/// The candidate shares both program IDs, so its isolation is the identity: the
+/// Dusk registry and the identity stamped on every key come from the candidate,
+/// never from the active pin.
+fn concentration_ramp_decoder() -> PinnedIdlDecoder {
+    let manifest: Value = serde_json::from_str(CONCENTRATION_RAMP_CANDIDATE_MANIFEST).unwrap();
+    let mut decoder = decoder();
+    decoder.dusk =
+        ProgramRegistry::from_bytes(CONCENTRATION_RAMP_CANDIDATE_IDL, DUSK_PROGRAM_ID).unwrap();
+    decoder.dusk_identity = ProtocolIdentity::new(
+        "devnet",
+        DUSK_PROGRAM_ID,
+        manifest["programs"][0]["idl"]["canonicalSha256"]
+            .as_str()
+            .unwrap(),
+        manifest["revision"].as_str().unwrap(),
+    )
+    .unwrap();
+    decoder
+}
+
+fn concentration_ramp_wire() -> (Vec<u8>, Value) {
+    let fixture: Value = serde_json::from_str(CONCENTRATION_RAMP_FIXTURE).unwrap();
+    let hex = fixture["eventCpiHex"].as_str().unwrap();
+    assert_eq!(hex.len() % 2, 0);
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect();
+    (bytes, fixture["decoded"].clone())
+}
+
+#[test]
+fn concentration_ramp_candidate_adds_the_ramp_event_without_promoting_the_pin() {
+    let manifest: Value = serde_json::from_str(CONCENTRATION_RAMP_CANDIDATE_MANIFEST).unwrap();
+    assert_eq!(manifest["revision"], "next-2026-12-02-concentration-ramp");
+    assert_eq!(manifest["status"], "undeployed");
+    assert_eq!(manifest["marketLayoutVersion"], 22);
+    for (index, (name, program_id, bytes)) in [
+        ("dusk", DUSK_PROGRAM_ID, CONCENTRATION_RAMP_CANDIDATE_IDL),
+        (
+            "leverage_delegate",
+            LEVERAGE_DELEGATE_PROGRAM_ID,
+            CONCENTRATION_RAMP_CANDIDATE_DELEGATE_IDL,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = &manifest["programs"][index];
+        assert_eq!(program["name"], name);
+        assert_eq!(program["programId"], program_id);
+        assert_eq!(program["idl"]["sha256"], crate::sha256_hex(bytes));
+        let idl: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            program["idl"]["canonicalSha256"],
+            crate::sha256_hex(crate::canonical_json(&idl).as_bytes())
+        );
+    }
+    assert_ne!(
+        manifest["programs"][0]["idl"]["sha256"],
+        crate::DUSK_IDL_RAW_SHA256
+    );
+    assert_eq!(crate::PROTOCOL_REVISION, "mainnet-2026-11-19");
+
+    let decoder = concentration_ramp_decoder();
+    let events: BTreeSet<&str> = decoder
+        .event_names(PinnedProgram::Dusk)
+        .into_iter()
+        .collect();
+    let mut expected: BTreeSet<&str> = DUSK_EVENTS.into_iter().collect();
+    expected.insert("ConcentrationRampScheduled");
+    assert_eq!(events, expected);
+    assert_eq!(
+        anchor_discriminator("event", "ConcentrationRampScheduled"),
+        CONCENTRATION_RAMP_DISCRIMINATOR
+    );
+    assert_eq!(
+        decoder.dusk.events[&CONCENTRATION_RAMP_DISCRIMINATOR].name,
+        "ConcentrationRampScheduled"
+    );
+    assert_eq!(decoder.instruction_names(PinnedProgram::Dusk).len(), 76);
+    for (ordinal, name) in expected.iter().enumerate() {
+        let data = event_data(&decoder, name);
+        let decoded = decoder
+            .decode_event_cpi_instruction(
+                &context(),
+                DUSK_PROGRAM_ID,
+                vec![3, u16::try_from(ordinal).unwrap()],
+                0,
+                &data,
+            )
+            .unwrap();
+        assert_eq!(decoded.status, EventDecodeStatus::Decoded, "{name}");
+    }
+
+    // The delegate changes only in the Market types it references.
+    let delegate = ProgramRegistry::from_bytes(
+        CONCENTRATION_RAMP_CANDIDATE_DELEGATE_IDL,
+        LEVERAGE_DELEGATE_PROGRAM_ID,
+    )
+    .unwrap();
+    let delegate_events: BTreeSet<&str> = delegate
+        .events
+        .values()
+        .map(|event| event.name.as_str())
+        .collect();
+    assert_eq!(delegate_events, DELEGATE_EVENTS.into_iter().collect());
+    let delegate_instructions: BTreeSet<&str> = delegate
+        .instructions
+        .values()
+        .map(|instruction| instruction.name.as_str())
+        .collect();
+    assert_eq!(
+        delegate_instructions,
+        DELEGATE_INSTRUCTIONS.into_iter().collect()
+    );
+}
+
+#[test]
+fn concentration_ramp_event_decodes_losslessly_under_the_candidate_identity() {
+    let decoder = concentration_ramp_decoder();
+    let (data, expected) = concentration_ramp_wire();
+    let decoded = decoder
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![0, 4], 0, &data)
+        .unwrap();
+    assert_eq!(decoded.status, EventDecodeStatus::Decoded);
+    assert_eq!(
+        decoded.event_name.as_deref(),
+        Some("ConcentrationRampScheduled")
+    );
+    assert_eq!(decoded.transport, EventTransport::AnchorEventCpi);
+    assert_eq!(decoded.decoded_fields.as_ref(), Some(&expected));
+    let record = decoded.canonical_record();
+    assert_eq!(
+        record.protocol_revision,
+        "next-2026-12-02-concentration-ramp"
+    );
+    assert_ne!(record.idl_hash, crate::DUSK_IDL_SHA256);
+    assert_eq!(record.decoded_payload, Some(expected));
+    assert_eq!(record.instruction_path, vec![0, 4]);
+
+    // Every width survives: u64 beyond 2^53 and the full u16 range.
+    let mut wide = data[..16].to_vec();
+    for key in [[1; 32], [2; 32]] {
+        wide.extend_from_slice(Pubkey::new_from_array(key).as_ref());
+    }
+    for (peak, core, fade) in [(1_000_000_000_u64, 0_u16, 0_u16), (u64::MAX, 1, u16::MAX)] {
+        wide.extend_from_slice(&peak.to_le_bytes());
+        wide.extend_from_slice(&core.to_le_bytes());
+        wide.extend_from_slice(&fade.to_le_bytes());
+    }
+    wide.extend_from_slice(&9_007_199_254_740_993_u64.to_le_bytes());
+    wide.extend_from_slice(&u64::MAX.to_le_bytes());
+    let decoded = decoder
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![0, 4], 1, &wide)
+        .unwrap();
+    assert_eq!(
+        decoded.decoded_fields,
+        Some(json!({
+            "market": Pubkey::new_from_array([1; 32]).to_string(),
+            "proposal": Pubkey::new_from_array([2; 32]).to_string(),
+            "start": {"peak_amplification_nad": "1000000000", "core_half_width_bps": "0", "fade_width_bps": "0"},
+            "target": {"peak_amplification_nad": "18446744073709551615", "core_half_width_bps": "1", "fade_width_bps": "65535"},
+            "start_slot": "9007199254740993", "end_slot": "18446744073709551615"
+        }))
+    );
+
+    let truncated = decoder
+        .decode_event_cpi_instruction(
+            &context(),
+            DUSK_PROGRAM_ID,
+            vec![0, 4],
+            2,
+            &data[..data.len() - 1],
+        )
+        .unwrap();
+    assert_eq!(truncated.status, EventDecodeStatus::MalformedKnownPayload);
+    assert_eq!(truncated.raw_envelope, data[..data.len() - 1]);
+}
+
+/// Before activation the event is retained as raw bytes under the active
+/// identity, never decoded against an IDL that lacks it.
+#[test]
+fn the_active_pin_retains_ramp_events_without_decoding_them() {
+    let (data, _) = concentration_ramp_wire();
+    let decoded = decoder()
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![0, 4], 0, &data)
+        .unwrap();
+    assert_eq!(decoded.status, EventDecodeStatus::UnknownDiscriminator);
+    assert_eq!(decoded.event_name, None);
+    assert_eq!(
+        decoded.discriminator,
+        Some(CONCENTRATION_RAMP_DISCRIMINATOR)
+    );
+    assert_eq!(decoded.raw_event, data[8..]);
+    let record = decoded.canonical_record();
+    assert_eq!(record.protocol_revision, crate::PROTOCOL_REVISION);
+    assert_eq!(record.decoded_payload, None);
+}
