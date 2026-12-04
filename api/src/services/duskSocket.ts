@@ -11,6 +11,10 @@ import {
 } from './duskSnapshotStream';
 import { openDuskChangeFeed, DuskChangeSink } from './duskChangeStream';
 import {
+  DuskStreamCapacityError,
+  streamCapacityReporter,
+} from './duskStreamCapacity';
+import {
   allowsBrowserOrigin,
   browserOriginCallback,
   corsOrigins,
@@ -37,6 +41,8 @@ const sources: DuskSocketSources = {
   changes: openDuskChangeFeed,
 };
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_SOCKETS = 128;
+const MAX_SUBSCRIPTIONS = 512;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const validId = (value: unknown): value is string =>
@@ -65,12 +71,17 @@ export function createDuskSocketServer(
     },
   });
   let subscriptions = 0;
+  const refuseSocket = streamCapacityReporter('sockets', MAX_SOCKETS);
+  const refuseSubscription = streamCapacityReporter(
+    'socket-subscriptions',
+    MAX_SUBSCRIPTIONS,
+  );
   io.use((_socket, next) => {
-    next(
-      io.of('/').sockets.size >= 128
-        ? new Error('Stream capacity reached')
-        : undefined,
-    );
+    const connected = io.of('/').sockets.size;
+    if (connected < MAX_SOCKETS) return next();
+    refuseSocket(connected);
+    // Clients read this exact message as a capacity refusal.
+    next(new Error('Stream capacity reached'));
   });
   io.on('connection', (socket) => {
     const active = new Map<string, () => void>();
@@ -106,7 +117,8 @@ export function createDuskSocketServer(
           return;
         }
         const { id, channel } = request;
-        if (active.has(id) || active.size >= 16 || subscriptions >= 512) {
+        if (active.has(id) || active.size >= 16 || subscriptions >= MAX_SUBSCRIPTIONS) {
+          if (subscriptions >= MAX_SUBSCRIPTIONS) refuseSubscription(subscriptions);
           respond(false, 'subscription-capacity');
           return;
         }
@@ -163,10 +175,14 @@ export function createDuskSocketServer(
           subscriptions--;
           unsubscribe?.();
         };
-        const fail = () => {
+        // `stream-capacity` tells the client a pool is full, so it can poll;
+        // anything else is an outage it retries.
+        const fail = (
+          code: 'stream-unavailable' | 'stream-capacity' = 'stream-unavailable',
+        ) => {
           if (stopped) return;
           close();
-          socket.emit('dusk:error', { id, code: 'stream-unavailable' });
+          socket.emit('dusk:error', { id, code });
         };
         // One frame in flight; tolerate brief latency/bursts with a bounded FIFO.
         // Preserve sequence order, and force a full resync if a reader falls behind.
@@ -207,7 +223,7 @@ export function createDuskSocketServer(
           } else deliver({ event, data });
           return !stopped;
         };
-        const initialTimeout = setTimeout(fail, 25_000);
+        const initialTimeout = setTimeout(() => fail(), 25_000);
         initialTimeout.unref();
         active.set(id, close);
         subscriptions++;
@@ -217,10 +233,10 @@ export function createDuskSocketServer(
             const feed = feeds.changes({
               start() {},
               write: (frame) => send('dusk-change', frame),
-              close: fail,
+              close: () => fail(),
             });
             unsubscribe = feed.close;
-            void feed.ready.catch(fail);
+            void feed.ready.catch(() => fail());
           } else {
             const subscriber: Subscriber<SnapshotValue> = {
               snapshot(value) {
@@ -241,7 +257,7 @@ export function createDuskSocketServer(
                   },
                 );
               },
-              unavailable: fail,
+              unavailable: () => fail(),
             };
             unsubscribe =
               channel === 'payload'
@@ -256,8 +272,12 @@ export function createDuskSocketServer(
           }
           // Cached snapshots and producer errors may arrive synchronously.
           if (stopped) unsubscribe();
-        } catch {
-          fail();
+        } catch (error) {
+          fail(
+            error instanceof DuskStreamCapacityError
+              ? 'stream-capacity'
+              : 'stream-unavailable',
+          );
         }
       },
     );

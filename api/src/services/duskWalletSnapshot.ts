@@ -43,9 +43,65 @@ export async function completeBatch<T, R>(
   if (failed) throw failure;
   return results;
 }
+type CloseValuation =
+  | Awaited<ReturnType<typeof captureLeverageValuation>>
+  | {
+      status: 'unavailable';
+      address: string;
+      sourceSlot: number;
+      reason: 'close-rejected';
+    };
+/** Bounds memory when many wallets come and go; the oldest entries leave first. */
+const MAX_REUSED_CLOSE_VALUATIONS = 2048;
+/** The longest a close simulation may be reused. The webapp drops a quote at
+ * 15 seconds and a frame is dated to its oldest quote, so this leaves a capture
+ * and its delivery at least 7 seconds. */
+export const MAX_CLOSE_REUSE_MS = 8_000;
+export function closeReuseFromEnv(raw = process.env.DUSK_WALLET_CLOSE_REUSE_MS) {
+  const text = raw?.trim();
+  if (!text) return 5_000;
+  const value = Number(text);
+  if (!/^(0|[1-9][0-9]*)$/.test(text) || value > MAX_CLOSE_REUSE_MS)
+    throw new Error(
+      `DUSK_WALLET_CLOSE_REUSE_MS must be an integer from 0 to ${MAX_CLOSE_REUSE_MS}`,
+    );
+  return value;
+}
+/** Full-close simulations are the costliest part of a wallet capture: six RPC
+ * reads and a simulation per open position, every couple of seconds. A result
+ * is reused while the position account is byte-for-byte unchanged and the
+ * result is younger than `reuseMs`. Any change to the position, such as the
+ * owner adding margin, misses the cache and simulates again.
+ *
+ * Only the closeout quote and the close-rejected flag can lag the market by up
+ * to `reuseMs`. PnL, debt, equity and the liquidation trigger come from the
+ * oracle preview, which still runs on every capture. 0 turns reuse off. */
+export function createCloseValuationCache(reuseMs: number, now = Date.now) {
+  const entries = new Map<string, { value: CloseValuation; capturedAt: number }>();
+  return {
+    get(key: string): CloseValuation | undefined {
+      const entry = entries.get(key);
+      if (!entry) return undefined;
+      if (now() - entry.capturedAt < reuseMs) return entry.value;
+      entries.delete(key);
+      return undefined;
+    },
+    set(key: string, value: CloseValuation, capturedAt: number) {
+      if (reuseMs <= 0) return;
+      entries.delete(key);
+      entries.set(key, { value, capturedAt });
+      while (entries.size > MAX_REUSED_CLOSE_VALUATIONS)
+        entries.delete(entries.keys().next().value!);
+    },
+    get size() {
+      return entries.size;
+    },
+  };
+}
 export const walletCaptureDependencies = {
   accounts: captureOwnerAccounts,
   valuation: captureLeverageValuation,
+  closeValuations: createCloseValuationCache(closeReuseFromEnv()),
   oracle: captureOracleValuations,
   orders: readDuskOrders,
   borrowPositions: readStreamedBorrowPositions,
@@ -94,9 +150,15 @@ export async function captureWalletSnapshot(
   if (borrowPositions.positions.length && !previewPayer)
     throw new Error('A read-only preview payer must be configured');
   const [valuations, orders, oracleValuations, borrowValuations, lpPerformance] = await Promise.all([
-    completeBatch(open, async (row) => {
+    completeBatch(open, async (row): Promise<CloseValuation> => {
+      // The account bytes pin every field the final identity check compares.
+      const key = `${deployment.deploymentIdentitySha256}:${row.address}:${row.data}`;
+      const reused = deps.closeValuations.get(key);
+      if (reused) return reused;
+      const startedAt = Date.now();
+      let value: CloseValuation;
       try {
-        return await deps.valuation(
+        value = await deps.valuation(
           dusk,
           { owner, address: row.address },
           captureDeployment,
@@ -108,13 +170,19 @@ export async function captureWalletSnapshot(
           error.address !== row.address
         )
           throw error;
-        return {
+        value = {
           status: 'unavailable' as const,
           address: row.address,
           sourceSlot: error.sourceSlot,
           reason: 'close-rejected' as const,
         };
       }
+      deps.closeValuations.set(
+        key,
+        value,
+        'observedAt' in value ? value.observedAt : startedAt,
+      );
+      return value;
     }),
     deps.orders({
       dusk,
@@ -238,16 +306,22 @@ export async function captureWalletSnapshot(
     encode('entry'),
     encode('hlp'),
   ]);
+  // A frame is as old as its oldest part. Dating it to a reused close quote
+  // makes the frame expire no later than that quote does.
+  const valuedAt = Math.min(
+    observedAt,
+    ...valuations.flatMap((row) => ('observedAt' in row ? [row.observedAt] : [])),
+  );
   signal?.throwIfAborted();
-  if (Date.now() >= observedAt + 15_000)
+  if (Date.now() >= valuedAt + 15_000)
     throw new Error('Wallet capture expired');
   return {
     schemaVersion: 'dusk-wallet.v1' as const,
     owner,
     complete: true,
     revision: randomUUID(),
-    observedAt,
-    expiresAt: observedAt + 15_000,
+    observedAt: valuedAt,
+    expiresAt: valuedAt + 15_000,
     sourceSlot: Math.max(sourceSlot,...cashFlows.map(row=>row.sourceSlot),...lpPerformance.map(row=>row.sourceSlot)),
     verificationSlot: verified.sourceSlot,
     accounts,
