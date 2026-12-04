@@ -44,10 +44,22 @@ independent verification and user signing flow.
 This is atomic publication to consumers, not an atomic chain bank across
 positions, order kinds and simulations. Per-observation slots remain explicit.
 Exposure discovery rejects more than 10,000 accounts; wallet position and each
-order-kind discovery reject more than 500. Existing stream limits remain: 16
-active payload selections per API process, 128 total snapshot connections and
-bounded write backlogs. Capacity errors remain explicit, without silently
-truncating portfolios.
+order-kind discovery reject more than 500. Each connected wallet is its own
+payload topic, drawn from a wallet pool (`DUSK_WALLET_STREAM_CAPACITY`, default
+32) that is separate from the shared markets, statistics, trades and candles
+pool (`DUSK_SHARED_STREAM_CAPACITY`, default 32). Size the wallet pool to the RPC
+budget: every wallet topic captures owner accounts, oracle previews and close
+simulations about every two seconds. A full pool answers `stream-capacity`, logs
+`Dusk stream capacity reached` (alarm `StreamCapacityReached`) and never
+truncates a portfolio; the webapp then polls `/payload-snapshot`.
+
+A position's full-close simulation is reused for up to
+`DUSK_WALLET_CLOSE_REUSE_MS` (default 5000, 0 turns it off, at most 8000) while
+the position account is byte-for-byte unchanged in the same deployment. Only the
+closeout quote and the close-rejected flag can lag the market by that long; PnL,
+debt, equity and the liquidation trigger come from the oracle preview on every
+capture. A wallet frame and its payload envelope are dated to their oldest reused
+quote, so no quote outlives the webapp's 15-second freshness rule.
 
 ## Persistence and rollout
 
