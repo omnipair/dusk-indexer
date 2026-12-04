@@ -1,4 +1,5 @@
 import { projectBorrowController } from './duskBorrowController';
+import { projectConcentratedCurve, withRecenterFunding, withRecenterTime } from './duskConcentratedCurve';
 import { marketAccountLayout, marketLayoutVersion } from './duskProtocolSchema';
 import { projectOraclePolicy, oracleReportAccounts } from './duskOraclePolicy';
 /**
@@ -463,7 +464,9 @@ export async function marketPayload(
   const capacities = await currentMarketCapacities(snapshot,
     process.env.DUSK_PREVIEW_PAYER?.trim() || envelope.programUpgradeAuthority);
   const projected = await withProviderDisplayPrices(projectMarketSnapshot(snapshot,undefined,capacities),envelope.deploymentIdentitySha256);
-  const withHlp = await withHlpRates(projected,envelope.deploymentIdentitySha256);
+  const placed = withRecenterFunding(await withRecenterTime(projected,() => initializeRuntime().connection),
+    async () => ('programBinarySha256' in envelope ? envelope as DuskDeploymentEnvelope : deploymentEnvelope()));
+  const withHlp = await withHlpRates(placed,envelope.deploymentIdentitySha256);
   const { withTrancheRates } = await import('./duskTrancheRates');
   return withTrancheRates(withHlp,envelope.deploymentIdentitySha256);
 }
@@ -567,6 +570,7 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
     swapFeeBps: config.swapFeeBps,
     config,
     tranches: trancheProjection(marketAccount, sourceSlot),
+    concentratedCurve: marketKindFromConfig(config) === 'concentrated' ? projectConcentratedCurve(marketAccount, sourceSlot) : null,
     borrowController: preview === null ? null : projectBorrowController(marketAccount,sourceSlot),
     tranchePolicy: (() => {
       const policy = field<Record<string, unknown> | undefined>(marketAccount, 'tranchePolicy', 'tranche_policy');
