@@ -57,7 +57,10 @@ immediately, then applies its existing deployment/freshness/continuity validatio
 An acknowledgement proves delivery only, not validation or transaction execution.
 
 `dusk:unsubscribe` takes the id string. `dusk:error` carries `{id, code}` and ends
-that subscription. Disconnect releases all producers owned by that connection.
+that subscription. `code` is `stream-capacity` when the subscription's pool is
+full (clients fall back to polling the matching snapshot endpoint and retry the
+stream) and `stream-unavailable` for every other failure. A refused connection
+fails its handshake with the message `Stream capacity reached`. Disconnect releases all producers owned by that connection.
 Errors contain fixed codes, never raw database/RPC errors or credentials.
 
 Reconnect is owned by the webapp's existing exponential backoff controllers
@@ -70,8 +73,14 @@ wrong-selection, and incompatible-deployment frames.
 ## Bounds and checks
 
 - 128 sockets, 512 socket subscriptions total, 16 subscriptions per socket.
-- Existing snapshot hubs retain their 16-topic caps; identical selections share
-  a producer, including with compatibility SSE clients.
+- Topic pools per API process: wallet payloads `DUSK_WALLET_STREAM_CAPACITY`
+  (default 32), shared payloads `DUSK_SHARED_STREAM_CAPACITY` (default 32),
+  virtual books 16. Joining a running topic always succeeds; identical selections
+  share a producer, including with compatibility SSE clients.
+- Every refusal (sockets, subscriptions, topic pools, SSE streams, change feeds)
+  logs `Dusk stream capacity reached {pool, capacity, active, refused}` at most
+  once a minute per pool. The `StreamCapacityReached` CloudWatch alarm fires on
+  any such line in five minutes.
 - 60 subscribe/unsubscribe commands per socket per 10 seconds.
 - 16 KiB incoming packets; 2 MiB maximum outgoing frame.
 - One frame awaiting acknowledgement per subscription, plus at most 32 queued

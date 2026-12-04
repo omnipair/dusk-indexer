@@ -6,6 +6,10 @@ import {
 } from './duskDeploymentService';
 import { subscribeDuskReadChanges, DuskReadChange } from './duskChangeBus';
 import {
+  DuskStreamCapacityError,
+  streamCapacityReporter,
+} from './duskStreamCapacity';
+import {
   duskInvalidationListenerReady,
   startDuskInvalidationListener,
 } from './duskInvalidationService';
@@ -16,6 +20,8 @@ export const DUSK_CHANGE_STREAM_HEARTBEAT_MS = 2_000;
 export const DUSK_CHANGE_STREAM_BATCH_MS = 250;
 export const DUSK_CHANGE_STREAM_OBSERVATION_TIMEOUT_MS = 20_000;
 const active = new Set<() => void>();
+const MAX_CHANGE_FEEDS = 128;
+const refuseChangeFeed = streamCapacityReporter('change-feeds', MAX_CHANGE_FEEDS);
 /** A reader may sit one oversized frame behind, never an unbounded backlog. */
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
@@ -54,10 +60,10 @@ export function openDuskChangeFeed(
   sink: DuskChangeSink,
   deps: DuskChangeDependencies = dependencies,
 ) {
-  if (active.size >= 128)
-    throw Object.assign(new Error('Native change stream capacity reached'), {
-      status: 429,
-    });
+  if (active.size >= MAX_CHANGE_FEEDS) {
+    refuseChangeFeed(active.size);
+    throw new DuskStreamCapacityError('change-feeds', MAX_CHANGE_FEEDS);
+  }
   let closed = false,
     initialized = false,
     sending = false,
