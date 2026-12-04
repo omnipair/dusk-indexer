@@ -436,6 +436,33 @@ function trancheProjection(marketAccount: unknown, sourceSlot: number) {
   };
 }
 
+/** The market's ramp record, from the same bank as the rest of the payload.
+ * Since DUSK-002, `start` and `startSlot` are the shape applied so far and its
+ * schedule position, not the shape the ramp started from; the concentration
+ * ramp history keeps that. A ramp held back by a guard stays active after
+ * `endSlot`, so completion is `active`, not the clock. */
+function concentrationRampProjection(marketAccount: unknown, sourceSlot: number) {
+  const ramp = field(field(marketAccount, 'amm'), 'concentrationRamp', 'concentration_ramp');
+  if (!ramp || typeof ramp !== 'object') return null;
+  const active = field(ramp, 'active');
+  if (typeof active !== 'boolean') throw new Error('Invalid concentration ramp state');
+  const shape = (value: unknown) => ({
+    peakAmplificationNad: stringValue(field(value, 'peakAmplificationNad', 'peak_amplification_nad')),
+    coreHalfWidthBps: numberValue(field(value, 'coreHalfWidthBps', 'core_half_width_bps')),
+    fadeWidthBps: numberValue(field(value, 'fadeWidthBps', 'fade_width_bps')),
+  });
+  return {
+    schemaVersion: 'dusk-concentration-ramp.v1',
+    sourceSlot,
+    active,
+    start: shape(field(ramp, 'start')),
+    target: shape(field(ramp, 'target')),
+    startSlot: stringValue(field(ramp, 'startSlot', 'start_slot')),
+    endSlot: stringValue(field(ramp, 'endSlot', 'end_slot')),
+    lastAttemptSlot: stringValue(field(ramp, 'lastAttemptSlot', 'last_attempt_slot')),
+  };
+}
+
 /** Capacity previews belong to one captured market bank and share its cache
  * lifetime; a later snapshot quotes them again. */
 export async function currentMarketCapacities(snapshot: LiveMarketSimulationSnapshot, payer: string | null,
@@ -566,6 +593,7 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
     targetHlpLeverageBps: config.targetHlpLeverageBps,
     swapFeeBps: config.swapFeeBps,
     config,
+    concentrationRamp: concentrationRampProjection(marketAccount, sourceSlot),
     tranches: trancheProjection(marketAccount, sourceSlot),
     borrowController: preview === null ? null : projectBorrowController(marketAccount,sourceSlot),
     tranchePolicy: (() => {

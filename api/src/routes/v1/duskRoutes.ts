@@ -54,6 +54,7 @@ import { openDuskChangeStream } from '../../services/duskChangeStream';
 import { listPortfolioHistory, portfolioSampleSeconds } from '../../services/duskPortfolioSnapshots';
 import { listPortfolioAttribution } from '../../services/duskPortfolioAttribution';
 import { currentMarketOperator } from '../../services/duskOperator';
+import { concentrationRampMarket, listConcentrationRamps } from '../../services/duskConcentrationRamps';
 import { currentLiquidations } from '../../services/duskLiquidations';
 import { currentReferralPartner } from '../../services/duskReferralPartner';
 import { currentOwnerYield } from '../../services/duskOwnerYield';
@@ -380,6 +381,14 @@ router.get(
 /** Current operator/manager and single pending bundle, read by the indexer. */
 router.get('/markets/:market/operator', asyncRoute(async (req, res) => {
   res.set('Cache-Control', 'no-store').json(await currentMarketOperator(req.params.market));
+}));
+
+/** Concentration ramps scheduled for the market, newest first, from streamed
+ * ConcentrationRampScheduled events. Completion is the market payload's live
+ * `concentrationRamp.active`. */
+router.get('/markets/:market/concentration-ramps', asyncRoute(async (req, res) => {
+  const market = concentrationRampMarket(req.params.market);
+  res.set('Cache-Control', 'no-store').json(await withDeploymentRead(() => listConcentrationRamps(market)));
 }));
 
 router.get('/owners/:owner/portfolio-attribution',asyncRoute(async(req,res)=>{

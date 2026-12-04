@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "dusk-protocol-candidate.v1",
+  "status": "undeployed",
+  "revision": "next-2026-12-02-concentration-ramp",
+  "marketLayoutVersion": 22,
+  "source": {
+    "repository": "https://github.com/omnipair/dusk",
+    "branch": "feat/concentration-ramp-event",
+    "baseCommit": "aa196e3423fd5f46b00630a4f161d91f95ef7b3d",
+    "gitCommit": "79a1f43b794ab01cab1c1c839afd502286f8a76d",
+    "note": "IDLs are the SDK's generated idl_v2.json and idl_delegate.json at the draft branch head, copied byte for byte. The branch is unmerged; pin the merged main source and release bundle before activation."
+  },
+  "programs": [
+    {
+      "name": "dusk",
+      "programId": "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj",
+      "idl": {
+        "path": "idl/dusk.json",
+        "sha256": "337b005e265e680f1e28496b09d9fd60494d864bae1cd2b2d8cf4b35e579cce2",
+        "canonicalSha256": "80cba452136bfec5a088b1ce696a4d5333b04532c2e8db5e0ac4d3558db7ef00"
+      }
+    },
+    {
+      "name": "leverage_delegate",
+      "programId": "DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ",
+      "idl": {
+        "path": "idl/leverage_delegate.json",
+        "sha256": "681c203b06d9e6b7ac4e0b680eb0cb2e6ca576a424a08f24d25ffa4bc936d0ce",
+        "canonicalSha256": "d3b02d72be477d59975eb4c6d6f2668d90c70cc02dc0c3cad3a3d2d6c60ed6b6"
+      }
+    }
+  ],
+  "sdk": {
+    "package": "@omnipair/dusk-sdk",
+    "version": "3.0.4",
+    "published": false
+  },
+  "activation": "Requires the program PR to merge, a published SDK whose bundled IDLs match these canonical hashes, a verified program and delegate deployment, and active-pin promotion with a new revision and fresh cursors. Layout-19 observations keep their original identity; no observation is relabelled or migrated."
+}
