@@ -32,7 +32,8 @@ test('service parity, immutable images, network boundaries and isolated signer p
   const westSecrets = new RuntimeSecretsStack(app, 'WestSecrets', { ...common, env: westEnv, services: westSpecs });
   const browserOrigins = ['https://beta.omnipair.fi', 'https://dusk-webapp-git-feat-test-omnipair.vercel.app'];
   const hlpRecoveryMarket = 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795';
-  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, hlpRecoveryMarket }, primary: true });
+  const partnerOrigins = { 'https://partner.example': 16 };
+  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true });
   const indexer = new ServicesStack(app, 'Indexer', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: westSpecs, parity, config, primary: false });
   app.synth();
   const fleetTemplate = Template.fromStack(fleet);
@@ -53,6 +54,13 @@ test('service parity, immutable images, network boundaries and isolated signer p
   }
   assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, browserOrigins.join(','));
   assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, browserOrigins.join(','));
+  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'DUSK_PARTNER_ORIGINS').Value, 'https://partner.example=16');
+  for (const task of fleetTasks) {
+    const environment = task.Properties.ContainerDefinitions[0].Environment as any[];
+    const partners = environment.find(entry => entry.Name === 'DUSK_PARTNER_ORIGINS')?.Value;
+    const admitsBrowsers = environment.some(entry => entry.Name === 'CORS_ORIGIN');
+    assert.equal(partners, admitsBrowsers ? 'https://partner.example=16' : undefined, 'partner budgets travel with the browser allowlist');
+  }
   assert.ok(apiTask.Properties.ContainerDefinitions[0].Secrets.some((s:any)=>s.Name==='DUSK_VERCEL_WEBHOOK_SECRET'));
   for (const task of fleetTasks.filter(t=>t!==apiTask))
     assert.ok(!task.Properties.ContainerDefinitions[0].Secrets.some((s:any)=>s.Name==='DUSK_VERCEL_WEBHOOK_SECRET'),'callback authority belongs only to the API');
@@ -197,6 +205,16 @@ test('configuration rejects shared wallets, extra signers and mismatched geograp
     const invalid = copy(); invalid.browserOrigins = [origin];
     assert.throws(() => validateConfig(invalid), /exact HTTPS/);
   }
+  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi']) {
+    const invalid = copy(); invalid.partnerOrigins = { [origin]: 16 };
+    assert.throws(() => validateConfig(invalid), /Partner origins/);
+  }
+  for (const sockets of [0, 33, 1.5]) {
+    const invalid = copy(); invalid.partnerOrigins = { 'https://partner.example': sockets };
+    assert.throws(() => validateConfig(invalid), /Partner socket budgets/);
+  }
+  const partner = copy(); partner.partnerOrigins = { 'https://partner.example': 16 };
+  assert.doesNotThrow(() => validateConfig(partner));
 });
 
 test('hLP market configuration rejects URLs and malformed addresses', () => {

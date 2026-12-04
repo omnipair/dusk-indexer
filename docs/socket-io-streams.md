@@ -70,6 +70,13 @@ wrong-selection, and incompatible-deployment frames.
 ## Bounds and checks
 
 - 128 sockets, 512 socket subscriptions total, 16 subscriptions per socket.
+- Partner origins (`DUSK_PARTNER_ORIGINS`, e.g. `https://partner.example=16`)
+  are admitted like `CORS_ORIGIN` entries but hold at most their own number of
+  live sockets (default 16), and all partners together at most 32, so the
+  webapp always keeps 96 or more. A refused partner handshake gets the same
+  `Stream capacity reached` error. The budget keys on the browser-set Origin
+  header; a partner's own backend can send any Origin and is trusted by
+  agreement to run one relay subscriber, not one socket per user.
 - Existing snapshot hubs retain their 16-topic caps; identical selections share
   a producer, including with compatibility SSE clients.
 - 60 subscribe/unsubscribe commands per socket per 10 seconds.
