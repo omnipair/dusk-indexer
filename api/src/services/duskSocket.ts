@@ -14,6 +14,8 @@ import {
   allowsBrowserOrigin,
   browserOriginCallback,
   corsOrigins,
+  MAX_PARTNER_SOCKETS,
+  partnerOrigins,
 } from '../utils/corsOrigins';
 
 export interface DuskSocketSources {
@@ -50,8 +52,10 @@ export function createDuskSocketServer(
   http: HttpServer,
   feeds = sources,
   origin = process.env.CORS_ORIGIN || '*',
+  partnerConfig = process.env.DUSK_PARTNER_ORIGINS || '',
 ) {
-  const allowedOrigins = corsOrigins(origin);
+  const partners = partnerOrigins(partnerConfig);
+  const allowedOrigins = corsOrigins(origin, partners);
   const io = new Server(http, {
     path: '/socket.io',
     serveClient: false,
@@ -65,9 +69,26 @@ export function createDuskSocketServer(
     },
   });
   let subscriptions = 0;
-  io.use((_socket, next) => {
+  // A partner's end users can never crowd out the webapp: each partner origin
+  // has its own budget, and all partners together stay within theirs. Counting
+  // live sockets (not reservations) cannot leak when a handshake is abandoned.
+  const partnerFull = (origin: string, limit: number) => {
+    let own = 0,
+      all = 0;
+    for (const socket of io.of('/').sockets.values()) {
+      const peer = socket.handshake.headers.origin;
+      if (typeof peer !== 'string' || !partners.has(peer)) continue;
+      all++;
+      if (peer === origin) own++;
+    }
+    return own >= limit || all >= MAX_PARTNER_SOCKETS;
+  };
+  io.use((socket, next) => {
+    const origin = socket.handshake.headers.origin;
+    const limit = typeof origin === 'string' ? partners.get(origin) : undefined;
     next(
-      io.of('/').sockets.size >= 128
+      io.of('/').sockets.size >= 128 ||
+        (origin !== undefined && limit !== undefined && partnerFull(origin, limit))
         ? new Error('Stream capacity reached')
         : undefined,
     );

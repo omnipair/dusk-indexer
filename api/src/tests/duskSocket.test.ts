@@ -19,7 +19,12 @@ interface Packet {
   event: string;
   data: string;
 }
-async function harness(t: TestContext, acknowledge = true, origin = 'https://webapp.example') {
+async function harness(
+  t: TestContext,
+  acknowledge = true,
+  origin = 'https://webapp.example',
+  partners = '',
+) {
   let revision = 'r1',
     identity = 'a'.repeat(64),
     reads = 0;
@@ -57,6 +62,7 @@ async function harness(t: TestContext, acknowledge = true, origin = 'https://web
         }),
     },
     origin,
+    partners,
   );
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
@@ -283,6 +289,58 @@ test('websocket release preview can share the exact production origin allowlist'
   t.after(() => untrusted.disconnect());
   await next(untrusted, 'connect_error');
   assert.equal(h.server.of('/').sockets.size, 2);
+});
+
+async function refused(url: string, origin: string, t: TestContext) {
+  const socket = io(url, {
+    transports: ['websocket'],
+    reconnection: false,
+    extraHeaders: { Origin: origin },
+  });
+  t.after(() => socket.disconnect());
+  return (await next(socket, 'connect_error')) as Error;
+}
+async function settled(condition: () => boolean) {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for server');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test('a partner origin is admitted with its own socket budget and never crowds out the webapp', async (t) => {
+  const h = await harness(
+    t,
+    true,
+    'https://webapp.example',
+    'https://partner.example=2',
+  );
+  const first = await h.client('https://partner.example');
+  await h.client('https://partner.example');
+  const error = await refused(h.url, 'https://partner.example', t);
+  assert.equal(error.message, 'Stream capacity reached');
+  const webapp = await h.client();
+  assert.equal(webapp.connected, true);
+  assert.equal(h.server.of('/').sockets.size, 4);
+  first.disconnect();
+  await settled(() => h.server.of('/').sockets.size === 3);
+  const again = await h.client('https://partner.example');
+  assert.equal(again.connected, true);
+});
+
+test('all partner origins together stay within the shared partner budget', async (t) => {
+  const h = await harness(
+    t,
+    true,
+    'https://webapp.example',
+    'https://a.example=20,https://b.example=20',
+  );
+  for (let i = 0; i < 20; i++) await h.client('https://a.example');
+  for (let i = 0; i < 12; i++) await h.client('https://b.example');
+  const error = await refused(h.url, 'https://b.example', t);
+  assert.equal(error.message, 'Stream capacity reached');
+  const webapp = await h.client();
+  assert.equal(webapp.connected, true);
 });
 
 test('brief acknowledgement latency queues frames in sequence instead of dropping the subscription', async (t) => {
