@@ -160,6 +160,10 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
         }
       };
     },
+    /** Whether subscribing would join a live topic instead of starting one. */
+    has(selection: S) {
+      return topics.has(keyFor(selection));
+    },
     get size() {
       return topics.size;
     },

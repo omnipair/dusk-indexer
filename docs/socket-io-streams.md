@@ -77,6 +77,14 @@ wrong-selection, and incompatible-deployment frames.
   `Stream capacity reached` error. The budget keys on the browser-set Origin
   header; a partner's own backend can send any Origin and is trusted by
   agreement to run one relay subscriber, not one socket per user.
+- Each shared hub (payload, virtual book) runs at most 16 topics, one per
+  distinct selection. A partner subscription may start a new topic only while
+  fewer than 8 are live; otherwise it is refused with `subscription-capacity`.
+  Joining a topic that is already live adds no producer and is always allowed.
+  The webapp therefore always keeps at least 8 topics per hub.
+- The legacy SSE streams (`/payloads`, `/virtual-book/:market/stream`,
+  `/changes`) share the same hubs without this budget, so they answer partner
+  origins with HTTP 403; partners use Socket.IO.
 - Existing snapshot hubs retain their 16-topic caps; identical selections share
   a producer, including with compatibility SSE clients.
 - 60 subscribe/unsubscribe commands per socket per 10 seconds.

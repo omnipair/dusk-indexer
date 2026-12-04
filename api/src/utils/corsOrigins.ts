@@ -1,9 +1,33 @@
+import type { NextFunction, Request, Response } from 'express';
 import { allowsPreviewOrigin } from '../services/duskPreviewOrigins';
 
 /** Live sockets all partner origins may hold together, per API process. The
  * rest of the socket pool stays reserved for the webapp's own origins. */
 export const MAX_PARTNER_SOCKETS = 32;
 const DEFAULT_PARTNER_SOCKETS = 16;
+
+/** Each shared stream hub (payload, virtual book) runs at most 16 topics. A
+ * partner subscription may start a new topic only while fewer than this many
+ * are live, so the webapp always keeps the rest. Joining a live topic adds no
+ * producer and is always allowed. */
+export const PARTNER_TOPIC_CEILING = 8;
+
+/** The legacy SSE streams draw on the same shared hubs without any partner
+ * budget, so partner browsers are sent to Socket.IO, where it is enforced. */
+export function refusePartnerStreams(
+  partners: ReadonlyMap<string, number> = partnerOrigins(),
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && partners.has(origin)) {
+      res
+        .status(403)
+        .json({ success: false, error: 'Partner origins use the Socket.IO streams' });
+      return;
+    }
+    next();
+  };
+}
 
 /** Third-party browser apps, as `https://app.example=16,https://other.example`.
  * Each is admitted like a CORS_ORIGIN entry, with its own live-socket budget
