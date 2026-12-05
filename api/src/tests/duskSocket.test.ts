@@ -343,46 +343,55 @@ test('all partner origins together stay within the shared partner budget', async
   assert.equal(webapp.connected, true);
 });
 
-test('partners may start stream topics only while the webapp keeps its reserve, and may always join live ones', async (t) => {
+test('partners may start at most their own topic budget per hub, and may always join live ones', async (t) => {
   const h = await harness(t, true, 'https://webapp.example', 'https://partner.example=4');
   const partner = await h.client('https://partner.example');
-  const candles = (side: string, resolutionSeconds: string) => ({
-    kind: 'candles', market, side, resolutionSeconds,
-  });
-  // Below the ceiling a partner can start a topic of its own.
-  assert.deepEqual(await subscribe(partner, 'own', 'payload', candles('quote', '86400')), { ok: true });
-  // The webapp fills the hub up to the partner ceiling.
-  const webappTopics = [
-    ['base', '60'], ['base', '300'], ['base', '900'], ['base', '3600'],
-    ['base', '14400'], ['base', '86400'], ['quote', '60'],
-  ];
-  for (const [i, [side, resolution]] of webappTopics.entries())
-    assert.deepEqual(await subscribe(h.socket, `w${i}`, 'payload', candles(side, resolution)), { ok: true });
-  assert.equal(h.payload.size, 8);
-  // A new partner topic would eat into the webapp reserve.
+  const candles = ['base', 'quote'].flatMap((side) =>
+    ['60', '300', '900', '3600', '14400', '86400'].map((resolutionSeconds) => ({
+      kind: 'candles', market, side, resolutionSeconds,
+    })));
+  // The webapp runs more topics than the partner budget leaves free.
+  for (const [i, selection] of candles.slice(0, 10).entries())
+    assert.deepEqual(await subscribe(h.socket, `w${i}`, 'payload', selection), { ok: true });
+  // A partner still starts topics of its own, up to its budget.
+  const own = [candles[10], candles[11], { kind: 'markets' }, { kind: 'statistics', range: '24h' }];
+  for (const [i, selection] of own.entries())
+    assert.deepEqual(await subscribe(partner, `p${i}`, 'payload', selection), { ok: true });
+  assert.equal(h.payload.size, 14);
+  assert.equal(h.payload.partnerOnly(), 4);
+  const trades = { kind: 'trades', market };
   assert.deepEqual(
-    await subscribe(partner, 'new', 'payload', candles('quote', '300')),
+    await subscribe(partner, 'over', 'payload', trades),
     { ok: false, code: 'subscription-capacity' },
   );
-  // Joining a live topic adds no producer and stays allowed.
-  assert.deepEqual(await subscribe(partner, 'join', 'payload', candles('base', '900')), { ok: true });
-  // The webapp itself keeps starting topics above the partner ceiling.
-  assert.deepEqual(await subscribe(h.socket, 'w-more', 'payload', candles('quote', '900')), { ok: true });
-  assert.equal(h.payload.size, 9);
-  // The same reserve guards the virtual-book hub.
-  const books = [5, 10, 25, 50, 100].flatMap((groupingBps) =>
-    [12, 24].map((levels) => ({ market, groupingBps, levels })));
-  for (const [i, book] of books.slice(0, 8).entries())
-    assert.deepEqual(await subscribe(h.socket, `b${i}`, 'virtual-book', book), { ok: true });
-  assert.equal(h.book.size, 8);
+  // Joining a live topic adds no producer and stays allowed at the budget.
+  assert.deepEqual(await subscribe(partner, 'join', 'payload', candles[0]), { ok: true });
+  assert.equal(h.payload.partnerOnly(), 4);
+  // Once the webapp also watches a partner topic, it no longer counts.
+  assert.deepEqual(await subscribe(h.socket, 'w-shared', 'payload', candles[10]), { ok: true });
+  assert.equal(h.payload.partnerOnly(), 3);
+  assert.deepEqual(await subscribe(partner, 'trades', 'payload', trades), { ok: true });
+  // Unsubscribing frees the budget again.
+  partner.emit('dusk:unsubscribe', 'p2');
+  await settled(() => h.payload.partnerOnly() === 3);
   assert.deepEqual(
-    await subscribe(partner, 'book-new', 'virtual-book', books[8]),
-    { ok: false, code: 'subscription-capacity' },
-  );
-  assert.deepEqual(
-    await subscribe(partner, 'book-join', 'virtual-book', { market, groupingBps: 10, levels: 12 }),
+    await subscribe(partner, 'all', 'payload', { kind: 'statistics', range: 'all' }),
     { ok: true },
   );
+  assert.equal(h.payload.size, 15);
+  // The same budget guards the virtual-book hub.
+  const books = [5, 10, 25, 50, 100].flatMap((groupingBps) =>
+    [12, 24].map((levels) => ({ market, groupingBps, levels })));
+  for (const [i, book] of books.slice(0, 5).entries())
+    assert.deepEqual(await subscribe(h.socket, `b${i}`, 'virtual-book', book), { ok: true });
+  for (const [i, book] of books.slice(5, 9).entries())
+    assert.deepEqual(await subscribe(partner, `pb${i}`, 'virtual-book', book), { ok: true });
+  assert.equal(h.book.partnerOnly(), 4);
+  assert.deepEqual(
+    await subscribe(partner, 'book-over', 'virtual-book', books[9]),
+    { ok: false, code: 'subscription-capacity' },
+  );
+  assert.deepEqual(await subscribe(partner, 'book-join', 'virtual-book', books[0]), { ok: true });
 });
 
 test('brief acknowledgement latency queues frames in sequence instead of dropping the subscription', async (t) => {

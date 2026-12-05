@@ -78,10 +78,13 @@ wrong-selection, and incompatible-deployment frames.
   header; a partner's own backend can send any Origin and is trusted by
   agreement to run one relay subscriber, not one socket per user.
 - Each shared hub (payload, virtual book) runs at most 16 topics, one per
-  distinct selection. A partner subscription may start a new topic only while
-  fewer than 8 are live; otherwise it is refused with `subscription-capacity`.
-  Joining a topic that is already live adds no producer and is always allowed.
-  The webapp therefore always keeps at least 8 topics per hub.
+  distinct selection. Joining a topic that is already live adds no producer
+  and is always allowed. A partner subscription may start a new topic only
+  while fewer than 4 topics in that hub are watched by partners alone;
+  otherwise it is refused with `subscription-capacity`. Partners thus start
+  at most 4 topics per hub however many the webapp runs, and the webapp keeps
+  the other 12. A topic stops counting once a webapp subscriber also watches
+  it; one the webapp leaves while partners still watch it counts again.
 - The legacy SSE streams (`/payloads`, `/virtual-book/:market/stream`,
   `/changes`) share the same hubs without this budget, so they answer partner
   origins with HTTP 403; partners use Socket.IO.

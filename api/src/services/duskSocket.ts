@@ -15,7 +15,7 @@ import {
   browserOriginCallback,
   corsOrigins,
   MAX_PARTNER_SOCKETS,
-  PARTNER_TOPIC_CEILING,
+  PARTNER_TOPIC_BUDGET,
   partnerOrigins,
 } from '../utils/corsOrigins';
 
@@ -26,7 +26,7 @@ export interface DuskSocketSources {
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
     has(selection: PayloadSelection): boolean;
-    readonly size: number;
+    partnerOnly(): number;
   };
   book: {
     subscribe(
@@ -34,7 +34,7 @@ export interface DuskSocketSources {
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
     has(selection: VirtualBookSelection): boolean;
-    readonly size: number;
+    partnerOnly(): number;
   };
   changes(sink: DuskChangeSink): { ready: Promise<void>; close(): void };
 }
@@ -171,17 +171,20 @@ export function createDuskSocketServer(
           respond(false, 'invalid-selection');
           return;
         }
-        // Partners share each hub's 16 topics with the webapp: they may start
-        // a topic only below PARTNER_TOPIC_CEILING, but may always join one
-        // that is already live. Check and subscribe run in one tick.
+        // Partners share each hub's 16 topics with the webapp: they may always
+        // join a live topic, and start one only while fewer than
+        // PARTNER_TOPIC_BUDGET are watched by partners alone. Check and
+        // subscribe run in one tick.
         if (partner && channel !== 'changes') {
           const starts =
             channel === 'payload'
               ? !feeds.payload.has(selection as PayloadSelection)
               : !feeds.book.has(selection as VirtualBookSelection);
-          const live =
-            channel === 'payload' ? feeds.payload.size : feeds.book.size;
-          if (starts && live >= PARTNER_TOPIC_CEILING) {
+          const owned =
+            channel === 'payload'
+              ? feeds.payload.partnerOnly()
+              : feeds.book.partnerOnly();
+          if (starts && owned >= PARTNER_TOPIC_BUDGET) {
             respond(false, 'subscription-capacity');
             return;
           }
@@ -285,6 +288,7 @@ export function createDuskSocketServer(
                 );
               },
               unavailable: fail,
+              partner,
             };
             unsubscribe =
               channel === 'payload'
