@@ -142,6 +142,31 @@ test('a failed preview preserves market inventory and marks every preview-only v
   assert.equal(payload.state.previewStatus,'unavailable'); assert.equal(payload.state.stateBasis,'rpc-account');
   assert.deepEqual(payload.displayPrices.prices,[]);
 });
+test('borrow underwriting inputs come from the same preview, and leverage exposure from the market account',() => {
+  const sample = liveFixture(),decoder = new BorshCoder(duskRawIdl());
+  const preview = decoder.types.decode('MarketPreview',Buffer.from(sample.snapshot.preview!,'base64')) as any;
+  Object.assign(preview.base,{ directional_price_ema_nad: new BN(2_900_000_000),conservative_depth_nad: new BN('80000000000000'),
+    daily_borrow_limit: new BN(8_000_000_000),daily_borrow_remaining: new BN(6_500_000_000) });
+  Object.assign(preview.quote,{ directional_price_ema_nad: new BN(340_000_000),conservative_depth_nad: new BN('240000000000000'),
+    daily_borrow_limit: new BN(24_000_000_000),daily_borrow_remaining: new BN(24_000_000_000) });
+  sample.snapshot.preview = encodeFixtureType('MarketPreview',preview).toString('base64');
+  Object.assign(sample.market.debt,{ leverage_base_collateral: new BN(1_234),leverage_quote_collateral: new BN(5_678) });
+  sample.snapshot.marketAccount.data = encodeFixtureAccount('Market',sample.market).toString('base64');
+  const previewOnly = ['baseDirectionalPriceEmaNad','quoteDirectionalPriceEmaNad','baseConservativeDepthNad','quoteConservativeDepthNad',
+    'baseDailyBorrowLimit','quoteDailyBorrowLimit','baseDailyBorrowRemaining','quoteDailyBorrowRemaining'];
+  const state = (projectMarketSnapshot(sample.snapshot,sample.references) as any).state;
+  assert.deepEqual(Object.fromEntries(previewOnly.map((field) => [field,state[field]])),{
+    baseDirectionalPriceEmaNad: '2900000000',quoteDirectionalPriceEmaNad: '340000000',
+    baseConservativeDepthNad: '80000000000000',quoteConservativeDepthNad: '240000000000000',
+    baseDailyBorrowLimit: '8000000000',quoteDailyBorrowLimit: '24000000000',
+    baseDailyBorrowRemaining: '6500000000',quoteDailyBorrowRemaining: '24000000000' });
+  assert.equal(state.leverageBaseCollateral,'1234'); assert.equal(state.leverageQuoteCollateral,'5678');
+  // A rejected preview withholds every preview value; the account's own
+  // leverage exposure is still the decoded bank's.
+  const unavailable = (projectMarketSnapshot({ ...sample.snapshot,preview: null,basis: 'rpc-account',previewUnavailable: true },sample.references) as any).state;
+  for (const field of previewOnly) assert.equal(unavailable[field],null);
+  assert.equal(unavailable.leverageBaseCollateral,'1234'); assert.equal(unavailable.leverageQuoteCollateral,'5678');
+});
 test('a failed preview says why on the market state, and a working one says nothing',() => {
   const sample = liveFixture(),failure = { reason: 'oracle-stale' as const,errorName: 'OracleStale',errorCode: 6144 };
   const stale = projectMarketSnapshot({ ...sample.snapshot,preview: null,basis: 'rpc-account',previewUnavailable: true,previewFailure: failure },sample.references) as any;
