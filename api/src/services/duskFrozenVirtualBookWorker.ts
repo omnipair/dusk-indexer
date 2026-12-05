@@ -99,10 +99,12 @@ export async function runFrozenVirtualBookProcess(bank: FrozenLeverageBank,selec
       if (error) { retire(worker); reject(error); }
       else { park(worker); resolveBook(value!); }
     };
-    const message = (value: FrozenBook & { kind: string; requestId: string }) => {
+    const message = (value: FrozenBook & { kind: string; requestId: string; reason?: unknown }) => {
       if (value?.kind !== 'book' || value.requestId !== requestId || value.slot !== bank.slot
         || value.firstQuoteSlot !== bank.slot || value.book?.market !== selection.market)
-        finish(new Error('Native depth capture unavailable'));
+        // Carry the worker's failure code; snapshotFailureReason accepts only known codes.
+        finish(Object.assign(new Error('Native depth capture unavailable'),
+          value?.kind === 'unavailable' && value.requestId === requestId ? { failureReason: value.reason } : {}));
       else finish(undefined,value);
     };
     const failed = () => finish(new Error('Native depth worker stopped'));

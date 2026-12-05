@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { currentVirtualBook, virtualBookSelection } from './duskVirtualBook';
+import { snapshotFailureReason } from './duskSnapshotFailure';
+export { snapshotFailureReason } from './duskSnapshotFailure';
 
 export interface SnapshotValue {
   data: { revision: string; expiresAt: number };
@@ -15,32 +17,6 @@ export interface Subscriber<T> {
  * after the previous read ends. Any read that returns an unexpired snapshot,
  * new or cached, ends the run. */
 export const SNAPSHOT_FAILURE_LIMIT = 5;
-/** Fixed log codes for known capture failures. Never log RPC URLs,
- * credentials, request bodies or raw errors. */
-export function snapshotFailureReason(error: unknown): string {
-  if (!(error instanceof Error)) return 'capture-failed';
-  switch (error.message) {
-    case 'Depth curve does not match the current reserves':
-      return 'curve-reserve-mismatch';
-    // The SDK refuses to combine native depth batches that simulated against
-    // different banks; parallel batches straddling a slot boundary do that.
-    case 'Market depth changed during native previews':
-    case 'Market depth price changed during native previews':
-      return 'depth-changed-during-capture';
-    case 'VOB read timed out':
-      return 'rpc-timeout';
-    case 'VOB read cancelled':
-      return 'capture-deadline';
-    case 'Native depth capture timed out':
-      return 'native-preview-timeout';
-    case 'Native depth worker startup timed out':
-      return 'native-preview-startup-timeout';
-    case 'The Dusk stream is stale':
-    case 'The Dusk stream has not attested this release':
-      return 'stream-unavailable';
-  }
-  return /^429\b/.test(error.message) ? 'rpc-rate-limited' : 'capture-failed';
-}
 /** One producer per selection per API process. PostgreSQL coalesces replicas.
  * Disconnected topics stop work; slow clients disconnect instead of queuing.
  *

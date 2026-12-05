@@ -1,5 +1,6 @@
 import { quoteFrozenVirtualBook } from './duskFrozenVirtualBookEngine';
 import { sdkForProtocol } from './virtualBook/native';
+import { snapshotFailureReason } from './duskSnapshotFailure';
 type Arguments = Parameters<typeof quoteFrozenVirtualBook>;
 // Import the published SDK once. The engine still creates an entirely new VM,
 // validates its executable and sets Clock/accounts from this request's bank.
@@ -11,5 +12,6 @@ process.on('message',async (input: { requestId: string; bank: Arguments[0]; sele
   busy = true;
   const send = (value: object) => { busy = false; process.send!({ ...value,requestId: input.requestId }); };
   try { send({ kind: 'book',...await quoteFrozenVirtualBook(input.bank,input.selection,input.deployment) }); }
-  catch { send({ kind: 'unavailable' }); }
+  // Only a fixed failure code crosses the process boundary, never the error.
+  catch (error) { send({ kind: 'unavailable',reason: snapshotFailureReason(error) }); }
 });
