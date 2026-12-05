@@ -1,27 +1,56 @@
 name: Publish reviewed AWS images
 on:
+  # Publishes automatically once native integration passes on main (a push or
+  # a manual CI run). Manual dispatch on main stays available for retries.
+  # Both paths re-check CI for the exact source commit. Nothing is deployed.
+  workflow_run:
+    workflows: [Dusk native integration]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: publish-aws-images-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
+    # workflow_run jobs run from the default branch, so GITHUB_SHA is the main
+    # tip when the event fired. The tested source commit is head_sha.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.workflow_run.conclusion == 'success' &&
+          (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
       id-token: write
+    env:
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
       - name: Require successful main CI for this exact commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh run list --repo "$GITHUB_REPOSITORY" --workflow dusk.yml
-          --branch main --commit "$GITHUB_SHA"
-          --json status,conclusion,event |
-          jq -e 'any(.[]; (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "success")'
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          # The commit must still be part of main, not only have been pushed to it.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...main" --jq .status)
+          [[ "$status" == identical || "$status" == ahead ]]
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow dusk.yml \
+            --branch main --commit "$SOURCE_SHA" \
+            --json status,conclusion,event |
+            jq -e 'any(.[]; (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "success")'
       - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars.DUSK_AWS_IMAGE_PUBLISHER_ROLE }}
@@ -35,7 +64,7 @@ jobs:
           GRPC_REPOSITORY: ${{ vars.DUSK_ECR_GRPC_REPOSITORY }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           for kind in api indexer grpc; do
             case "$kind" in
               api) repository="$API_REPOSITORY"; dockerfile=Dockerfile.dusk-api ;;
@@ -44,13 +73,33 @@ jobs:
             esac
             [[ "$repository" =~ ^[0-9]{12}\.dkr\.ecr\.ap-southeast-1\.amazonaws\.com/[a-z0-9/_-]+$ ]]
             docker buildx build --platform linux/amd64 --file "$dockerfile" \
-              --tag "$repository:$tag" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$repository:$tag" --label "org.opencontainers.image.revision=$SOURCE_SHA" \
               --provenance=true --sbom=true --push --metadata-file "$kind-image.json" .
             digest=$(jq -r '.["containerimage.digest"]' "$kind-image.json")
-            # shellcheck disable=SC2016
-            printf '%s: `%s@%s`\n\n' "$kind" "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            jq -n --arg kind "$kind" --arg repository "$repository" --arg tag "$tag" --arg digest "$digest" \
+              '{($kind): {repository: $repository, tag: $tag, digest: $digest}}' > "$kind-digest.json"
           done
+          jq -s --arg commit "$SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
+            '{commit: $commit, run: $run, images: add}' api-digest.json indexer-digest.json grpc-digest.json > aws-images.json
+          # shellcheck disable=SC2016
+          {
+            echo "### Published images for \`$SOURCE_SHA\`"
+            echo
+            echo '| Image | Digest | Tag |'
+            echo '| --- | --- | --- |'
+            jq -r '.images | to_entries[] | "| \(.key) | `\(.value.digest)` | `\(.value.tag)` |"' aws-images.json
+            echo
+            echo 'Nothing was deployed. To release the API, run **Prepare API release change set** on main'
+            echo '(it finds this image by commit), or locally:'
+            echo
+            echo '```sh'
+            echo "npm run prepare:api-release -- --profile dusk-mainnet --api-digest $(jq -r .images.api.digest aws-images.json) --output-dir /absolute/path/api-release --create-change-set"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: aws-images-${{ github.sha }}
-          path: '*-image.json'
+          name: aws-images-${{ env.SOURCE_SHA }}
+          path: |
+            *-image.json
+            aws-images.json
