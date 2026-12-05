@@ -80,7 +80,7 @@ CI synthesizes both phases without AWS credentials, checks IAM/network/parity in
 
 1. **Cost and quota:** review [the estimate](costs.md), account and `cdk diff`. Singapore uses 6 standard EC2 vCPUs steady and up to 8 while replacing the app host. AWS approved the increase from 5 to 16 in case `179467571500763`. Oregon Fargate uses 0.25 vCPU. The owner approved USD 400/month as the planning budget; monitor actual usage and burst credits.
 2. **Foundation:** authenticate using `aws login --profile dusk-mainnet`. Bootstrap CDK in account `009853298730` in both `ap-southeast-1` and `us-west-2`, with no external account trust. Run `npm run diff -- --profile dusk-mainnet --all`, inspect the changes, then deploy foundation stacks using `npm run deploy -- --profile dusk-mainnet --all`. The default app contains no ECS services. Database TLS needs an exportable ACM certificate for `db.dusk.omnipair.fi`: add its DNS-only validation CNAME in Cloudflare while CloudFormation waits. API/gRPC use the already-issued non-exportable certificate. Leave validation records for renewals. Do not publish a database traffic record; its Route 53 private zone is associated with both VPCs.
-3. **Database and images:** use SSM Session Manager, not SSH. Check `systemctl status dusk-database` and query the five keeper migration receipts, database versions, TLS and retained volume mount. Run a logical backup and restore both dumps into isolated disposable databases. Inspect the restored ledger and schema; list-only CI validation does not replace this restore drill. Merge the reviewed backend/keeper PRs, wait for exact-main CI, then run `node scripts/configure-publishers.mjs --execute`. Dispatch each repository's AWS image publication workflow on main. It requires passing CI for that exact commit and has ECR-only OIDC rights. Record its source SHA, immutable image digests and scan results. It cannot deploy, retrieve runtime secrets or sign.
+3. **Database and images:** use SSM Session Manager, not SSH. Check `systemctl status dusk-database` and query the five keeper migration receipts, database versions, TLS and retained volume mount. Run a logical backup and restore both dumps into isolated disposable databases. Inspect the restored ledger and schema; list-only CI validation does not replace this restore drill. Merge the reviewed backend/keeper PRs, wait for exact-main CI, then run `node scripts/configure-publishers.mjs --execute`. This repository publishes automatically once main CI passes (see [API releases](#api-releases)); dispatch the keeper repository's AWS image publication workflow on main. Each publisher requires passing CI for that exact commit and has ECR-only OIDC rights. Record its source SHA, immutable image digests and scan results. It cannot deploy, retrieve runtime secrets or sign.
 4. **Runtime and services:** run `node scripts/seed-runtime.mjs --helius-source-dir /absolute/path/to/existing/omnipair-indexer --execute`. The existing Railway-linked `mainnet-indexer` is read only; its Helius endpoint must attest mainnet genesis. Values pass directly to Secrets Manager through the AWS SDK in memory. Nothing is copied from the devnet database. Check every service's public settings and secret-field presence without printing values. Each signer receives only its own KMS key ARN and IAM role; sentinel receives no signer. Run `node scripts/seed-provider-prices.mjs --provider-source-dir /absolute/path/to/existing/omnipair-indexer --execute` before deploying the API and price worker. It copies the existing Jupiter key into only their runtime secrets, preserving all other fields; an existing optional Birdeye fallback is retained. This is independent of keeper route credentials. Keep all keeper modes **shadow**. Review a service-enabled diff, then deploy only the two service stacks with all four `sha256:` image digests and the exact indexer Git commit supplied as CloudFormation parameters. Never substitute tags or ordinary core build output.
 5. **Cutover:** verify private peering, API identity and replay coverage from slot `469350144`, native gRPC and browser gRPC-Web, metadata/logos, empty-state behavior, wallet connection and create-market preparation. Add proxied Cloudflare traffic CNAMEs for the new API/gRPC names only after the origins pass; enable gRPC and Full (strict) TLS. Update the Vercel production environment to exact mainnet SDK/program/identity/backend settings and test its preview before promoting. Preserve current devnet and v1. The owner creates the first market through the UI; no deployment script does so.
 
@@ -88,10 +88,10 @@ Deploy `DuskIndexerOregon` first and verify its deployment registration and hear
 
 If GitHub has integrated the reviewed PR commit into `main` but failed to enqueue
 its push workflow, run `gh workflow run dusk.yml --repo omnipair/dusk-indexer --ref main`.
-Wait for all six checks on that exact main commit before dispatching image
-publication. The publisher accepts successful push or manual native integration
-runs on `main` for its exact source SHA; PR and other-branch checks do not satisfy
-the gate. Never retry an interrupted merge until checking the actual main ref
+When all six checks pass on that exact main commit, image publication starts on
+its own. The publisher accepts successful push or manual native integration runs
+on `main` for its exact source SHA; PR and other-branch checks do not satisfy the
+gate. Never retry an interrupted merge until checking the actual main ref
 and commit parents; a failed merge response can still have integrated the code.
 
 ```sh
@@ -104,6 +104,84 @@ npm run deploy -- --profile dusk-mainnet -c services=true \
   --parameters 'DuskIndexerOregon:indexerImageDigest=sha256:REPLACE_WITH_64_HEX' \
   --parameters 'DuskIndexerOregon:indexerCommit=REPLACE_WITH_40_HEX'
 ```
+
+## API releases
+
+The live `DuskServicesSingapore` stack is changed only by narrow change sets.
+**Never use `npm run deploy` for an API release:** a `main` synthesis differs
+from the live template, so it would replace the database host and all twelve
+task definitions, including live keepers. Changing `indexerCommit` changes
+`DUSK_BUILD_REVISION`, the deployment identity, which requires redeploying the
+Oregon indexer first, so an API release keeps it.
+
+1. Merge to `main`. `dusk.yml` runs.
+2. Automatic: when it passes, **Publish reviewed AWS images** builds and pushes the
+   API, indexer and gRPC images with its ECR-only role, after re-checking CI for
+   that exact commit. The run summary lists the three digests. Nothing is deployed.
+3. Run **Prepare API release change set** on `main` (Actions, Run workflow). Leave
+   the digest empty to release the API image of the current main commit, or paste
+   a digest from a publish run summary. Without the workflow, an operator can run:
+
+   ```sh
+   npm run prepare:api-release -- --profile dusk-mainnet --commit FULL_40_HEX_SHA \
+     --output-dir /absolute/path/api-release --create-change-set
+   ```
+
+   `--api-digest sha256:...` replaces `--commit`. Without `--create-change-set`
+   the script only writes the plan.
+4. Open the console link in the job summary (or `summary.json`). Expect five task
+   definitions (`dusk-api` and the market-activity, portfolio-snapshots, prices and
+   yield-claims workers, which share the API image) to be replaced, and their five
+   services modified without replacement. Execute the change set in the console.
+5. Watch the five services stabilize and check `https://api.dusk.omnipair.fi/api/dusk/v1/status`.
+   The circuit breaker rolls a failing service back.
+
+What `scripts/prepare-api-release.mjs` guarantees:
+
+- It starts from `get-template --template-stage Original` and uploads that exact
+  template to the CDKToolkit bucket under `api-release/<sha256>.json`. It refuses a
+  template change outside the `dusk-api` task definition, and within it keeps
+  `DUSK_PARTNER_ORIGINS`, `DUSK_BUILD_REVISION` and the image reference exactly
+  as live. Partner origin changes are not API releases.
+- Only `apiImageDigest` changes. Every other parameter, including `indexerCommit`,
+  `KeeperMode` and the keeper and gRPC digests, is `UsePreviousValue`.
+- The digest must be in the registry's API repository with a tag written by the
+  main publish workflow, so the summary names its source commit. `--commit`
+  picks the newest such image for that commit.
+- It refuses a template in which a keeper task or any other resource reads
+  `apiImageDigest`.
+- After AWS computes the change set, it checks every change: only the API image
+  task definitions and their services, `Modify` only, no service replacement,
+  each change caused by `apiImageDigest` or its new task definition, and no other
+  parameter value changed. Otherwise it deletes the change set and fails. A host
+  launch template in the rejected list means a retained SSM AMI parameter resolved
+  to a newer image; pin it as keeper activation does before releasing.
+- It never executes a change set, updates a stack or starts a task.
+
+### One-time setup for the release workflow
+
+The workflow assumes `DuskReleaseAccessSingapore`'s role, which can only prepare
+`api-release-*` change sets for the service stack. It is explicitly denied
+`ExecuteChangeSet`, stack updates, `iam:PassRole` and ECS writes, and trusts the
+same main-branch OIDC subject as the image publisher. It is a separate stack, so
+creating it changes no deployed stack. Until it exists, use the local command above.
+
+1. Synthesize it: `npm run synth -- --no-lookups --quiet DuskReleaseAccessSingapore`.
+2. Create its change set, review that it adds one role and one policy, then execute it:
+
+   ```sh
+   aws cloudformation create-change-set --profile dusk-mainnet --region ap-southeast-1 \
+     --stack-name DuskReleaseAccessSingapore --change-set-name release-access --change-set-type CREATE \
+     --template-body file://cdk.out/DuskReleaseAccessSingapore.template.json --capabilities CAPABILITY_IAM \
+     --parameters ParameterKey=ApiRepositoryName,ParameterValue=NAME_FROM_DUSKREGISTRY_apiRepository_OUTPUT
+   aws cloudformation update-termination-protection --profile dusk-mainnet --region ap-southeast-1 \
+     --stack-name DuskReleaseAccessSingapore --enable-termination-protection
+   ```
+
+   `ApiRepositoryName` is the part of the `apiRepository` output after the registry host.
+   Run the second command after executing the change set.
+3. Store the `ApiReleasePreparerRoleArn` output as the repository variable
+   `DUSK_AWS_API_RELEASE_ROLE`.
 
 ## Custody, operation and recovery
 
