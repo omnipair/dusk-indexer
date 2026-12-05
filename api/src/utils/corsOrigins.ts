@@ -6,11 +6,13 @@ import { allowsPreviewOrigin } from '../services/duskPreviewOrigins';
 export const MAX_PARTNER_SOCKETS = 32;
 const DEFAULT_PARTNER_SOCKETS = 16;
 
-/** Each shared stream hub (payload, virtual book) runs at most 16 topics. A
- * partner subscription may start a new topic only while fewer than this many
- * are live, so the webapp always keeps the rest. Joining a live topic adds no
- * producer and is always allowed. */
-export const PARTNER_TOPIC_CEILING = 8;
+/** Each shared stream hub (payload, virtual book) runs at most 16 topics,
+ * shared with the webapp. A partner subscription may always join a live topic
+ * (no new producer), and may start one while fewer than this many topics in
+ * that hub are watched by partners alone. Partners thus start at most 4, and
+ * the webapp keeps the other 12; a topic the webapp leaves while partners
+ * still watch it also counts toward the 4. */
+export const PARTNER_TOPIC_BUDGET = 4;
 
 /** The legacy SSE streams draw on the same shared hubs without any partner
  * budget, so partner browsers are sent to Socket.IO, where it is enforced. */
