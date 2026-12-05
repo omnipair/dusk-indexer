@@ -7,6 +7,7 @@ import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 import type { VirtualBookSelection } from './duskVirtualBook';
 import type { VirtualBookView } from './virtualBook/virtual-book-view-model';
 import type { FrozenRecenterFunding, RecenterFundingSelection } from './duskRecenterFundingEngine';
+import type { FrozenRateOutlook, RateOutlookSelection } from './duskBorrowRateOutlookEngine';
 
 export interface FrozenBook { book: VirtualBookView; slot: number; firstQuoteSlot: number; baseMint: string; quoteMint: string; baseDecimals: number; quoteDecimals: number }
 interface Worker { child: ChildProcess; ready: Promise<void>; dead: boolean; idle?: NodeJS.Timeout }
@@ -128,4 +129,10 @@ export async function runFrozenRecenterProcess(bank: FrozenLeverageBank,selectio
   deployment: Pick<DuskDeploymentEnvelope,'programId' | 'programBinarySha256' | 'sourceSlot'>,signal?: AbortSignal): Promise<FrozenRecenterFunding> {
   return request<FrozenRecenterFunding>({ task: 'recenter',bank,selection,deployment },(value,requestId) => value?.kind === 'recenter'
     && value.requestId === requestId && value.slot === bank.slot && value.market === selection.market,30000,signal);
+}
+/** Three warped previews on one bank: well inside the depth deadline. */
+export async function runFrozenRateOutlookProcess(bank: FrozenLeverageBank,selection: RateOutlookSelection,
+  deployment: Pick<DuskDeploymentEnvelope,'programId' | 'programBinarySha256' | 'sourceSlot'>,signal?: AbortSignal): Promise<FrozenRateOutlook> {
+  return request<FrozenRateOutlook>({ task: 'rate-outlook',bank,selection,deployment },(value,requestId) => value?.kind === 'rate-outlook'
+    && value.requestId === requestId && value.slot === bank.slot && value.market === selection.market,10000,signal);
 }
