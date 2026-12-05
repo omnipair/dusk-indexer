@@ -15,6 +15,7 @@ import {
   browserOriginCallback,
   corsOrigins,
   MAX_PARTNER_SOCKETS,
+  PARTNER_TOPIC_CEILING,
   partnerOrigins,
 } from '../utils/corsOrigins';
 
@@ -24,12 +25,16 @@ export interface DuskSocketSources {
       selection: PayloadSelection,
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
+    has(selection: PayloadSelection): boolean;
+    readonly size: number;
   };
   book: {
     subscribe(
       selection: VirtualBookSelection,
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
+    has(selection: VirtualBookSelection): boolean;
+    readonly size: number;
   };
   changes(sink: DuskChangeSink): { ready: Promise<void>; close(): void };
 }
@@ -94,6 +99,8 @@ export function createDuskSocketServer(
     );
   });
   io.on('connection', (socket) => {
+    const peer = socket.handshake.headers.origin;
+    const partner = typeof peer === 'string' && partners.has(peer);
     const active = new Map<string, () => void>();
     let commands = 0,
       windowStart = Date.now();
@@ -163,6 +170,21 @@ export function createDuskSocketServer(
         } catch {
           respond(false, 'invalid-selection');
           return;
+        }
+        // Partners share each hub's 16 topics with the webapp: they may start
+        // a topic only below PARTNER_TOPIC_CEILING, but may always join one
+        // that is already live. Check and subscribe run in one tick.
+        if (partner && channel !== 'changes') {
+          const starts =
+            channel === 'payload'
+              ? !feeds.payload.has(selection as PayloadSelection)
+              : !feeds.book.has(selection as VirtualBookSelection);
+          const live =
+            channel === 'payload' ? feeds.payload.size : feeds.book.size;
+          if (starts && live >= PARTNER_TOPIC_CEILING) {
+            respond(false, 'subscription-capacity');
+            return;
+          }
         }
 
         let stopped = false,

@@ -9,7 +9,23 @@ import {
   allowsOrigin,
   MAX_PARTNER_SOCKETS,
   partnerOrigins,
+  refusePartnerStreams,
 } from '../utils/corsOrigins';
+
+test('legacy SSE streams refuse partner origins and serve everyone else', async t => {
+  const app = express();
+  app.get('/payloads', refusePartnerStreams(partnerOrigins('https://partner.example=4')), (_req, res) => res.json({ ok: true }));
+  const server = createServer(app).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const get = (origin?: string) => fetch(`http://127.0.0.1:${address.port}/payloads`, { headers: origin ? { Origin: origin } : {} });
+  const refused = await get('https://partner.example');
+  assert.equal(refused.status, 403);
+  assert.deepEqual(await refused.json(), { success: false, error: 'Partner origins use the Socket.IO streams' });
+  for (const origin of ['https://webapp.example', undefined]) assert.equal((await get(origin)).status, 200);
+});
 
 test('release browser allowlist matches exact origins for HTTP and websocket handshakes', async t => {
   const origin = corsOrigins(' https://beta.omnipair.fi,https://release.example,https://release.example ');
