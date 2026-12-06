@@ -42,20 +42,28 @@ const stackParameters = [
   { ParameterKey: 'AlertEmail1', ParameterValue: '****' },
 ];
 
+// Shaped like describe-change-set --include-property-values: each change is reported with its cause
+// and again as a Dynamic DirectModification of the same path and values.
+const REPO = '009853298730.dkr.ecr.ap-southeast-1.amazonaws.com/api';
 function changeSet(plan: ReturnType<typeof prepareApiRelease>) {
+  const reported = (Target: Record<string, string>, cause: Record<string, string>) => [
+    { Target, ...cause }, { Target, Evaluation: 'Dynamic', ChangeSource: 'DirectModification' },
+  ];
   return {
     Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE',
     Parameters: stackParameters.map(p => p.ParameterKey === 'apiImageDigest' ? { ...p, ParameterValue: NEXT } : p),
     Changes: [
       ...plan.tasks.map(LogicalResourceId => ({ ResourceChange: {
         LogicalResourceId, ResourceType: 'AWS::ECS::TaskDefinition', Action: 'Modify', Replacement: 'True',
-        Details: [{ Target: { Attribute: 'Properties', Name: 'ContainerDefinitions', RequiresRecreation: 'Always' },
-          Evaluation: 'Static', ChangeSource: 'ParameterReference', CausingEntity: 'apiImageDigest' }],
+        Details: reported({ Attribute: 'Properties', Name: 'ContainerDefinitions', RequiresRecreation: 'Always',
+          Path: '/Properties/ContainerDefinitions/0/Image', BeforeValue: `${REPO}@${LIVE}`, AfterValue: `${REPO}@${NEXT}` },
+        { Evaluation: 'Static', ChangeSource: 'ParameterReference', CausingEntity: 'apiImageDigest' }),
       } })),
       ...Object.entries(plan.services).map(([LogicalResourceId, task]) => ({ ResourceChange: {
         LogicalResourceId, ResourceType: 'AWS::ECS::Service', Action: 'Modify', Replacement: 'False',
-        Details: [{ Target: { Attribute: 'Properties', Name: 'TaskDefinition', RequiresRecreation: 'Never' },
-          Evaluation: 'Dynamic', ChangeSource: 'ResourceReference', CausingEntity: task }],
+        Details: reported({ Attribute: 'Properties', Name: 'TaskDefinition', RequiresRecreation: 'Never',
+          Path: '/Properties/TaskDefinition', BeforeValue: `arn:${task}:26`, AfterValue: '{{changeSet:KNOWN_AFTER_APPLY}}' },
+        { Evaluation: 'Static', ChangeSource: 'ResourceReference', CausingEntity: task }),
       } })),
     ],
   };
@@ -131,6 +139,12 @@ test('change-set review accepts only the API image tasks and services, rolled by
     [(r: any) => { r.Changes.at(-1).ResourceChange.Replacement = 'True'; }, /service would be replaced/],
     [(r: any) => { r.Changes[0].ResourceChange.Details[0].ChangeSource = 'DirectModification'; }, /other than apiImageDigest/],
     [(r: any) => { r.Changes.at(-1).ResourceChange.Details[0].CausingEntity = 'duskgrpcTask'; }, /other than its new task definition/],
+    // A DirectModification passes only as an exact copy of an allowed change.
+    [(r: any) => { r.Changes[0].ResourceChange.Details[1].Target = { ...r.Changes[0].ResourceChange.Details[1].Target,
+      Path: '/Properties/ContainerDefinitions/0/Environment', AfterValue: 'DUSK_BUILD_REVISION=f' }; }, /other than apiImageDigest/],
+    [(r: any) => { r.Changes[0].ResourceChange.Details[1].Target = { ...r.Changes[0].ResourceChange.Details[1].Target,
+      AfterValue: `${REPO}@sha256:${'9'.repeat(64)}` }; }, /other than apiImageDigest/],
+    [(r: any) => { r.Changes.at(-1).ResourceChange.Details.shift(); }, /other than its new task definition/],
     [(r: any) => { r.Parameters.find((p: any) => p.ParameterKey === 'indexerCommit').ParameterValue = 'f'.repeat(40); }, /indexerCommit changes/],
     [(r: any) => { r.Parameters.find((p: any) => p.ParameterKey === 'KeeperMode').ParameterValue = 'shadow'; }, /KeeperMode changes/],
     [(r: any) => { r.Parameters.find((p: any) => p.ParameterKey === 'apiImageDigest').ParameterValue = LIVE; }, /apiImageDigest is/],

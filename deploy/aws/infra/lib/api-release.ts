@@ -149,6 +149,19 @@ export function summarizeChangeSet(changeSet: any) {
   }));
 }
 
+/**
+ * True when every detail has the allowed cause. With --include-property-values, CloudFormation
+ * also reports each change as a Dynamic DirectModification of the same path with the same values;
+ * that copy is accepted only beside an allowed detail it repeats exactly.
+ */
+function onlyCausedBy(details: any[], allowed: (detail: any) => boolean) {
+  const caused = details.filter(allowed);
+  const repeats = (d: any) => d.Evaluation === 'Dynamic' && d.ChangeSource === 'DirectModification' && !!d.Target?.Path
+    && caused.some(a => a.Target?.Path === d.Target.Path
+      && a.Target?.BeforeValue === d.Target.BeforeValue && a.Target?.AfterValue === d.Target.AfterValue);
+  return caused.length > 0 && details.every(d => allowed(d) || repeats(d));
+}
+
 /** Refuse a prepared change set unless it rolls exactly the API image tasks and their services. */
 export function validateApiChangeSet(plan: ApiReleasePlan, changeSet: any, previous: StackParameter[]) {
   if (changeSet.Status !== 'CREATE_COMPLETE' || changeSet.ExecutionStatus !== 'AVAILABLE')
@@ -176,13 +189,13 @@ export function validateApiChangeSet(plan: ApiReleasePlan, changeSet: any, previ
     const details: any[] = c.Details ?? [];
     if (plan.tasks.includes(id)) {
       if (c.ResourceType !== 'AWS::ECS::TaskDefinition') problems.push(`${id}: unexpected type ${c.ResourceType}`);
-      if (!details.every(d => d.ChangeSource === 'ParameterReference' && d.CausingEntity === API_DIGEST_PARAMETER))
+      if (!onlyCausedBy(details, d => d.ChangeSource === 'ParameterReference' && d.CausingEntity === API_DIGEST_PARAMETER))
         problems.push(`${id}: changes for a reason other than apiImageDigest`);
     } else {
       const task = plan.services[id];
       if (c.ResourceType !== 'AWS::ECS::Service') problems.push(`${id}: unexpected type ${c.ResourceType}`);
       if (c.Replacement !== 'False') problems.push(`${id}: the service would be replaced (${c.Replacement})`);
-      if (!details.every(d => ['ResourceReference', 'ResourceAttribute'].includes(d.ChangeSource)
+      if (!onlyCausedBy(details, d => ['ResourceReference', 'ResourceAttribute'].includes(d.ChangeSource)
         && (d.CausingEntity === task || String(d.CausingEntity).startsWith(`${task}.`))))
         problems.push(`${id}: changes for a reason other than its new task definition`);
     }
