@@ -14,6 +14,9 @@ import {
   allowsBrowserOrigin,
   browserOriginCallback,
   corsOrigins,
+  MAX_PARTNER_SOCKETS,
+  PARTNER_TOPIC_BUDGET,
+  partnerOrigins,
 } from '../utils/corsOrigins';
 
 export interface DuskSocketSources {
@@ -22,12 +25,16 @@ export interface DuskSocketSources {
       selection: PayloadSelection,
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
+    has(selection: PayloadSelection): boolean;
+    partnerOnly(): number;
   };
   book: {
     subscribe(
       selection: VirtualBookSelection,
       subscriber: Subscriber<SnapshotValue>,
     ): () => void;
+    has(selection: VirtualBookSelection): boolean;
+    partnerOnly(): number;
   };
   changes(sink: DuskChangeSink): { ready: Promise<void>; close(): void };
 }
@@ -50,8 +57,10 @@ export function createDuskSocketServer(
   http: HttpServer,
   feeds = sources,
   origin = process.env.CORS_ORIGIN || '*',
+  partnerConfig = process.env.DUSK_PARTNER_ORIGINS || '',
 ) {
-  const allowedOrigins = corsOrigins(origin);
+  const partners = partnerOrigins(partnerConfig);
+  const allowedOrigins = corsOrigins(origin, partners);
   const io = new Server(http, {
     path: '/socket.io',
     serveClient: false,
@@ -65,14 +74,33 @@ export function createDuskSocketServer(
     },
   });
   let subscriptions = 0;
-  io.use((_socket, next) => {
+  // A partner's end users can never crowd out the webapp: each partner origin
+  // has its own budget, and all partners together stay within theirs. Counting
+  // live sockets (not reservations) cannot leak when a handshake is abandoned.
+  const partnerFull = (origin: string, limit: number) => {
+    let own = 0,
+      all = 0;
+    for (const socket of io.of('/').sockets.values()) {
+      const peer = socket.handshake.headers.origin;
+      if (typeof peer !== 'string' || !partners.has(peer)) continue;
+      all++;
+      if (peer === origin) own++;
+    }
+    return own >= limit || all >= MAX_PARTNER_SOCKETS;
+  };
+  io.use((socket, next) => {
+    const origin = socket.handshake.headers.origin;
+    const limit = typeof origin === 'string' ? partners.get(origin) : undefined;
     next(
-      io.of('/').sockets.size >= 128
+      io.of('/').sockets.size >= 128 ||
+        (origin !== undefined && limit !== undefined && partnerFull(origin, limit))
         ? new Error('Stream capacity reached')
         : undefined,
     );
   });
   io.on('connection', (socket) => {
+    const peer = socket.handshake.headers.origin;
+    const partner = typeof peer === 'string' && partners.has(peer);
     const active = new Map<string, () => void>();
     let commands = 0,
       windowStart = Date.now();
@@ -142,6 +170,24 @@ export function createDuskSocketServer(
         } catch {
           respond(false, 'invalid-selection');
           return;
+        }
+        // Partners share each hub's 16 topics with the webapp: they may always
+        // join a live topic, and start one only while fewer than
+        // PARTNER_TOPIC_BUDGET are watched by partners alone. Check and
+        // subscribe run in one tick.
+        if (partner && channel !== 'changes') {
+          const starts =
+            channel === 'payload'
+              ? !feeds.payload.has(selection as PayloadSelection)
+              : !feeds.book.has(selection as VirtualBookSelection);
+          const owned =
+            channel === 'payload'
+              ? feeds.payload.partnerOnly()
+              : feeds.book.partnerOnly();
+          if (starts && owned >= PARTNER_TOPIC_BUDGET) {
+            respond(false, 'subscription-capacity');
+            return;
+          }
         }
 
         let stopped = false,
@@ -242,6 +288,7 @@ export function createDuskSocketServer(
                 );
               },
               unavailable: fail,
+              partner,
             };
             unsubscribe =
               channel === 'payload'
