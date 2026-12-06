@@ -114,11 +114,47 @@ task definitions, including live keepers. Changing `indexerCommit` changes
 `DUSK_BUILD_REVISION`, the deployment identity, which requires redeploying the
 Oregon indexer first, so an API release keeps it.
 
+### Automatic releases after a merge
+
+`main` is protected: every change needs a pull request with one approval from
+someone other than its last pusher, and all six `dusk.yml` checks green on an
+up-to-date branch. Admins are included, and force pushes and deletion are off.
+So a merge is the only way code reaches `main`, and every merge was reviewed.
+
 1. Merge to `main`. `dusk.yml` runs.
-2. Automatic: when it passes, **Publish reviewed AWS images** builds and pushes the
-   API, indexer and gRPC images with its ECR-only role, after re-checking CI for
-   that exact commit. The run summary lists the three digests. Nothing is deployed.
-3. Run **Prepare API release change set** on `main` (Actions, Run workflow). Leave
+2. When it passes, **Publish reviewed AWS images** re-checks CI for that exact
+   commit and pushes the API, indexer and gRPC images with its ECR-only role.
+3. If the repository variable `DUSK_AUTO_DEPLOY_API` is `true`, `plan-api-release`
+   decides, with the read-only preparer role, whether this merge may release the
+   API by itself. It compares the commit with the **live** API image's commit:
+   - **deploy** when files copied into the API image changed and every other
+     changed file cannot affect it (`indexer/`, `grpc/`, docs, workflows, tests);
+   - **hold** when anything that has to ship with a human release changed too:
+     `protocol/` (the identity the API, indexer and keepers share), `database/`
+     (schema the API reads), `deploy/aws/infra` code or settings, `.dockerignore`,
+     or any path the rules do not know. The job summary lists the files;
+   - **skip** when no API image file changed, or the commit is older than the live API.
+4. On **deploy**, `release-api` runs in the `aws-production` environment (main
+   only, one release at a time) with the deployer role. It:
+   - builds the change set from the live template and checks it exactly as below;
+   - refuses while the stack is busy, another change set waits for review, or a
+     release gate alarm (`DuskApiReleaseUnhealthyTargets`, `DuskApiRelease5xx`) fires;
+   - executes it, and cancels the update if a gate fires before it finishes;
+   - checks every API image service finished one deployment of the new task
+     definition and every running task reports the new digest;
+   - watches both gates and `https://api.dusk.omnipair.fi/api/dusk/v1/status` for
+     10 minutes (3 failed checks in a row count as a failure); and
+   - on any failure, rolls back to the previous digest through the same checks
+     and fails the run.
+
+Keepers, gRPC, the indexer and infrastructure never deploy automatically. After a
+**hold**, release the API by hand once (below); automatic releases resume from
+there, because the next comparison starts from that commit. Set
+`DUSK_AUTO_DEPLOY_API` to anything but `true` to stop automatic releases.
+
+### Releasing by hand
+
+1. Run **Prepare API release change set** on `main` (Actions, Run workflow). Leave
    the digest empty to release the API image of the current main commit, or paste
    a digest from a publish run summary. Without the workflow, an operator can run:
 
@@ -129,14 +165,14 @@ Oregon indexer first, so an API release keeps it.
 
    `--api-digest sha256:...` replaces `--commit`. Without `--create-change-set`
    the script only writes the plan.
-4. Open the console link in the job summary (or `summary.json`). Expect five task
+2. Open the console link in the job summary (or `summary.json`). Expect five task
    definitions (`dusk-api` and the market-activity, portfolio-snapshots, prices and
    yield-claims workers, which share the API image) to be replaced, and their five
    services modified without replacement. Execute the change set in the console.
-5. Watch the five services stabilize and check `https://api.dusk.omnipair.fi/api/dusk/v1/status`.
+3. Watch the five services stabilize and check `https://api.dusk.omnipair.fi/api/dusk/v1/status`.
    The circuit breaker rolls a failing service back.
 
-What `scripts/prepare-api-release.mjs` guarantees:
+What `scripts/prepare-api-release.mjs` guarantees, by hand or automatically:
 
 - It starts from `get-template --template-stage Original` and uploads that exact
   template to the CDKToolkit bucket under `api-release/<sha256>.json`. It refuses a
@@ -156,32 +192,51 @@ What `scripts/prepare-api-release.mjs` guarantees:
   parameter value changed. Otherwise it deletes the change set and fails. A host
   launch template in the rejected list means a retained SSM AMI parameter resolved
   to a newer image; pin it as keeper activation does before releasing.
-- It never executes a change set, updates a stack or starts a task.
+- Without `--auto-deploy` it never executes a change set. It never updates a stack
+  directly or starts a task.
 
-### One-time setup for the release workflow
+`test/release-workflows.test.ts` fails CI if a workflow change loosens any of this:
+unpinned actions, the deploy role or `aws-production` used outside `release-api`,
+production overrides of the gates, or a release from anything but the tested commit.
 
-The workflow assumes `DuskReleaseAccessSingapore`'s role, which can only prepare
-`api-release-*` change sets for the service stack. It is explicitly denied
-`ExecuteChangeSet`, stack updates, `iam:PassRole` and ECS writes, and trusts the
-same main-branch OIDC subject as the image publisher. It is a separate stack, so
-creating it changes no deployed stack. Until it exists, use the local command above.
+### One-time setup for the release workflows
+
+`DuskReleaseAccessSingapore` holds both release roles and the two release gate
+alarms. It is a separate stack, so creating it changes no deployed stack.
+
+- **Preparer** (`DUSK_AWS_API_RELEASE_ROLE`): trusts `main`. Prepares
+  `api-release-*` change sets; denied `ExecuteChangeSet` and every other write.
+- **Deployer** (`DUSK_AWS_API_DEPLOY_ROLE`): trusts only the `aws-production`
+  environment, whose deployment branch policy admits `main` alone. Can also execute
+  and cancel `api-release-*` change sets on the service stack and read its ECS
+  services, tasks and the gate alarms. Denied stack create/update/delete,
+  `iam:PassRole`, ECS writes and `kms:Sign`; CloudFormation applies the checked
+  change set with the stack's own service role.
 
 1. Synthesize it: `npm run synth -- --no-lookups --quiet DuskReleaseAccessSingapore`.
-2. Create its change set, review that it adds one role and one policy, then execute it:
+2. Create its change set, review that it adds two roles, two policies and two
+   alarms, then execute it:
 
    ```sh
    aws cloudformation create-change-set --profile dusk-mainnet --region ap-southeast-1 \
      --stack-name DuskReleaseAccessSingapore --change-set-name release-access --change-set-type CREATE \
      --template-body file://cdk.out/DuskReleaseAccessSingapore.template.json --capabilities CAPABILITY_IAM \
-     --parameters ParameterKey=ApiRepositoryName,ParameterValue=NAME_FROM_DUSKREGISTRY_apiRepository_OUTPUT
+     --parameters ParameterKey=ApiRepositoryName,ParameterValue=REPOSITORY \
+       ParameterKey=ServicesClusterName,ParameterValue=CLUSTER \
+       ParameterKey=ApiLoadBalancerFullName,ParameterValue=app/NAME/ID \
+       ParameterKey=ApiTargetGroupFullName,ParameterValue=targetgroup/NAME/ID
    aws cloudformation update-termination-protection --profile dusk-mainnet --region ap-southeast-1 \
      --stack-name DuskReleaseAccessSingapore --enable-termination-protection
    ```
 
-   `ApiRepositoryName` is the part of the `apiRepository` output after the registry host.
-   Run the second command after executing the change set.
-3. Store the `ApiReleasePreparerRoleArn` output as the repository variable
-   `DUSK_AWS_API_RELEASE_ROLE`.
+   `REPOSITORY` is the `DuskRegistry` `apiRepository` output after the registry
+   host. `CLUSTER` is the `DuskServicesSingapore` `ClusterName` output. In that
+   stack's resources, `app/NAME/ID` is the `LoadBalancer...` ARN after
+   `loadbalancer/`, and `targetgroup/NAME/ID` is the `LoadBalancerHttpsApiGroup...`
+   ARN after its last colon. Run the second command after executing the change set.
+3. Store `ApiReleasePreparerRoleArn` as `DUSK_AWS_API_RELEASE_ROLE` and
+   `ApiReleaseDeployerRoleArn` as `DUSK_AWS_API_DEPLOY_ROLE`, then set
+   `DUSK_AUTO_DEPLOY_API` to `true`.
 
 ## Custody, operation and recovery
 

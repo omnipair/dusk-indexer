@@ -2,6 +2,7 @@ name: Prepare API release change set
 # Creates a CloudFormation change set for DuskServicesSingapore that changes only
 # apiImageDigest. It never executes it: a human reviews and executes it in the
 # AWS console. The role is denied ExecuteChangeSet, stack updates and ECS writes.
+# Use it when an automatic release (publish-aws-images.yml) holds or is turned off.
 on:
   workflow_dispatch:
     inputs:
@@ -22,17 +23,17 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: deploy/aws/infra/package-lock.json
       - run: npm ci
         working-directory: deploy/aws/infra
-      - uses: aws-actions/configure-aws-credentials@v5
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           role-to-assume: ${{ vars.DUSK_AWS_API_RELEASE_ROLE }}
           aws-region: ap-southeast-1
@@ -45,7 +46,7 @@ jobs:
           args=(--output-dir "$RUNNER_TEMP/api-release" --create-change-set --summary-markdown "$GITHUB_STEP_SUMMARY")
           if [[ -n "$API_DIGEST" ]]; then args+=(--api-digest "$API_DIGEST"); else args+=(--commit "$GITHUB_SHA"); fi
           npm run prepare:api-release -- "${args[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: api-release-${{ github.run_id }}

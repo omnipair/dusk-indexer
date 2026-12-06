@@ -11,6 +11,8 @@ export type ApiImage = { digest: string; commit: string; tags: string[]; pushedA
 export type ApiReleasePlan = ReturnType<typeof prepareApiRelease>;
 
 export const API_DIGEST_PARAMETER = 'apiImageDigest';
+/** Alarms in DuskReleaseAccessSingapore that gate and watch automatic releases. */
+export const RELEASE_ALARM_NAMES = { unhealthyTargets: 'DuskApiReleaseUnhealthyTargets', serverErrors: 'DuskApiRelease5xx' } as const;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 export const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 // publish-aws-images.yml tags each push <commit>-<run id>-<run attempt>.
@@ -38,6 +40,12 @@ function commitOf(detail: ImageDetail): string | undefined {
   const commits = new Set((detail.imageTags ?? []).map(tag => PUBLISHED_TAG.exec(tag)?.[1]).filter(Boolean));
   if (commits.size > 1) throw new Error(`Image ${detail.imageDigest} carries tags for several commits`);
   return [...commits][0];
+}
+
+/** The commit the main image workflow built an image from, or null when its tags don't say. */
+export function publishedCommit(details: ImageDetail[], digest: string): string | null {
+  const detail = details.find(d => d.imageDigest === digest);
+  try { return (detail && commitOf(detail)) ?? null; } catch { return null; }
 }
 
 /** Pick the API image to release from ECR DescribeImages results. */
@@ -119,10 +127,13 @@ export function prepareApiRelease(source: Template, parameters: StackParameter[]
   }
   for (const task of tasks)
     if (Object.values(services).filter(t => t === task).length !== 1) throw new Error(`Expected exactly one service for ${task}`);
+  // The containers that run the API image, so a rollout can be checked digest by digest.
+  const imageContainers = Object.fromEntries(tasks.map(id => [id,
+    containers(source.Resources[id]).filter(c => reads(c.Image, API_DIGEST_PARAMETER)).map(c => c.Name as string)]));
   const template = structuredClone(source);
   const templateChanges = assertApiOnlyTemplate(source, template, apiTask);
   return {
-    template, templateChanges, apiTask, tasks, services,
+    template, templateChanges, apiTask, tasks, services, imageContainers,
     keepers: [...keeperTasks, ...keeperServices],
     partnerOrigins: value(apiContainer(source, apiTask), 'DUSK_PARTNER_ORIGINS') ?? null,
     apiImageDigest: { from: current, to: apiDigest },
@@ -205,9 +216,146 @@ export function renderApiReleaseMarkdown(summary: any): string {
   else {
     lines.push(`- **Change set:** \`${changeSet.name}\` (${changeSet.status})`, '', '| Resource | Type | Action | Replacement |', '| --- | --- | --- | --- |');
     for (const c of changeSet.changes) lines.push(`| ${c.id} | ${c.type} | ${c.action} | ${c.replacement ?? ''} |`);
-    lines.push('', changeSet.reviewed
-      ? `Checked: only the API image tasks and their services change. **Not executed.** Review it in the [CloudFormation console](${changeSet.console}), then execute it there.`
-      : `**Rejected${changeSet.deleted ? ' and deleted' : '; delete it unexecuted'}. Do not deploy.** ${changeSet.problem}`);
+    lines.push('', !changeSet.reviewed
+      ? `**Rejected${changeSet.deleted ? ' and deleted' : '; delete it unexecuted'}. Do not deploy.** ${changeSet.problem}`
+      : changeSet.executed ? 'Checked: only the API image tasks and their services change. **Executed by the automatic release.**'
+        : changeSet.deleted ? 'Checked, then **deleted unexecuted**: the automatic release refused to start.'
+          : `Checked: only the API image tasks and their services change. **Not executed.** Review it in the [CloudFormation console](${changeSet.console}), then execute it there.`);
   }
+  return lines.join('\n') + '\n';
+}
+
+// ---------------------------------------------------------------------------
+// Automatic releases after a merge to main.
+//
+// A merge releases the API on its own only when every file that changed since
+// the LIVE API image's commit is either copied into the API image or known not
+// to affect it. Anything else (protocol pin, database schema, infrastructure,
+// task settings, unknown paths) holds the release for a human, because the API
+// would have to ship together with something this workflow does not deploy.
+
+/** Exactly what Dockerfile.dusk-api copies (protocol/ is copied too, but holds: see below). */
+export const API_IMAGE_FILES = [/^Dockerfile\.dusk-api$/, /^api\/(package\.json|package-lock\.json|tsconfig\.json)$/, /^api\/(src|public)\//];
+/** Paths that cannot change the API image or what has to ship with it. */
+const UNRELATED_FILES = [
+  /^api\//, // the rest of api/ (scripts, vendor, notes) is not in the image
+  /^(indexer|grpc|docs|scripts)\//, // other images and tooling, released by hand
+  /^\.github\//,
+  /^deploy\/aws\/infra\/(scripts|test)\//,
+  /^deploy\/aws\/infra\/(package\.json|package-lock\.json)$/,
+  /^Dockerfile\.(indexer|dusk-indexer|grpc)$/,
+  /^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|rustfmt\.toml|taplo\.toml)$/,
+  /^(package\.json|bun\.lock|tsconfig\.json|tsconfig-base\.json|test-[a-z-]+\.js)$/,
+  /^railway\.[a-z-]+\.toml$/,
+  /(^|\/)[^/]+\.md$/, // .dockerignore keeps every Markdown file out of images
+];
+
+export type ChangedFiles = { api: string[]; held: string[]; unrelated: string[] };
+export function classifyChangedFiles(files: string[]): ChangedFiles {
+  const result: ChangedFiles = { api: [], held: [], unrelated: [] };
+  for (const file of files) {
+    if (API_IMAGE_FILES.some(p => p.test(file))) result.api.push(file);
+    else if (UNRELATED_FILES.some(p => p.test(file))) result.unrelated.push(file);
+    else result.held.push(file);
+  }
+  return result;
+}
+
+/** How the target commit relates to the live API image's commit in git history. */
+export type CommitRelation = 'same' | 'descendant' | 'ancestor' | 'diverged' | 'unknown';
+export type AutoDeployDecision = {
+  action: 'deploy' | 'skip' | 'hold'; reason: string;
+  liveCommit: string | null; targetCommit: string; relation: CommitRelation | null;
+  apiFiles: string[]; heldFiles: string[]; unrelatedFiles: number;
+};
+
+export function decideApiAutoDeploy(input: {
+  liveCommit: string | null; targetCommit: string; relation: CommitRelation | null; files: string[];
+}): AutoDeployDecision {
+  const base = { liveCommit: input.liveCommit, targetCommit: input.targetCommit, relation: input.relation, apiFiles: [], heldFiles: [], unrelatedFiles: 0 };
+  if (!input.liveCommit)
+    return { ...base, action: 'hold', reason: 'The live API image has no published commit tag, so its source cannot be compared. Release this one by hand.' };
+  if (input.relation === 'same') return { ...base, action: 'skip', reason: 'This commit is already the live API.' };
+  if (input.relation === 'ancestor')
+    return { ...base, action: 'skip', reason: 'This commit is older than the live API; a newer release already went out.' };
+  if (input.relation !== 'descendant')
+    return { ...base, action: 'hold', reason: `This commit does not descend from the live API commit ${input.liveCommit} (${input.relation ?? 'unknown'}). Release it by hand.` };
+  const files = classifyChangedFiles(input.files);
+  const decided = { ...base, apiFiles: files.api, heldFiles: files.held, unrelatedFiles: files.unrelated.length };
+  if (!files.api.length) return { ...decided, action: 'skip', reason: 'No file in the API image changed since the live API.' };
+  if (files.held.length)
+    return { ...decided, action: 'hold', reason: 'Files that must ship with a human release changed since the live API. Release the API by hand once; automatic releases resume after that.' };
+  return { ...decided, action: 'deploy', reason: 'Only API image files (and files that cannot affect it) changed since the live API.' };
+}
+
+const IDLE_STACK = ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'];
+/** Refuse to execute unless the stack is idle and no other change set is waiting for someone. */
+export function assertReadyToExecute(stack: { StackStatus: string }, changeSets: any[], name: string) {
+  if (!IDLE_STACK.includes(stack.StackStatus)) throw new Error(`${stack.StackStatus}: the service stack is busy`);
+  const waiting = changeSets.filter(c => c.ChangeSetName !== name && c.Status !== 'FAILED'
+    && !['OBSOLETE', 'EXECUTE_COMPLETE', 'EXECUTE_FAILED'].includes(c.ExecutionStatus));
+  if (waiting.length)
+    throw new Error(`Another change set is waiting for review: ${waiting.map(c => c.ChangeSetName).join(', ')}. Execute or delete it first.`);
+}
+
+/** Problems with the release gate alarms: missing, or already firing. */
+export function alarmProblems(alarms: { AlarmName: string; StateValue: string }[]): string[] {
+  const problems: string[] = [];
+  for (const name of Object.values(RELEASE_ALARM_NAMES)) {
+    const alarm = alarms.find(a => a.AlarmName === name);
+    if (!alarm) problems.push(`release gate ${name} is missing`);
+    else if (alarm.StateValue === 'ALARM') problems.push(`${name} is in ALARM`);
+  }
+  return problems;
+}
+
+export type RolloutExpectation = { taskDefinition: string; containers: string[] };
+/**
+ * Problems with an ECS rollout: each service must have finished a single
+ * deployment of the expected task definition, run its desired count, and every
+ * running task must report the expected image digest for the image containers.
+ */
+export function rolloutProblems(input: {
+  expected: Record<string, RolloutExpectation>; services: any[]; tasks: Record<string, any[]>; digest: string;
+}): string[] {
+  const problems: string[] = [];
+  for (const [arn, want] of Object.entries(input.expected)) {
+    const name = arn.split('/').pop();
+    const service = input.services.find(s => s.serviceArn === arn);
+    if (!service) { problems.push(`${name}: not found`); continue; }
+    const deployments: any[] = service.deployments ?? [];
+    if (deployments.length !== 1) problems.push(`${name}: ${deployments.length} deployments in progress`);
+    const primary = deployments.find(d => d.status === 'PRIMARY');
+    if (primary?.taskDefinition !== want.taskDefinition) problems.push(`${name}: runs ${primary?.taskDefinition ?? 'nothing'}, not ${want.taskDefinition}`);
+    if (primary && primary.rolloutState !== 'COMPLETED') problems.push(`${name}: rollout ${primary.rolloutState}`);
+    if (!service.desiredCount || service.runningCount !== service.desiredCount)
+      problems.push(`${name}: ${service.runningCount}/${service.desiredCount} tasks running`);
+    const tasks = (input.tasks[arn] ?? []).filter(t => t.lastStatus === 'RUNNING');
+    if (tasks.length !== service.desiredCount) problems.push(`${name}: ${tasks.length} running tasks, expected ${service.desiredCount}`);
+    for (const task of tasks) {
+      if (task.taskDefinitionArn !== want.taskDefinition) problems.push(`${name}: task ${task.taskArn} runs ${task.taskDefinitionArn}`);
+      for (const container of want.containers) {
+        const digest = task.containers?.find((c: any) => c.name === container)?.imageDigest;
+        const shown = (d?: string) => d ? d.replace(/^(sha256:[0-9a-f]{12})[0-9a-f]+$/, '$1…') : 'no image';
+        if (digest !== input.digest) problems.push(`${name}: container ${container} runs ${shown(digest)}, not ${shown(input.digest)}`);
+      }
+    }
+  }
+  return problems;
+}
+
+/** Markdown for the automatic release part of a job summary. */
+export function renderAutoDeployMarkdown(auto: any): string {
+  const d = auto.decision;
+  const lines = [`### Automatic API release: ${auto.outcome ?? d.action}`, '', d.reason, ''];
+  if (d.liveCommit) lines.push(`- **Live API commit:** \`${d.liveCommit}\``);
+  lines.push(`- **This commit:** \`${d.targetCommit}\``);
+  if (d.apiFiles.length) lines.push(`- **API image files changed:** ${d.apiFiles.length}`);
+  if (d.heldFiles.length) {
+    const shown = d.heldFiles.slice(0, 20).map((f: string) => `\`${f}\``).join(', ');
+    lines.push(`- **Needs a human release:** ${shown}${d.heldFiles.length > 20 ? ` and ${d.heldFiles.length - 20} more` : ''}`);
+  }
+  for (const step of auto.steps ?? []) lines.push(`- ${step}`);
+  if (auto.problems?.length) lines.push('', '**Problems:**', ...auto.problems.map((p: string) => `- ${p}`));
   return lines.join('\n') + '\n';
 }
