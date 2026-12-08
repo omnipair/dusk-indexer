@@ -1,4 +1,5 @@
 import { projectBorrowController } from './duskBorrowController';
+import { projectConcentratedCurve, withRecenterFunding, withRecenterTime } from './duskConcentratedCurve';
 import { marketAccountLayout, marketLayoutVersion } from './duskProtocolSchema';
 import { projectOraclePolicy, oracleReportAccounts } from './duskOraclePolicy';
 /**
@@ -463,7 +464,9 @@ export async function marketPayload(
   const capacities = await currentMarketCapacities(snapshot,
     process.env.DUSK_PREVIEW_PAYER?.trim() || envelope.programUpgradeAuthority);
   const projected = await withProviderDisplayPrices(projectMarketSnapshot(snapshot,undefined,capacities),envelope.deploymentIdentitySha256);
-  const withHlp = await withHlpRates(projected,envelope.deploymentIdentitySha256);
+  const placed = withRecenterFunding(await withRecenterTime(projected,() => initializeRuntime().connection),
+    async () => ('programBinarySha256' in envelope ? envelope as DuskDeploymentEnvelope : deploymentEnvelope()));
+  const withHlp = await withHlpRates(placed,envelope.deploymentIdentitySha256);
   const { withTrancheRates } = await import('./duskTrancheRates');
   return withTrancheRates(withHlp,envelope.deploymentIdentitySha256);
 }
@@ -567,6 +570,7 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
     swapFeeBps: config.swapFeeBps,
     config,
     tranches: trancheProjection(marketAccount, sourceSlot),
+    concentratedCurve: marketKindFromConfig(config) === 'concentrated' ? projectConcentratedCurve(marketAccount, sourceSlot) : null,
     borrowController: preview === null ? null : projectBorrowController(marketAccount,sourceSlot),
     tranchePolicy: (() => {
       const policy = field<Record<string, unknown> | undefined>(marketAccount, 'tranchePolicy', 'tranche_policy');
@@ -641,6 +645,15 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
       ),
       isolatedQuotePrincipal: stringValue(
         field(debt, 'isolatedQuotePrincipal', 'isolated_quote_principal'),
+      ),
+      // Gross collateral atoms held by debt-bearing leverage positions, per
+      // collateral mint. The program prices new leverage margin from this
+      // exposure against its reference depth.
+      leverageBaseCollateral: stringValue(
+        field(debt, 'leverageBaseCollateral', 'leverage_base_collateral'),
+      ),
+      leverageQuoteCollateral: stringValue(
+        field(debt, 'leverageQuoteCollateral', 'leverage_quote_collateral'),
       ),
       baseSwapFeeCustodyBalance: stringValue(
         field(baseFees, 'swapFeeCustodyBalance', 'swap_fee_custody_balance'),
@@ -734,6 +747,18 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
       quoteIsolatedDebt: previewValue('quote','isolatedDebt','isolated_debt'),
       baseHlpFundingDebt: previewValue('base','hlpFundingDebt','hlp_funding_debt'),
       quoteHlpFundingDebt: previewValue('quote','hlpFundingDebt','hlp_funding_debt'),
+      // Borrow underwriting inputs, as the preview returned them. Market health
+      // values collateral at the lower of the two price EMAs; the conservative
+      // depth is the debt-token depth of the pessimistic pool copy (in NAD),
+      // and the daily borrow limit is a governed share of it (raw atoms).
+      baseDirectionalPriceEmaNad: previewValue('base','directionalPriceEmaNad','directional_price_ema_nad'),
+      quoteDirectionalPriceEmaNad: previewValue('quote','directionalPriceEmaNad','directional_price_ema_nad'),
+      baseConservativeDepthNad: previewValue('base','conservativeDepthNad','conservative_depth_nad'),
+      quoteConservativeDepthNad: previewValue('quote','conservativeDepthNad','conservative_depth_nad'),
+      baseDailyBorrowLimit: previewValue('base','dailyBorrowLimit','daily_borrow_limit'),
+      quoteDailyBorrowLimit: previewValue('quote','dailyBorrowLimit','daily_borrow_limit'),
+      baseDailyBorrowRemaining: previewValue('base','dailyBorrowRemaining','daily_borrow_remaining'),
+      quoteDailyBorrowRemaining: previewValue('quote','dailyBorrowRemaining','daily_borrow_remaining'),
       stateBasis: snapshot.basis,
       previewStatus: preview === null ? 'unavailable' : 'available',
       // Why the preview failed, beside the status it explains. Null while it
