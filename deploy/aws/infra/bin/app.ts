@@ -5,6 +5,7 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
+import { ReleaseAccessStack } from '../lib/release-access.js';
 
 const app = new App();
 const configPath = process.env.DUSK_AWS_CONFIG ?? new URL('../release.config.json', import.meta.url);
@@ -27,6 +28,8 @@ const mainServices = parity.services.filter(s => !['timescaledb', 'dusk-indexer'
 const indexerServices = parity.services.filter(s => s.name === 'dusk-indexer');
 const mainSecrets = new RuntimeSecretsStack(app, 'DuskSecretsSingapore', { ...common, env: primaryEnv, services: mainServices });
 const westSecrets = new RuntimeSecretsStack(app, 'DuskSecretsOregon', { ...common, env: westEnv, services: indexerServices });
+// Standalone: creating it updates no deployed stack. Prepares API change sets only.
+new ReleaseAccessStack(app, 'DuskReleaseAccessSingapore', { ...common, env: primaryEnv });
 
 // Foundation creation and secret/image preparation precede task creation.
 // Runtime custody and protocol checks remain enforced by the keeper binary.
