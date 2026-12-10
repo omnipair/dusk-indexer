@@ -233,6 +233,24 @@ test('the fee family\'s schedule beyond the base fee is published with the AMM c
   assert.equal(payload.config.amm.launchFeeDecayMode,1); assert.equal(payload.config.amm.launchRateLimitReferenceNad,'5');
   assert.equal(payload.config.amm.launchMarketNumberOfPeriods,0);
 });
+test('the live concentration ramp record comes from the same market bank, with or without a preview',() => {
+  const sample = liveFixture(),slot = sample.snapshot.slot;
+  const idle = projectMarketSnapshot(sample.snapshot,sample.references) as any;
+  assert.equal(idle.concentrationRamp.active,false); assert.equal(idle.concentrationRamp.sourceSlot,slot);
+  sample.market.amm.concentration_ramp = { active: true,
+    start: { peak_amplification_nad: new BN('6000000000'),core_half_width_bps: 120,fade_width_bps: 240 },
+    target: { peak_amplification_nad: new BN('18446744073709551615'),core_half_width_bps: 50,fade_width_bps: 65535 },
+    start_slot: new BN(471_400_000),end_slot: new BN(471_516_000),last_attempt_slot: new BN(471_400_100) };
+  const snapshot = { ...sample.snapshot,marketAccount: { ...sample.snapshot.marketAccount,
+    data: encodeFixtureAccount('Market',sample.market).toString('base64') } };
+  const expected = { schemaVersion: 'dusk-concentration-ramp.v1',sourceSlot: slot,active: true,
+    start: { peakAmplificationNad: '6000000000',coreHalfWidthBps: 120,fadeWidthBps: 240 },
+    target: { peakAmplificationNad: '18446744073709551615',coreHalfWidthBps: 50,fadeWidthBps: 65535 },
+    startSlot: '471400000',endSlot: '471516000',lastAttemptSlot: '471400100' };
+  assert.deepEqual((projectMarketSnapshot(snapshot,sample.references) as any).concentrationRamp,expected);
+  const unavailable = projectMarketSnapshot({ ...snapshot,preview: null,basis: 'rpc-account',previewUnavailable: true },sample.references) as any;
+  assert.deepEqual(unavailable.concentrationRamp,expected);
+});
 test('hLP vaults and their mint supplies come from the preview bank, with capacity from later previews',() => {
   const sample = liveFixture(),slot = sample.snapshot.slot;
   const payload = projectMarketSnapshot(sample.snapshot,sample.references,capacities(slot)) as any;
