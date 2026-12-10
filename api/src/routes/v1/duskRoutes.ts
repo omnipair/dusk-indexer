@@ -1,3 +1,4 @@
+import { currentLeverageOwner } from '../../services/duskLeverageOwner';
 import { oracleFeedCatalog } from '../../services/duskOracleCatalog';
 import { currentPayload, payloadSelection } from '../../services/duskPayloads';
 import { openVirtualBookStream } from '../../services/duskSnapshotStream';
@@ -98,6 +99,10 @@ router.post('/previews/leverage-maximum', asyncRoute(async (req,res) => {
 }));
 
 router.get('/payloads', partnerStreams, asyncRoute(openDuskPayloadStream));
+
+router.get('/owners/:owner/leverage', asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'no-store').json(await currentLeverageOwner(req.params.owner));
+}));
 
 router.get('/owners/:owner/accounts/:kind', asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');

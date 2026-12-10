@@ -1,3 +1,6 @@
+import { listenLeverageOwner } from './duskLeverageNotices';
+import { displayPublicKey } from './duskOwnerAccounts';
+import { duskInvalidationListenerReady } from './duskInvalidationService';
 import type { Server as HttpServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { Server } from 'socket.io';
@@ -36,12 +39,17 @@ export interface DuskSocketSources {
     has(selection: VirtualBookSelection): boolean;
     partnerOnly(): number;
   };
+  owner?(owner: string, wake: (slot: number | null) => void): () => void;
   changes(sink: DuskChangeSink): { ready: Promise<void>; close(): void };
 }
 const sources: DuskSocketSources = {
   payload: payloadHub,
   book: virtualBookHub,
   changes: openDuskChangeFeed,
+  owner(owner, wake) {
+    if (!duskInvalidationListenerReady()) throw new Error('Owner change listener unavailable');
+    return listenLeverageOwner(owner,wake);
+  },
 };
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -138,9 +146,13 @@ export function createDuskSocketServer(
           respond(false, 'subscription-capacity');
           return;
         }
+        let owner: string | undefined;
         let selection: PayloadSelection | VirtualBookSelection | undefined;
         try {
-          if (channel === 'changes') {
+          if (channel === 'leverage-owner') {
+            if (!isRecord(request.selection) || Object.keys(request.selection).length !== 1) throw new Error();
+            owner = displayPublicKey(request.selection.owner);
+          } else if (channel === 'changes') {
             if (request.selection !== undefined) throw new Error();
           } else if (channel === 'payload' && isRecord(request.selection)) {
             const input = { ...request.selection };
@@ -175,7 +187,7 @@ export function createDuskSocketServer(
         // join a live topic, and start one only while fewer than
         // PARTNER_TOPIC_BUDGET are watched by partners alone. Check and
         // subscribe run in one tick.
-        if (partner && channel !== 'changes') {
+        if (partner && (channel === 'payload' || channel === 'virtual-book')) {
           const starts =
             channel === 'payload'
               ? !feeds.payload.has(selection as PayloadSelection)
@@ -259,7 +271,15 @@ export function createDuskSocketServer(
         subscriptions++;
         respond(true);
         try {
-          if (channel === 'changes') {
+          if (owner) {
+            if (!feeds.owner) throw new Error('Owner feed unavailable');
+            const wake = (slot: number | null) => {
+              if (slot === null) return fail();
+              send('dusk-leverage-owner', {owner,slot,sequence:++sequence});
+            };
+            unsubscribe = feeds.owner(owner,wake);
+            wake(0);
+          } else if (channel === 'changes') {
             const feed = feeds.changes({
               start() {},
               write: (frame) => send('dusk-change', frame),
