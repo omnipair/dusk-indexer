@@ -1,3 +1,4 @@
+import { perfMetrics } from '../utils/perfMetrics';
 import { captureOracleValuations } from './duskOracleValuation';
 import { randomUUID } from 'node:crypto';
 import type { Dusk, LeveragePosition } from '@omnipair/dusk-sdk';
@@ -69,7 +70,7 @@ export async function captureWalletSnapshot(
   // These independent reads belong to the same deployment. Join them before
   // previews, whose slot floors and final inventory verification still apply.
   const [accounts, borrowPositions, hlpBalances, juniorExits] = await Promise.all([
-    deps.accounts(dusk, selection, deployment, signal),
+    perfMetrics.measure('wallet.rpc.inventory', () => deps.accounts(dusk, selection, deployment, signal)),
     deps.borrowPositions({ owner }),
     deps.hlpBalances(owner),
     deps.juniorExits(owner),
@@ -96,12 +97,12 @@ export async function captureWalletSnapshot(
   const [valuations, orders, oracleValuations, borrowValuations, lpPerformance] = await Promise.all([
     completeBatch(open, async (row) => {
       try {
-        return await deps.valuation(
+        return await perfMetrics.measure('wallet.rpc.close-valuation', () => deps.valuation(
           dusk,
           { owner, address: row.address },
           captureDeployment,
           signal,
-        );
+        ));
       } catch (error) {
         if (
           !(error instanceof DuskLeverageValuationUnavailable) ||
@@ -163,7 +164,7 @@ export async function captureWalletSnapshot(
     ...borrowValuations.map((row) => row.sourceSlot),
     ...hlpPositions.map((row) => row.sourceSlot),
   );
-  const verified = await deps.accounts(
+  const verified = await perfMetrics.measure('wallet.rpc.inventory', () => deps.accounts(
     dusk,
     selection,
     {
@@ -178,7 +179,7 @@ export async function captureWalletSnapshot(
       ),
     },
     signal,
-  );
+  ));
   if (JSON.stringify(accounts.accounts) !== JSON.stringify(verified.accounts))
     throw new Error('Wallet positions changed during capture');
   const cashFlowPositions = accounts.accounts.flatMap(row => {
@@ -187,7 +188,7 @@ export async function captureWalletSnapshot(
       openedSlot:Number(p.openedSlot.toString()),marginRaw:p.marginAmount.toString(),
       collateralRaw:p.collateralAmount.toString(),debtShares:p.debtShares.toString()}];
   });
-  const cashFlows = await deps.cashFlows(owner,cashFlowPositions,deployment.sourceSlot).catch(() =>
+  const cashFlows = await perfMetrics.measure('wallet.db.cash-flows', () => deps.cashFlows(owner,cashFlowPositions,deployment.sourceSlot)).catch(() =>
     cashFlowPositions.map(p => ({address:p.address,market:p.market,openedSlot:p.openedSlot,
       sourceSlot:verified.sourceSlot,status:'unavailable' as const,reason:'history-unavailable' as const})));
   for (const value of valuations) {
