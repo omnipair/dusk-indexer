@@ -105,7 +105,10 @@ export const payloadLifetime = (selection: PayloadSelection) =>
 export async function capturePayload(
   selection: PayloadSelection,
 ): Promise<PayloadEnvelope> {
-  const observedAt = Date.now();
+  const capturedAt = Date.now();
+  // A wallet frame that reuses a close quote is dated to that quote, so the
+  // envelope and the wallet snapshot inside it expire together.
+  let observedAt = capturedAt;
   const result = await withDeploymentRead<unknown>(async (deployment) => {
     if (selection.kind === 'wallet' || selection.kind === 'wallet-assets' || selection.kind === 'statistics') {
       const { dusk, boundary } = await displayRuntime();
@@ -121,15 +124,17 @@ export async function capturePayload(
                 deployment,
                 controller.signal,
                 undefined,
-                observedAt,
+                capturedAt,
               ))
             : selection.kind === 'wallet-assets'
-            ? await captureWalletAssets(dusk,boundary,selection.owner,deployment,controller.signal,undefined,observedAt)
+            ? await captureWalletAssets(dusk,boundary,selection.owner,deployment,controller.signal,undefined,capturedAt)
             : await captureStatisticsSnapshot(
                 selection.range,
                 deployment,
                 controller.signal,
               );
+        if ('observedAt' in data)
+          observedAt = Math.min(observedAt, data.observedAt);
         return {
           data,
           sourceSlot: Math.max(
@@ -158,7 +163,7 @@ export async function capturePayload(
         sourceSlot,
       };
     }
-    const until = new Date(Math.floor(observedAt / 1000) * 1000).toISOString();
+    const until = new Date(Math.floor(capturedAt / 1000) * 1000).toISOString();
     if (selection.kind === 'trades') {
       const data = await listEventHistory({
         version: 2,

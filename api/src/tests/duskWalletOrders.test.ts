@@ -15,6 +15,7 @@ import { readDuskOrders } from '../services/duskOrderCapture';
 import {
   captureWalletSnapshot,
   walletCaptureDependencies,
+  createCloseValuationCache,
 } from '../services/duskWalletSnapshot';
 import type { AccountInfo } from '@solana/web3.js';
 import { hlpCohortAddress } from '../services/duskHlpCohort';
@@ -122,6 +123,7 @@ async function fixture() {
       accounts: [],
     }),
     valuation: walletCaptureDependencies.valuation,
+    closeValuations: createCloseValuationCache(0),
     orders: (options) =>
       readDuskOrders({ ...options, previewPayer: undefined }),
     borrowPositions: async () => ({ positions: [], sourceSlot: 1010 }),

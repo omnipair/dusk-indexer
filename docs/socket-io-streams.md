@@ -43,6 +43,9 @@ characters), a `channel`, and the corresponding `selection`:
 | `changes` | omitted | `dusk-change` |
 | `payload` | `{kind: "markets"}` | `dusk-payload` |
 | `payload` | `{kind: "wallet", owner}` | `dusk-payload` |
+| `payload` | `{kind: "wallet-assets", owner}` | `dusk-payload` |
+| `leverage-owner` | `{owner}` | `dusk-leverage-owner` |
+| `holdings-owner` | `{owner}` | `dusk-holdings-owner` |
 | `payload` | `{kind: "statistics", range: "24h" \| "all"}` | `dusk-payload` |
 | `payload` | `{kind: "trades", market}` | `dusk-payload` |
 | `payload` | `{kind: "candles", market, side: "base" \| "quote", resolutionSeconds}` | `dusk-payload` |
@@ -57,7 +60,10 @@ immediately, then applies its existing deployment/freshness/continuity validatio
 An acknowledgement proves delivery only, not validation or transaction execution.
 
 `dusk:unsubscribe` takes the id string. `dusk:error` carries `{id, code}` and ends
-that subscription. Disconnect releases all producers owned by that connection.
+that subscription. `code` is `stream-capacity` when the subscription's pool is
+full (clients fall back to polling the matching snapshot endpoint and retry the
+stream) and `stream-unavailable` for every other failure. A refused connection
+fails its handshake with the message `Stream capacity reached`. Disconnect releases all producers owned by that connection.
 Errors contain fixed codes, never raw database/RPC errors or credentials.
 
 Reconnect is owned by the webapp's existing exponential backoff controllers
@@ -77,19 +83,26 @@ wrong-selection, and incompatible-deployment frames.
   `Stream capacity reached` error. The budget keys on the browser-set Origin
   header; a partner's own backend can send any Origin and is trusted by
   agreement to run one relay subscriber, not one socket per user.
-- Each shared hub (payload, virtual book) runs at most 16 topics, one per
-  distinct selection. Joining a topic that is already live adds no producer
+- A distinct selection runs one shared producer. Joining a topic that is already live adds no producer
   and is always allowed. A partner subscription may start a new topic only
   while fewer than 4 topics in that hub are watched by partners alone;
   otherwise it is refused with `subscription-capacity`. Partners thus start
   at most 4 topics per hub however many the webapp runs, and the webapp keeps
-  the other 12. A topic stops counting once a webapp subscriber also watches
+  the remaining capacity. A topic stops counting once a webapp subscriber also watches
   it; one the webapp leaves while partners still watch it counts again.
 - The legacy SSE streams (`/payloads`, `/virtual-book/:market/stream`,
   `/changes`) share the same hubs without this budget, so they answer partner
   origins with HTTP 403; partners use Socket.IO.
-- Existing snapshot hubs retain their 16-topic caps; identical selections share
-  a producer, including with compatibility SSE clients.
+- Topic pools per API process: wallet payloads `DUSK_WALLET_STREAM_CAPACITY`
+  (default 32), shared payloads `DUSK_SHARED_STREAM_CAPACITY` (default 32),
+  wallet-assets payloads 128, and virtual books 16. The leverage-owner and
+  holdings-owner channels send wallet change notices outside the payload pools.
+  Wallets can subscribe to the same markets payload for valuations. Joining a running topic always succeeds; identical selections
+  share a producer, including with compatibility SSE clients.
+- Every refusal (sockets, subscriptions, topic pools, SSE streams, change feeds)
+  logs `Dusk stream capacity reached {pool, capacity, active, refused}` at most
+  once a minute per pool. The `StreamCapacityReached` CloudWatch alarm fires on
+  any such line in five minutes.
 - 60 subscribe/unsubscribe commands per socket per 10 seconds.
 - 16 KiB incoming packets; 2 MiB maximum outgoing frame.
 - One frame awaiting acknowledgement per subscription, plus at most 32 queued

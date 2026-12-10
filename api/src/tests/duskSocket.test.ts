@@ -27,6 +27,7 @@ async function harness(
   acknowledge = true,
   origin = 'https://webapp.example',
   partners = '',
+  payloadCapacity = 16,
 ) {
   let revision = 'r1',
     identity = 'a'.repeat(64),
@@ -41,6 +42,8 @@ async function harness(
   const payload = createDuskSnapshotHub<PayloadSelection, SnapshotValue>(
     snapshot,
     JSON.stringify,
+    0,
+    { pool: 'payloads', capacity: payloadCapacity },
   );
   const book = createDuskSnapshotHub<VirtualBookSelection, SnapshotValue>(
     snapshot,
@@ -420,6 +423,33 @@ test('brief acknowledgement latency queues frames in sequence instead of droppin
   acknowledgements.shift()!();
   assert.equal(secondFrame.data.sequence, 2);
   assert.equal(secondFrame.data.streamId, firstFrame.data.streamId);
+  assert.equal(h.payload.size, 1);
+});
+
+test('a full pool answers stream-capacity, not an outage, and the other feeds keep flowing', async (t) => {
+  const warnings = t.mock.method(console, 'warn', () => {}).mock;
+  const h = await harness(t, true, undefined, '', 1);
+  let received = next(h.socket);
+  assert.equal(
+    (await subscribe(h.socket, 'markets', 'payload', { kind: 'markets' })).ok,
+    true,
+  );
+  await received;
+  const refused = next(h.socket, 'dusk:error');
+  assert.equal(
+    (await subscribe(h.socket, 'stats', 'payload', { kind: 'statistics', range: '24h' })).ok,
+    true,
+  );
+  assert.deepEqual(await refused, { id: 'stats', code: 'stream-capacity' });
+  assert.equal(
+    warnings.calls.filter((call) => call.arguments[0] === 'Dusk stream capacity reached').length,
+    1,
+  );
+  received = next(h.socket);
+  h.update();
+  const frame = await received;
+  assert.equal(frame.id, 'markets');
+  assert.equal(JSON.parse(frame.data).data.revision, 'r2');
   assert.equal(h.payload.size, 1);
 });
 

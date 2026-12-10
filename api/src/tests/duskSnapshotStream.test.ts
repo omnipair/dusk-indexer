@@ -8,6 +8,7 @@ import {
   SNAPSHOT_FAILURE_LIMIT,
   snapshotFailureReason,
 } from '../services/duskSnapshotStream';
+import { DuskStreamCapacityError } from '../services/duskStreamCapacity';
 import {
   VIRTUAL_BOOK_MAX_AGE_MS,
   VirtualBookEnvelope,
@@ -425,4 +426,33 @@ test('SSE sequences snapshots, keeps an oversized frame open, and drops a reader
     assert.equal(res.writableEnded, true);
     assert.equal(unsubscribed, 1);
   }
+});
+test('a full pool refuses an SSE stream with 429 before any response headers', async () => {
+  const req = Object.assign(new EventEmitter(), {
+      params: { market: selection.market },
+      query: { groupingBps: '10' },
+    }),
+    res = new Sink();
+  let statuses = 0,
+    subscribed = 0;
+  res.status = () => {
+    statuses++;
+    return res;
+  };
+  await assert.rejects(
+    openVirtualBookStream(req as unknown as Request, res as unknown as Response, {
+      subscribe: () => {
+        subscribed++;
+        return () => {};
+      },
+      refusal: () => new DuskStreamCapacityError('virtual-book', 16),
+    }),
+    (error) =>
+      error instanceof DuskStreamCapacityError &&
+      error.status === 429 &&
+      error.code === 'stream-capacity',
+  );
+  assert.equal(statuses, 0, 'the error handler, not the stream, answers');
+  assert.equal(subscribed, 0);
+  assert.deepEqual(res.frames, []);
 });

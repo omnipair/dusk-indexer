@@ -218,6 +218,22 @@ export class ServicesStack extends Stack {
         environment.DUSK_API_URL = 'http://api.dusk-mainnet.internal:3000';
       }
       const logGroup = new logs.LogGroup(this, `${spec.name}Logs`, { retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.RETAIN });
+      if (props.primary && spec.name === 'dusk-api') {
+        // The API logs each full stream pool at most once a minute per pool.
+        // Any line means some viewers fell back from live updates to polling.
+        const refused = new logs.MetricFilter(this, 'StreamCapacityRefused', {
+          logGroup, metricNamespace: 'Dusk/Api', metricName: 'StreamCapacityRefused',
+          filterPattern: logs.FilterPattern.literal('"Dusk stream capacity reached"'),
+          metricValue: '1', defaultValue: 0,
+        });
+        new cloudwatch.Alarm(this, 'StreamCapacityReached', {
+          metric: refused.metric({ statistic: 'Sum', period: Duration.minutes(5) }),
+          threshold: 1, evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+          alarmDescription: 'dusk-api refused live streams because a pool is full; the log line names the pool. Raise DUSK_WALLET_STREAM_CAPACITY or DUSK_SHARED_STREAM_CAPACITY within the RPC budget',
+        });
+      }
       const container = task.addContainer(spec.name, {
         // A digest is a deploy-time parameter: build the @ reference explicitly
         // rather than asking CDK to distinguish an unresolved token from a tag.

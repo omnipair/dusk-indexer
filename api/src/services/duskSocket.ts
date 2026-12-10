@@ -14,6 +14,10 @@ import {
 } from './duskSnapshotStream';
 import { openDuskChangeFeed, DuskChangeSink } from './duskChangeStream';
 import {
+  DuskStreamCapacityError,
+  streamCapacityReporter,
+} from './duskStreamCapacity';
+import {
   allowsBrowserOrigin,
   browserOriginCallback,
   corsOrigins,
@@ -57,6 +61,8 @@ const sources: DuskSocketSources = {
   },
 };
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_SOCKETS = 128;
+const MAX_SUBSCRIPTIONS = 512;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const validId = (value: unknown): value is string =>
@@ -87,9 +93,17 @@ export function createDuskSocketServer(
     },
   });
   let subscriptions = 0;
+  const refuseSocket = streamCapacityReporter('sockets', MAX_SOCKETS);
+  const refuseSubscription = streamCapacityReporter(
+    'socket-subscriptions',
+    MAX_SUBSCRIPTIONS,
+  );
   // A partner's end users can never crowd out the webapp: each partner origin
   // has its own budget, and all partners together stay within theirs. Counting
   // live sockets (not reservations) cannot leak when a handshake is abandoned.
+  const refuseAllPartners = streamCapacityReporter('partner-sockets', MAX_PARTNER_SOCKETS);
+  const refusePartner = new Map([...partners].map(([origin, limit]) =>
+    [origin, streamCapacityReporter('partner-origin-sockets', limit)] as const));
   const partnerFull = (origin: string, limit: number) => {
     let own = 0,
       all = 0;
@@ -99,17 +113,27 @@ export function createDuskSocketServer(
       all++;
       if (peer === origin) own++;
     }
-    return own >= limit || all >= MAX_PARTNER_SOCKETS;
+    if (own >= limit) {
+      refusePartner.get(origin)?.(own);
+      return true;
+    }
+    if (all >= MAX_PARTNER_SOCKETS) {
+      refuseAllPartners(all);
+      return true;
+    }
+    return false;
   };
   io.use((socket, next) => {
+    const connected = io.of('/').sockets.size;
+    if (connected >= MAX_SOCKETS) {
+      refuseSocket(connected);
+      return next(new Error('Stream capacity reached'));
+    }
     const origin = socket.handshake.headers.origin;
     const limit = typeof origin === 'string' ? partners.get(origin) : undefined;
-    next(
-      io.of('/').sockets.size >= 128 ||
-        (origin !== undefined && limit !== undefined && partnerFull(origin, limit))
-        ? new Error('Stream capacity reached')
-        : undefined,
-    );
+    if (origin !== undefined && limit !== undefined && partnerFull(origin,limit))
+      return next(new Error('Stream capacity reached'));
+    next();
   });
   io.on('connection', (socket) => {
     const peer = socket.handshake.headers.origin;
@@ -147,7 +171,8 @@ export function createDuskSocketServer(
           return;
         }
         const { id, channel } = request;
-        if (active.has(id) || active.size >= 16 || subscriptions >= 512) {
+        if (active.has(id) || active.size >= 16 || subscriptions >= MAX_SUBSCRIPTIONS) {
+          if (subscriptions >= MAX_SUBSCRIPTIONS) refuseSubscription(subscriptions);
           respond(false, 'subscription-capacity');
           return;
         }
@@ -188,7 +213,7 @@ export function createDuskSocketServer(
           respond(false, 'invalid-selection');
           return;
         }
-        // Partners share each hub's 16 topics with the webapp: they may always
+        // Partners share topic capacity with the webapp: they may always
         // join a live topic, and start one only while fewer than
         // PARTNER_TOPIC_BUDGET are watched by partners alone. Check and
         // subscribe run in one tick.
@@ -226,10 +251,14 @@ export function createDuskSocketServer(
           subscriptions--;
           unsubscribe?.();
         };
-        const fail = () => {
+        // `stream-capacity` tells the client a pool is full, so it can poll;
+        // anything else is an outage it retries.
+        const fail = (
+          code: 'stream-unavailable' | 'stream-capacity' = 'stream-unavailable',
+        ) => {
           if (stopped) return;
           close();
-          socket.emit('dusk:error', { id, code: 'stream-unavailable' });
+          socket.emit('dusk:error', { id, code });
         };
         // One frame in flight; tolerate brief latency/bursts with a bounded FIFO.
         // Preserve sequence order, and force a full resync if a reader falls behind.
@@ -270,7 +299,7 @@ export function createDuskSocketServer(
           } else deliver({ event, data });
           return !stopped;
         };
-        const initialTimeout = setTimeout(fail, 25_000);
+        const initialTimeout = setTimeout(() => fail(), 25_000);
         initialTimeout.unref();
         active.set(id, close);
         subscriptions++;
@@ -289,10 +318,10 @@ export function createDuskSocketServer(
             const feed = feeds.changes({
               start() {},
               write: (frame) => send('dusk-change', frame),
-              close: fail,
+              close: () => fail(),
             });
             unsubscribe = feed.close;
-            void feed.ready.catch(fail);
+            void feed.ready.catch(() => fail());
           } else {
             const subscriber: Subscriber<SnapshotValue> = {
               snapshot(value) {
@@ -313,7 +342,7 @@ export function createDuskSocketServer(
                   },
                 );
               },
-              unavailable: fail,
+              unavailable: () => fail(),
               partner,
             };
             unsubscribe =
@@ -329,8 +358,12 @@ export function createDuskSocketServer(
           }
           // Cached snapshots and producer errors may arrive synchronously.
           if (stopped) unsubscribe();
-        } catch {
-          fail();
+        } catch (error) {
+          fail(
+            error instanceof DuskStreamCapacityError
+              ? 'stream-capacity'
+              : 'stream-unavailable',
+          );
         }
       },
     );

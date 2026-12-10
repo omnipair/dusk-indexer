@@ -45,7 +45,11 @@ cache hits, delivery envelopes and SSE heartbeats never extend its lifetime.
 Clients still independently verify deployment identity through RPC. These
 snapshots are display-only and cannot enable or construct a transaction.
 
-Capacity is bounded to 16 active selections and 128 streams per API process.
+Capacity is bounded to 16 active book selections and 128 streams per API process
+(payload feeds have their own pools; see [Socket.IO streams](socket-io-streams.md#bounds-and-checks)).
+A refused selection is a `DuskStreamCapacityError` (HTTP 429, socket code
+`stream-capacity`) and logs `Dusk stream capacity reached` at most once a minute
+per pool.
 Slow streams close instead of buffering. Captures time out; retries reconnect
 with a full snapshot. API shutdown closes its snapshot streams. Rows are
 replaceable ephemeral state, never canonical history or ingestion coverage;
