@@ -78,6 +78,17 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.equal(keeperMemory.Metrics.find((metric:any)=>metric.Expression)?.Expression,'reserved * 0.0625');
   const apiMemory = alarms.find(([name]) => name.startsWith('duskapiMemoryUtilizationHigh'))![1].Properties;
   assert.equal(apiMemory.MetricName,'MemoryUtilization','Service Connect task alarms retain their complete task-memory denominator');
+  const capacityFilters = Object.values(fleetTemplate.findResources('AWS::Logs::MetricFilter')) as any[];
+  assert.equal(capacityFilters.length, 1, 'only the API logs stream capacity refusals');
+  assert.equal(capacityFilters[0].Properties.FilterPattern, '"Dusk stream capacity reached"');
+  const apiLogs = Object.entries(fleetTemplate.findResources('AWS::Logs::LogGroup')).find(([name]) => name.startsWith('duskapiLogs'))!;
+  assert.equal(capacityFilters[0].Properties.LogGroupName.Ref, apiLogs[0], 'the filter watches the API log group');
+  const capacityAlarm = alarms.find(([name]) => name.startsWith('StreamCapacityReached'))![1].Properties;
+  assert.equal(capacityAlarm.MetricName, 'StreamCapacityRefused');
+  assert.equal(capacityAlarm.Namespace, 'Dusk/Api');
+  assert.equal(capacityAlarm.Threshold, 1);
+  assert.equal(capacityAlarm.TreatMissingData, 'notBreaching');
+  indexerTemplate.resourceCountIs('AWS::Logs::MetricFilter', 0);
   assert.ok(fleetTasks.every(t => t.Properties.NetworkMode === 'bridge' && t.Properties.RequiresCompatibilities.includes('EC2')));
   const capacity = Object.values(fleetTemplate.findResources('AWS::AutoScaling::AutoScalingGroup')) as any[];
   fleetTemplate.resourceCountIs('AWS::AutoScaling::LaunchConfiguration', 0);

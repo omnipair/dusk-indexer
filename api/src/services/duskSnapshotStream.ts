@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { currentVirtualBook, virtualBookSelection } from './duskVirtualBook';
+import {
+  DuskStreamCapacityError,
+  streamCapacityReporter,
+} from './duskStreamCapacity';
 
 export interface SnapshotValue {
   data: { revision: string; expiresAt: number };
@@ -53,12 +57,17 @@ export function snapshotFailureReason(error: unknown): string {
  * subscriber joining during the outage hears it too. No frame is delivered at
  * or past its `expiresAt`. A revision names one immutable capture, so a
  * repeated revision is never delivered twice and keeps its first expiry.
+ *
+ * At most `capacity` selections run at once. A new selection beyond that is
+ * refused with `DuskStreamCapacityError`; joining a running one always works.
  */
 export function createDuskSnapshotHub<S, T extends SnapshotValue>(
   read: (selection: S) => Promise<T | null>,
   keyFor: (selection: S) => string,
   minimumDeliveryLifetimeMs = 0,
+  { pool = 'virtual-book', capacity = 16 }: { pool?: string; capacity?: number } = {},
 ) {
+  const refuse = streamCapacityReporter(pool, capacity);
   const topics = new Map<
     string,
     {
@@ -72,14 +81,22 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
     }
   >();
   return {
+    /** The error `subscribe` would throw for this selection, already
+     * reported, or null. Lets an HTTP stream answer 429 before it commits to a
+     * 200 response. */
+    refusal(selection: S): DuskStreamCapacityError | null {
+      if (topics.has(keyFor(selection)) || topics.size < capacity) return null;
+      refuse(topics.size);
+      return new DuskStreamCapacityError(pool, capacity);
+    },
     subscribe(selection: S, subscriber: Subscriber<T>) {
       const key = keyFor(selection);
       let topic = topics.get(key);
       if (!topic) {
-        if (topics.size >= 16)
-          throw Object.assign(new Error('Market snapshot capacity reached'), {
-            status: 429,
-          });
+        if (topics.size >= capacity) {
+          refuse(topics.size);
+          throw new DuskStreamCapacityError(pool, capacity);
+        }
         topic = {
           listeners: new Set(),
           failures: 0,
@@ -190,6 +207,8 @@ export function createVirtualBookHub(read = currentVirtualBook) {
 }
 export const virtualBookHub = createVirtualBookHub();
 const active = new Set<() => void>();
+const MAX_HTTP_STREAMS = 128;
+const refuseHttpStream = streamCapacityReporter('http-streams', MAX_HTTP_STREAMS);
 /** Room for a backlog of roughly two maximum-size frames, never a queue that
  * grows with how far behind a reader falls. */
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
@@ -199,7 +218,8 @@ export function stopDuskSnapshotStreams() {
 export async function openVirtualBookStream(
   req: Request,
   res: Response,
-  source: Pick<typeof virtualBookHub, 'subscribe'> = virtualBookHub,
+  source: Pick<typeof virtualBookHub, 'subscribe'> &
+    Partial<Pick<typeof virtualBookHub, 'refusal'>> = virtualBookHub,
 ): Promise<void> {
   return openDuskSnapshotStream(
     req,
@@ -218,12 +238,18 @@ export async function openDuskSnapshotStream<S, T extends SnapshotValue>(
   res: Response,
   selection: S,
   eventName: string,
-  source: { subscribe(selection: S, subscriber: Subscriber<T>): () => void },
+  source: {
+    subscribe(selection: S, subscriber: Subscriber<T>): () => void;
+    refusal?(selection: S): Error | null;
+  },
 ): Promise<void> {
-  if (active.size >= 128)
-    throw Object.assign(new Error('Snapshot stream capacity reached'), {
-      status: 429,
-    });
+  if (active.size >= MAX_HTTP_STREAMS) {
+    refuseHttpStream(active.size);
+    throw new DuskStreamCapacityError('http-streams', MAX_HTTP_STREAMS);
+  }
+  // Refuse before the 200 and event-stream headers go out.
+  const refused = source.refusal?.(selection);
+  if (refused) throw refused;
   let stopped = false,
     sequence = 0,
     identity: string | undefined;
