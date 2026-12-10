@@ -2,6 +2,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { Pool } from 'pg';
 import pool from '../config/database';
 import { sharedDuskSnapshot } from '../services/duskSharedSnapshot';
 if (!process.env.DATABASE_URL)
@@ -68,4 +69,45 @@ test('failed computations share a cooldown and cannot renew old capture timestam
     'DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1',
     [key],
   );
+});
+
+test('a capture can read from a pool with a single connection', async () => {
+  const limited = new Pool({ connectionString: process.env.DATABASE_URL, max: 1, connectionTimeoutMillis: 1000 });
+  const key = `test:${randomUUID()}`;
+  try {
+    const value = await sharedDuskSnapshot({
+      key, identity, intervalMs: 1000,
+      compute: async () => (await limited.query('SELECT 42 AS value')).rows[0],
+    }, limited);
+    assert.deepEqual(value, { value: 42 });
+  } finally {
+    await limited.query('DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1', [key]);
+    await limited.end();
+  }
+});
+
+test('a worker that lost its lease returns the replacement and cannot overwrite it', async () => {
+  const key = `test:${randomUUID()}`;
+  const selection = { key, identity, intervalMs: 1000 };
+  let start!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const first = sharedDuskSnapshot({ ...selection, compute: async () => {
+    start();
+    await held;
+    return 'late';
+  } });
+  try {
+    await started;
+    await pool.query("UPDATE dusk_ingestion.live_snapshots SET refresh_after=clock_timestamp()-interval '1 second' WHERE snapshot_key=$1", [key]);
+    const next = await sharedDuskSnapshot({ ...selection, compute: async () => 'replacement' });
+    assert.equal(next, 'replacement');
+    finish();
+    assert.equal(await first, 'replacement');
+    assert.equal((await pool.query('SELECT payload FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1', [key])).rows[0].payload, 'replacement');
+  } finally {
+    finish();
+    await first;
+    await pool.query('DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1', [key]);
+  }
 });

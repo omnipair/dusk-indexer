@@ -1,3 +1,4 @@
+import { perfMetrics } from '../utils/perfMetrics';
 import { MIN_AMOUNT_DECIMALS } from '@omnipair/dusk-sdk';
 import { BorshCoder } from '@coral-xyz/anchor';
 import type { Dusk, LeveragePosition } from '@omnipair/dusk-sdk';
@@ -62,7 +63,7 @@ export async function captureOracleValuations(
     for (let start = 0; start < positions.length; start += 20) {
       signal?.throwIfAborted();
       const batch = positions.slice(start, start + 20);
-      const snapshot = await capture(market, deployment.sourceSlot, batch.map(p => p.address));
+      const snapshot = await perfMetrics.measure('wallet.rpc.oracle-market-preview', () => capture(market, deployment.sourceSlot, batch.map(p => p.address)));
       if (snapshot.deploymentIdentitySha256 !== deployment.deploymentIdentitySha256)
         throw new Error('Oracle valuation deployment changed');
       for (const row of batch) {

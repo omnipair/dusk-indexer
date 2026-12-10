@@ -119,6 +119,7 @@ export async function readDuskOrders(options: {
   owner: string;
   previewPayer?: string;
   kinds?: readonly Name[];
+  selectedEntry?: PublicKey;
   signal?: AbortSignal;
 }, dependencies = { exitMark: previewDuskExitOrderMark }): Promise<DuskOrderSnapshot> {
   const observedAt = Date.now();
@@ -135,12 +136,20 @@ export async function readDuskOrders(options: {
     throw new Error('Order SDK deployment mismatch');
   const connection = dusk.program.provider.connection;
   const before = await boundary.assertCompatibleForRead(deployment, signal);
-  let floor = Math.max(before.observedSlot, minimumDuskReadSlot(deployment));
-  const scope = await currentAccountMarkets(dusk, floor, signal);
-  floor = scope.sourceSlot;
+  let floor = Math.max(deployment.sourceSlot, before.observedSlot, minimumDuskReadSlot(deployment));
   const kinds: Name[] = (['leverageOrder','leverageEntryOrder','hlpOrder'] as const)
     .filter(name => !options.kinds || options.kinds.includes(name));
   const discover = async (name: Name,minimumSlot: number,readSignal = signal) => {
+    if (options.selectedEntry) {
+      const pubkey = options.selectedEntry;
+      if (name !== 'leverageEntryOrder') throw new Error('Invalid selected order kind');
+      const result = await boundedDuskRpcRead(() => connection.getAccountInfoAndContext(pubkey, {
+        commitment: 'confirmed', minContextSlot: minimumSlot,
+      }), readSignal);
+      if (!Number.isSafeInteger(result.context.slot) || result.context.slot < minimumSlot)
+        throw new Error('Order discovery is behind confirmed state');
+      return {context: result.context, value: result.value ? [{pubkey, account: result.value}] : []};
+    }
     const discovery = await boundedDuskRpcRead(() => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
@@ -149,6 +158,16 @@ export async function readDuskOrders(options: {
       throw new Error('Order discovery is behind confirmed state');
     return discovery;
   };
+  // The holdings stream asks only for hLP orders. A confirmed, owner-filtered
+  // empty result needs no market scan. For a nonempty result the market scope
+  // must cover discovery, and readKind rechecks any discovery below that bank.
+  const holdings = kinds.length === 1 && kinds[0] === 'hlpOrder'
+    ? await discover('hlpOrder', floor)
+    : undefined;
+  const scope = holdings && !holdings.value.length
+    ? { markets: new Set<string>(), sourceSlot: holdings.context.slot }
+    : await currentAccountMarkets(dusk, holdings?.context.slot ?? floor, signal);
+  floor = scope.sourceSlot;
   // The three independent discoveries can share a round trip. Detail reads
   // still advance one monotonic floor; a prefetched discovery below that floor
   // is fetched again, never accepted merely because it satisfied an older one.
@@ -156,7 +175,7 @@ export async function readDuskOrders(options: {
   const controller = new AbortController(),cancel = () => controller.abort(signal?.reason);
   if (signal?.aborted) cancel(); else signal?.addEventListener('abort',cancel,{ once: true });
   try {
-    await Promise.all(kinds.map(async name => { prefetched.set(name,await discover(name,floor,controller.signal)); }));
+    await Promise.all(kinds.map(async name => { prefetched.set(name,holdings ?? await discover(name,floor,controller.signal)); }));
   } catch (error) { controller.abort(); throw error; }
   finally { signal?.removeEventListener('abort',cancel); }
   const readKind = async <N extends Name>(name: N): Promise<DuskOrderRow<N>[]> => {

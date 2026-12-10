@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   captureWalletSnapshot,
+  captureWalletAssets,
   completeBatch,
   createCloseValuationCache,
   closeReuseFromEnv,
@@ -370,4 +371,37 @@ test('close reuse is off at 0 and capped below the webapp quote lifetime', () =>
   const off = createCloseValuationCache(0);
   off.set('k', { status: 'unavailable', address: 'a', sourceSlot: 1, reason: 'close-rejected' }, Date.now());
   assert.equal(off.size, 0);
+});
+
+test('baseline: one unchanged leverage position repeats its scans and close simulation every capture', async () => {
+  const f = await fixture();
+  let scans = 0;
+  f.deps.accounts = async (...args) => {
+    scans++;
+    return captureOwnerAccounts(...args);
+  };
+  f.deps.valuation = captureLeverageValuation;
+  const simulationsBefore = f.state.simulations.length;
+  const readsBefore = f.state.reads;
+  await f.capture();
+  await f.capture();
+  assert.equal(scans, 4);
+  assert.equal(f.state.simulations.length - simulationsBefore, 2);
+  assert.equal(f.state.reads - readsBefore, 12);
+});
+
+test('two assets refreshes do no leverage discovery, cash-flow reads or simulations', async () => {
+  const f = await fixture();
+  const unexpected = async (): Promise<never> => { throw new Error('Unexpected leverage work'); };
+  const deps = {...f.deps, accounts: unexpected, valuation: unexpected, cashFlows: unexpected, oracle: unexpected,
+    orders: async (options: Parameters<typeof f.deps.orders>[0]) => {
+      assert.deepEqual(options.kinds,['hlpOrder']);
+      return f.deps.orders(options);
+    }};
+  for (let i=0; i<2; i++) {
+    const value = await captureWalletAssets(f.dusk,{} as DuskReadBoundary,f.selection.owner,f.deployment,undefined,deps);
+    assert.equal(value.schemaVersion,'dusk-wallet-assets.v1');
+    assert.equal('accounts' in value,false);
+    assert.deepEqual(value.orders.hlp,[]);
+  }
 });

@@ -44,3 +44,5 @@
 061_dusk_retirement_receipts.sql
 062_dusk_browser_preview_origins.sql
 063_dusk_portfolio_evidence_integrity.sql
+064_dusk_leverage_owner_revisions.sql
+065_dusk_holdings_notifications.sql

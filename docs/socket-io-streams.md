@@ -92,7 +92,9 @@ wrong-selection, and incompatible-deployment frames.
   origins with HTTP 403; partners use Socket.IO.
 - Topic pools per API process: wallet payloads `DUSK_WALLET_STREAM_CAPACITY`
   (default 32), shared payloads `DUSK_SHARED_STREAM_CAPACITY` (default 32),
-  virtual books 16. Joining a running topic always succeeds; identical selections
+  wallet-assets payloads 128, and virtual books 16. The leverage-owner and
+  holdings-owner channels send wallet change notices. They share a market
+  feed across wallets and consume no per-owner payload topic. Joining a running topic always succeeds; identical selections
   share a producer, including with compatibility SSE clients.
 - Every refusal (sockets, subscriptions, topic pools, SSE streams, change feeds)
   logs `Dusk stream capacity reached {pool, capacity, active, refused}` at most

@@ -101,6 +101,7 @@ test('connected wallets and shared feeds fill separate pools', (t) => {
   const stops = [
     hub.subscribe(wallet(1), idle),
     hub.subscribe(wallet(2), idle),
+    hub.subscribe({ kind: 'wallet-assets', owner: 'owner-3' }, idle),
     hub.subscribe({ kind: 'markets' }, idle),
   ];
   assert.throws(
@@ -113,7 +114,7 @@ test('connected wallets and shared feeds fill separate pools', (t) => {
   );
   assert.equal(hub.refusal({ kind: 'markets' }), null, 'a running shared feed takes more viewers');
   assert.equal(hub.refusal(wallet(1)), null, 'so does a running wallet feed');
-  assert.deepEqual(hub.size, { wallet: 2, shared: 1 });
+  assert.deepEqual(hub.size, { wallet: 2, assets: 1, shared: 1 });
   for (const stop of stops) stop();
-  assert.deepEqual(hub.size, { wallet: 0, shared: 0 });
+  assert.deepEqual(hub.size, { wallet: 0, assets: 0, shared: 0 });
 });

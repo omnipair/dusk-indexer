@@ -1,4 +1,6 @@
-import { captureWalletSnapshot } from './duskWalletSnapshot';
+import { cache } from '../utils/cache';
+import { perfMetrics } from '../utils/perfMetrics';
+import { captureWalletAssets, captureWalletSnapshot } from './duskWalletSnapshot';
 import { captureStatisticsSnapshot } from './duskStatisticsSnapshot';
 import { displayRuntime } from './duskDisplayState';
 import { displayPublicKey } from './duskOwnerAccounts';
@@ -16,6 +18,7 @@ import { sharedDuskSnapshot } from './duskSharedSnapshot';
 
 export type PayloadSelection =
   | { kind: 'wallet'; owner: string }
+  | { kind: 'wallet-assets'; owner: string }
   | { kind: 'statistics'; range: '24h' | 'all' }
   | { kind: 'markets' }
   | { kind: 'trades'; market: string }
@@ -46,10 +49,10 @@ export function payloadSelection(
       status: 400,
     });
   };
-  if (input.kind === 'wallet') {
+  if (input.kind === 'wallet' || input.kind === 'wallet-assets') {
     if (Object.keys(input).some((key) => !['kind', 'owner'].includes(key)))
       invalid();
-    return { kind: 'wallet', owner: displayPublicKey(input.owner) };
+    return { kind: input.kind, owner: displayPublicKey(input.owner) };
   }
   if (input.kind === 'statistics') {
     if (
@@ -95,7 +98,7 @@ export function payloadSelection(
   };
 }
 export const payloadLifetime = (selection: PayloadSelection) =>
-  ['markets', 'wallet'].includes(selection.kind) ? 15_000 : 60_000;
+  ['markets', 'wallet', 'wallet-assets'].includes(selection.kind) ? 15_000 : 60_000;
 
 /** Full bounded snapshots recover without a per-subscriber replay log. Older
  * history is still paginated through the existing immutable cursor endpoints. */
@@ -107,14 +110,14 @@ export async function capturePayload(
   // envelope and the wallet snapshot inside it expire together.
   let observedAt = capturedAt;
   const result = await withDeploymentRead<unknown>(async (deployment) => {
-    if (selection.kind === 'wallet' || selection.kind === 'statistics') {
+    if (selection.kind === 'wallet' || selection.kind === 'wallet-assets' || selection.kind === 'statistics') {
       const { dusk, boundary } = await displayRuntime();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 14_000);
       try {
         const data =
           selection.kind === 'wallet'
-            ? await captureWalletSnapshot(
+            ? await perfMetrics.measure('wallet.capture', () => captureWalletSnapshot(
                 dusk,
                 boundary,
                 selection.owner,
@@ -122,19 +125,21 @@ export async function capturePayload(
                 controller.signal,
                 undefined,
                 capturedAt,
-              )
+              ))
+            : selection.kind === 'wallet-assets'
+            ? await captureWalletAssets(dusk,boundary,selection.owner,deployment,controller.signal,undefined,capturedAt)
             : await captureStatisticsSnapshot(
                 selection.range,
                 deployment,
                 controller.signal,
               );
-        if ('verificationSlot' in data)
+        if ('observedAt' in data)
           observedAt = Math.min(observedAt, data.observedAt);
         return {
           data,
           sourceSlot: Math.max(
             data.sourceSlot,
-            'verificationSlot' in data ? data.verificationSlot : 0,
+            'verificationSlot' in data && typeof data.verificationSlot === 'number' ? data.verificationSlot : 0,
           ),
         };
       } finally {
@@ -223,8 +228,9 @@ export async function currentPayload(
   deps = payloadDependencies,
 ): Promise<PayloadEnvelope | null> {
   const before = await deps.envelope(0);
-  const result = await deps.shared({
-    key: `payload.v1:${before.deploymentIdentitySha256}:${JSON.stringify(selection)}`,
+  const key = `payload.v1:${before.deploymentIdentitySha256}:${JSON.stringify(selection)}`;
+  const read = () => deps.shared({
+    key,
     identity: before.deploymentIdentitySha256,
     intervalMs:
       selection.kind === 'statistics'
@@ -232,8 +238,14 @@ export async function currentPayload(
         : selection.kind === 'candles'
           ? 5000
           : 2000,
+    leaseMs: payloadLifetime(selection),
     compute: () => deps.capture(selection),
   });
+  // REST bootstrap and the first socket tick may arrive together. Join the
+  // same local holdings read while PostgreSQL arbitrates across replicas.
+  const result = selection.kind === 'wallet-assets'
+    ? await cache.getOrSet(key, 0, read)
+    : await read();
   const after = await deps.envelope(
     Math.max(before.sourceSlot, result?.data.sourceSlot ?? 0),
   );

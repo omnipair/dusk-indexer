@@ -104,6 +104,8 @@ async function fixture() {
   };
   const deployment = {
     ...f.deployment,
+    programDataSlot: '999',
+    leverageDelegateProgramDataSlot: '999',
     leverageDelegateProgramId: delegate.programId.toBase58(),
   };
   const deps: typeof walletCaptureDependencies = {
@@ -310,4 +312,61 @@ test('an intervening newer-bank mark invalidates an older cached exit mark',asyn
   }});
   assert.deepEqual(reads,[1010,1010,1011]);assert.equal(result.exit.length,3);
   assert.equal(result.exit[2].exitMark?.slot,1011);assert.equal(result.slot,1011);
+});
+
+test('a selected entry preview reads only the requested delegate address', async () => {
+  const f = await fixture();
+  const reads: string[] = [];
+  const connection = f.dusk.program.provider.connection;
+  connection.getAccountInfoAndContext = async key => {
+    reads.push(key.toBase58());
+    return {context: {slot:1010},value:f.infos.get(key.toBase58()) ?? null};
+  };
+  const captured = await readDuskOrders({dusk:f.dusk,boundary:f.boundary,deployment:f.deployment,
+    owner:f.selection.owner,kinds:['leverageEntryOrder'],selectedEntry:f.order});
+  assert.deepEqual(reads,[f.order.toBase58()]);
+  assert.deepEqual(captured.entry.map(row => row.address),reads);
+});
+
+test('empty holdings order discovery verifies the wallet at its bank without a market scan', async () => {
+  const f = await fixture();
+  const reads: PublicKey[] = [], checks: number[] = [];
+  const connection = f.dusk.program.provider.connection;
+  const delegate = createLeverageDelegateProgram({provider: f.dusk.program.provider as any});
+  connection.getProgramAccounts = (async (program: PublicKey, config: any) => {
+    reads.push(program);
+    assert.deepEqual(config.filters, [{memcmp: delegate.coder.accounts.memcmp('hlpOrder')},
+      {memcmp: {offset: 8, bytes: f.selection.owner}}]);
+    assert.equal(config.minContextSlot, 1010);
+    return { context: {slot: 1012}, value: [] };
+  }) as unknown as typeof connection.getProgramAccounts;
+  const result = await readDuskOrders({
+    dusk: f.dusk, owner: f.selection.owner, kinds: ['hlpOrder'], deployment: f.deployment,
+    boundary: { assertCompatibleForRead: async (_deployment, _signal, floor = 1010) => {
+      checks.push(floor);
+      return {observedSlot: floor};
+    } },
+  });
+  assert.deepEqual(reads, [delegate.programId]);
+  assert.deepEqual(checks, [1010, 1012]);
+  assert.equal(result.slot, 1012);
+  assert.deepEqual(result.hlp, []);
+});
+
+test('nonempty holdings discovery rechecks orders when the market scan advances the slot', async () => {
+  const f = await fixture(), connection = f.dusk.program.provider.connection;
+  const reads: Array<[string, number]> = [];
+  connection.getProgramAccounts = (async (_program: PublicKey, config: any) => {
+    reads.push([config.dataSlice ? 'markets' : 'orders', config.minContextSlot]);
+    if (config.dataSlice) return { context: {slot: 1014}, value: [] };
+    if (reads.length === 1) return { context: {slot: 1012}, value: [{pubkey: f.order, account: f.raw}] };
+    return { context: {slot: 1015}, value: [] };
+  }) as unknown as typeof connection.getProgramAccounts;
+  const result = await readDuskOrders({
+    dusk: f.dusk, owner: f.selection.owner, kinds: ['hlpOrder'], deployment: f.deployment,
+    boundary: {assertCompatibleForRead: async (_deployment, _signal, floor = 1010) => ({observedSlot: floor})},
+  });
+  assert.deepEqual(reads, [['orders', 1010], ['markets', 1012], ['orders', 1014]]);
+  assert.deepEqual(result.hlp, []);
+  assert.equal(result.slot, 1015);
 });

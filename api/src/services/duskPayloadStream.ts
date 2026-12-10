@@ -41,16 +41,23 @@ export function createPayloadHub(
     pool: 'shared-payloads',
     capacity: capacity.shared,
   });
-  const pool = (selection: PayloadSelection) =>
-    selection.kind === 'wallet' ? wallet : shared;
+  const assets = createDuskSnapshotHub(read, key, 0, {
+    pool: 'wallet-assets',
+    capacity: 128,
+  });
+  const pool = (selection: PayloadSelection) => {
+    if (selection.kind === 'wallet') return wallet;
+    if (selection.kind === 'wallet-assets') return assets;
+    return shared;
+  };
   return {
     subscribe: (selection: PayloadSelection, subscriber: Subscriber<PayloadEnvelope>) =>
       pool(selection).subscribe(selection, subscriber),
     has: (selection: PayloadSelection) => pool(selection).has(selection),
-    partnerOnly: () => wallet.partnerOnly() + shared.partnerOnly(),
+    partnerOnly: () => wallet.partnerOnly() + assets.partnerOnly() + shared.partnerOnly(),
     refusal: (selection: PayloadSelection) => pool(selection).refusal(selection),
     get size() {
-      return { wallet: wallet.size, shared: shared.size };
+      return { wallet: wallet.size, assets: assets.size, shared: shared.size };
     },
   };
 }
