@@ -43,6 +43,9 @@ characters), a `channel`, and the corresponding `selection`:
 | `changes` | omitted | `dusk-change` |
 | `payload` | `{kind: "markets"}` | `dusk-payload` |
 | `payload` | `{kind: "wallet", owner}` | `dusk-payload` |
+| `payload` | `{kind: "wallet-assets", owner}` | `dusk-payload` |
+| `leverage-owner` | `{owner}` | `dusk-leverage-owner` |
+| `holdings-owner` | `{owner}` | `dusk-holdings-owner` |
 | `payload` | `{kind: "statistics", range: "24h" \| "all"}` | `dusk-payload` |
 | `payload` | `{kind: "trades", market}` | `dusk-payload` |
 | `payload` | `{kind: "candles", market, side: "base" \| "quote", resolutionSeconds}` | `dusk-payload` |
@@ -93,8 +96,8 @@ wrong-selection, and incompatible-deployment frames.
 - Topic pools per API process: wallet payloads `DUSK_WALLET_STREAM_CAPACITY`
   (default 32), shared payloads `DUSK_SHARED_STREAM_CAPACITY` (default 32),
   wallet-assets payloads 128, and virtual books 16. The leverage-owner and
-  holdings-owner channels send wallet change notices. They share a market
-  feed across wallets and consume no per-owner payload topic. Joining a running topic always succeeds; identical selections
+  holdings-owner channels send wallet change notices outside the payload pools.
+  Wallets can subscribe to the same markets payload for valuations. Joining a running topic always succeeds; identical selections
   share a producer, including with compatibility SSE clients.
 - Every refusal (sockets, subscriptions, topic pools, SSE streams, change feeds)
   logs `Dusk stream capacity reached {pool, capacity, active, refused}` at most
