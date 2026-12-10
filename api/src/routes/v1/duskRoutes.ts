@@ -63,6 +63,8 @@ import { provenance, renderMetrics } from '../../utils/metrics';
 import { PublicKey } from '@solana/web3.js';
 import { refusePartnerStreams } from '../../utils/corsOrigins';
 
+import { currentLeverageEntryMark } from '../../services/duskSelectedEntry';
+
 const router = Router();
 // Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
 const partnerStreams = refusePartnerStreams();
@@ -102,6 +104,11 @@ router.get('/payloads', partnerStreams, asyncRoute(openDuskPayloadStream));
 router.get('/owners/:owner/accounts/:kind', asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json(await currentOwnerAccounts(ownerAccountsSelection(req.params.owner, req.params.kind)));
+}));
+
+router.get('/owners/:owner/entry-order-marks/:address', asyncRoute(async (req, res) => {
+  const owner = displayPublicKey(req.params.owner), address = displayPublicKey(req.params.address);
+  res.set('Cache-Control', 'no-store').json(await currentLeverageEntryMark(owner,address));
 }));
 
 router.get('/owners/:owner/leverage-valuations/:address', asyncRoute(async (req, res) => {

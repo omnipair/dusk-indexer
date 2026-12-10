@@ -309,3 +309,17 @@ test('an intervening newer-bank mark invalidates an older cached exit mark',asyn
   assert.deepEqual(reads,[1010,1010,1011]);assert.equal(result.exit.length,3);
   assert.equal(result.exit[2].exitMark?.slot,1011);assert.equal(result.slot,1011);
 });
+
+test('a selected entry preview reads only the requested delegate address', async () => {
+  const f = await fixture();
+  const reads: string[] = [];
+  const connection = f.dusk.program.provider.connection;
+  connection.getAccountInfoAndContext = async key => {
+    reads.push(key.toBase58());
+    return {context: {slot:1010},value:f.infos.get(key.toBase58()) ?? null};
+  };
+  const captured = await readDuskOrders({dusk:f.dusk,boundary:f.boundary,deployment:f.deployment,
+    owner:f.selection.owner,kinds:['leverageEntryOrder'],selectedEntry:f.order});
+  assert.deepEqual(reads,[f.order.toBase58()]);
+  assert.deepEqual(captured.entry.map(row => row.address),reads);
+});

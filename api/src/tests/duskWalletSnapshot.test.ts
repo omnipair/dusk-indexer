@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   captureWalletSnapshot,
+  captureWalletAssets,
   completeBatch,
   walletCaptureDependencies,
 } from '../services/duskWalletSnapshot';
@@ -295,4 +296,20 @@ test('baseline: one unchanged leverage position repeats its scans and close simu
   assert.equal(scans, 4);
   assert.equal(f.state.simulations.length - simulationsBefore, 2);
   assert.equal(f.state.reads - readsBefore, 12);
+});
+
+test('two assets refreshes do no leverage discovery, cash-flow reads or simulations', async () => {
+  const f = await fixture();
+  const unexpected = async (): Promise<never> => { throw new Error('Unexpected leverage work'); };
+  const deps = {...f.deps, accounts: unexpected, valuation: unexpected, cashFlows: unexpected, oracle: unexpected,
+    orders: async (options: Parameters<typeof f.deps.orders>[0]) => {
+      assert.deepEqual(options.kinds,['hlpOrder']);
+      return f.deps.orders(options);
+    }};
+  for (let i=0; i<2; i++) {
+    const value = await captureWalletAssets(f.dusk,{} as DuskReadBoundary,f.selection.owner,f.deployment,undefined,deps);
+    assert.equal(value.schemaVersion,'dusk-wallet-assets.v1');
+    assert.equal('accounts' in value,false);
+    assert.deepEqual(value.orders.hlp,[]);
+  }
 });
