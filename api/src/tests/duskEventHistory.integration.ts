@@ -283,3 +283,23 @@ test('closed-position pagination excludes useful partial settlements and borrowi
  assert.deepEqual(next.events.map(e=>e.eventKey),[terminal]);
  assert.equal(next.pagination.hasMore,false);
 }));
+
+test('confirmed leverage changes and canonical removal invalidate only the position owner', () => transaction(async client => {
+  const owner = fixtureKey(121).toBase58();
+  const versions = async () => (await client.query(
+    'SELECT owner_address,revision::text FROM dusk_ingestion.leverage_owner_revisions WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4',
+    identity)).rows;
+  const position = { leverage: true, position_state: { owner } };
+  await source(client, 1, { eventName: 'SwapExecuted', owner });
+  await source(client, 2, { eventName: 'LeveragePositionUpdated', owner, commitment: 'processed' });
+  assert.deepEqual(await versions(), []);
+  await source(client, 3, { eventName: 'LeveragePositionOpened', owner, commitment: 'confirmed' });
+  const partial = await source(client, 4, { eventName: 'FlashLiquidationSettled', payload: position });
+  assert.deepEqual(await versions(), [{ owner_address: owner, revision: '2' }]);
+  await client.query('DELETE FROM dusk_ingestion.canonical_events WHERE event_key=$1', [partial]);
+  assert.deepEqual(await versions(), [{ owner_address: owner, revision: '3' }]);
+  await client.query('SAVEPOINT before_close');
+  await source(client, 5, { eventName: 'LeveragePositionClosed', owner });
+  await client.query('ROLLBACK TO SAVEPOINT before_close');
+  assert.deepEqual(await versions(), [{ owner_address: owner, revision: '3' }]);
+}));

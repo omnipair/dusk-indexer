@@ -58,6 +58,7 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
   read: (selection: S) => Promise<T | null>,
   keyFor: (selection: S) => string,
   minimumDeliveryLifetimeMs = 0,
+  maximumTopics = 16,
 ) {
   const topics = new Map<
     string,
@@ -76,7 +77,7 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
       const key = keyFor(selection);
       let topic = topics.get(key);
       if (!topic) {
-        if (topics.size >= 16)
+        if (topics.size >= maximumTopics)
           throw Object.assign(new Error('Market snapshot capacity reached'), {
             status: 429,
           });

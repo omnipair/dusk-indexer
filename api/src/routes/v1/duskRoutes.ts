@@ -1,5 +1,6 @@
+import { currentLeverageOwner } from '../../services/duskLeverageOwner';
 import { oracleFeedCatalog } from '../../services/duskOracleCatalog';
-import { currentPayload, payloadSelection } from '../../services/duskPayloads';
+import { capturePayload, currentPayload, payloadSelection } from '../../services/duskPayloads';
 import { openVirtualBookStream } from '../../services/duskSnapshotStream';
 import { currentLeverageMaximum } from '../../services/duskLeverageMaximum';
 /**
@@ -13,7 +14,7 @@ import { Router } from 'express';
 
 import { deploymentSnapshot, marketPreviewStatus } from '../../services/duskMarketSurface';
 import { openDuskPayloadStream } from '../../services/duskPayloadStream';
-import { currentOwnerAccounts, currentLeverageValuation } from '../../services/duskDisplayState';
+import { currentBorrowRisk, currentOwnerAccounts, currentLeverageValuation } from '../../services/duskDisplayState';
 import { ownerAccountsSelection } from '../../services/duskOwnerAccounts';
 import { leverageValuationSelection } from '../../services/duskLeverageValuation';
 import { futarchyAuthorityStatus } from '../../services/duskFutarchyAuthority';
@@ -64,6 +65,8 @@ import { provenance, renderMetrics } from '../../utils/metrics';
 import { PublicKey } from '@solana/web3.js';
 import { refusePartnerStreams } from '../../utils/corsOrigins';
 
+import { currentLeverageEntryMark } from '../../services/duskSelectedEntry';
+
 const router = Router();
 // Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
 const partnerStreams = refusePartnerStreams();
@@ -100,9 +103,32 @@ router.post('/previews/leverage-maximum', asyncRoute(async (req,res) => {
 
 router.get('/payloads', partnerStreams, asyncRoute(openDuskPayloadStream));
 
+// A revision notice must read through to current state, including changes
+// committed inside the legacy snapshot's two-second reuse interval.
+router.get('/owners/:owner/holdings', asyncRoute(async (req, res) => {
+  const owner = displayPublicKey(req.params.owner);
+  const { data, deployment } = await capturePayload({ kind: 'wallet-assets', owner });
+  res.set('Cache-Control', 'no-store').json({ success: true, data: data.payload, deployment });
+}));
+
+router.get('/owners/:owner/leverage', asyncRoute(async (req, res) => {
+  res.set('Cache-Control', 'no-store').json(await currentLeverageOwner(req.params.owner));
+}));
+
+router.get('/owners/:owner/borrow-risk/:address', asyncRoute(async (req,res) => {
+  const owner = displayPublicKey(req.params.owner), address = displayPublicKey(req.params.address);
+  const market = displayPublicKey(req.query.market);
+  res.set('Cache-Control','no-store').json(await currentBorrowRisk({owner, address, market}));
+}));
+
 router.get('/owners/:owner/accounts/:kind', asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json(await currentOwnerAccounts(ownerAccountsSelection(req.params.owner, req.params.kind)));
+}));
+
+router.get('/owners/:owner/entry-order-marks/:address', asyncRoute(async (req, res) => {
+  const owner = displayPublicKey(req.params.owner), address = displayPublicKey(req.params.address);
+  res.set('Cache-Control', 'no-store').json(await currentLeverageEntryMark(owner,address));
 }));
 
 router.get('/owners/:owner/leverage-valuations/:address', asyncRoute(async (req, res) => {
