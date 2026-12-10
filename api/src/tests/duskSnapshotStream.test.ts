@@ -358,6 +358,13 @@ test('failure reasons are fixed codes and never carry the raw error', () => {
   assert.equal(snapshotFailureReason(new Error('Native depth capture timed out')), 'native-preview-timeout');
   assert.equal(snapshotFailureReason(new Error('Native depth worker startup timed out')), 'native-preview-startup-timeout');
   assert.equal(snapshotFailureReason('not an error'), 'capture-failed');
+  // The native depth worker relays only a code; anything else is not logged.
+  const relayed = (failureReason: unknown) =>
+    Object.assign(new Error('Native depth capture unavailable'), { failureReason });
+  assert.equal(snapshotFailureReason(relayed('curve-reserve-mismatch')), 'curve-reserve-mismatch');
+  assert.equal(snapshotFailureReason(relayed('depth-changed-during-capture')), 'depth-changed-during-capture');
+  assert.equal(snapshotFailureReason(relayed('https://rpc.example/?api-key=secret')), 'capture-failed');
+  assert.equal(snapshotFailureReason(relayed(undefined)), 'capture-failed');
 });
 class Sink extends EventEmitter {
   writableEnded = false;

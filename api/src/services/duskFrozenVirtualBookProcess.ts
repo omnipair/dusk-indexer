@@ -2,6 +2,7 @@ import { quoteFrozenVirtualBook } from './duskFrozenVirtualBookEngine';
 import { quoteRecenterFunding } from './duskRecenterFundingEngine';
 import { quoteBorrowRateOutlook } from './duskBorrowRateOutlookEngine';
 import { sdkForProtocol } from './virtualBook/native';
+import { snapshotFailureReason } from './duskSnapshotFailure';
 type Arguments = Parameters<typeof quoteFrozenVirtualBook>;
 type RecenterArguments = Parameters<typeof quoteRecenterFunding>;
 type OutlookArguments = Parameters<typeof quoteBorrowRateOutlook>;
@@ -23,5 +24,5 @@ process.on('message',async (input: Request) => {
     else if (input.task === 'recenter') send({ kind: 'recenter',...quoteRecenterFunding(input.bank,input.selection,input.deployment) });
     else send({ kind: 'book',...await quoteFrozenVirtualBook(input.bank,input.selection,input.deployment) });
   }
-  catch { send({ kind: 'unavailable' }); }
+  catch (error) { send({ kind: 'unavailable',reason: snapshotFailureReason(error) }); }
 });
