@@ -1,3 +1,4 @@
+import { cache } from '../utils/cache';
 import { perfMetrics } from '../utils/perfMetrics';
 import { captureWalletAssets, captureWalletSnapshot } from './duskWalletSnapshot';
 import { captureStatisticsSnapshot } from './duskStatisticsSnapshot';
@@ -222,8 +223,9 @@ export async function currentPayload(
   deps = payloadDependencies,
 ): Promise<PayloadEnvelope | null> {
   const before = await deps.envelope(0);
-  const result = await deps.shared({
-    key: `payload.v1:${before.deploymentIdentitySha256}:${JSON.stringify(selection)}`,
+  const key = `payload.v1:${before.deploymentIdentitySha256}:${JSON.stringify(selection)}`;
+  const read = () => deps.shared({
+    key,
     identity: before.deploymentIdentitySha256,
     intervalMs:
       selection.kind === 'statistics'
@@ -231,8 +233,14 @@ export async function currentPayload(
         : selection.kind === 'candles'
           ? 5000
           : 2000,
+    leaseMs: payloadLifetime(selection),
     compute: () => deps.capture(selection),
   });
+  // REST bootstrap and the first socket tick may arrive together. Join the
+  // same local holdings read while PostgreSQL arbitrates across replicas.
+  const result = selection.kind === 'wallet-assets'
+    ? await cache.getOrSet(key, 0, read)
+    : await read();
   const after = await deps.envelope(
     Math.max(before.sourceSlot, result?.data.sourceSlot ?? 0),
   );
