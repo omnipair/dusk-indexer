@@ -1309,3 +1309,61 @@ fn accrued_interest_candidate_events_and_operator_claims_decode_losslessly() {
     assert_eq!(decoded["sealed"], true);
     assert_eq!(decoded["bump"], "254");
 }
+
+/// The next Dusk release widens the four `BorrowInterestAccrued` credit
+/// fields from u64 to u128 (DUSK-107, omnipair/dusk#126): one accrual can
+/// recognize more than `u64::MAX` atoms, which the program used to clamp. The
+/// pinned-IDL decoder needs no change. Under the widened IDL every value
+/// decodes exactly, and the u64 pin rejects the longer payload instead of
+/// misreading it, so the release must arrive as a new vendored revision.
+#[test]
+fn widened_interest_credits_decode_exactly_and_never_under_the_u64_pin() {
+    const CREDITS: [&str; 4] = [
+        "protocol_credit",
+        "operator_credit",
+        "lp_credit",
+        "vault_netted",
+    ];
+    let mut idl: Value = serde_json::from_slice(ACCRUED_INTEREST_CANDIDATE_IDL).unwrap();
+    let event = idl["types"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|ty| ty["name"] == "BorrowInterestAccrued")
+        .unwrap();
+    let mut widened = 0;
+    for field in event["type"]["fields"].as_array_mut().unwrap() {
+        if CREDITS.contains(&field["name"].as_str().unwrap()) {
+            assert_eq!(field["type"], "u64");
+            field["type"] = json!("u128");
+            widened += 1;
+        }
+    }
+    assert_eq!(widened, CREDITS.len());
+    let registry =
+        ProgramRegistry::from_bytes(&serde_json::to_vec(&idl).unwrap(), DUSK_PROGRAM_ID).unwrap();
+
+    let above = u128::from(u64::MAX) + 1;
+    let credits = [above, 3 * above + 7, u128::MAX, 0];
+    let mut accrued = Vec::new();
+    accrued.extend_from_slice(Pubkey::new_from_array([1; 32]).as_ref());
+    accrued.extend_from_slice(Pubkey::new_from_array([2; 32]).as_ref());
+    accrued.push(0);
+    accrued.extend_from_slice(&10_u64.to_le_bytes());
+    accrued.extend_from_slice(&20_u64.to_le_bytes());
+    for value in [1_u128, 2, 3, 4, 5].into_iter().chain(credits) {
+        accrued.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let decoded = candidate_decode(&registry, "BorrowInterestAccrued", &accrued);
+    for (name, value) in CREDITS.into_iter().zip(credits) {
+        assert_eq!(decoded[name], value.to_string(), "{name}");
+    }
+    assert_eq!(decoded["hlp_interest"], "5");
+
+    let error = accrued_interest_registry()
+        .types
+        .decode_named_type("BorrowInterestAccrued", &accrued, DecodeLimits::default())
+        .unwrap_err();
+    assert!(error.contains("trailing bytes"), "{error}");
+}
