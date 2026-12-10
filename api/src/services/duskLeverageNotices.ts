@@ -5,7 +5,7 @@ const watchers = new Map<string, Set<Listener>>();
 
 export function listenLeverageOwner(owner: string, listener: Listener) {
   const group = watchers.get(owner) ?? new Set<Listener>();
-  watchers.set(owner,group);
+  watchers.set(owner, group);
   group.add(listener);
   return () => {
     group.delete(listener);
@@ -22,8 +22,19 @@ export function disconnectLeverageOwners() {
 export function notifyLeverageOwner(payload: string) {
   const notice = JSON.parse(payload);
   const pin = loadPinnedProtocol();
-  if (notice.cluster !== pin.cluster || notice.protocolRevision !== pin.revision ||
-      ![pin.dusk,pin.leverageDelegate].some(p => p.programId === notice.programId && p.idlCanonicalSha256 === notice.idlHash) ||
-      typeof notice.owner !== 'string' || !Number.isSafeInteger(notice.slot) || notice.slot < 0) return;
-  for (const listener of watchers.get(notice.owner) ?? []) listener(notice.slot);
+  if (
+    notice.cluster !== pin.cluster ||
+    notice.protocolRevision !== pin.revision ||
+    ![pin.dusk, pin.leverageDelegate].some(
+      (p) =>
+        p.programId === notice.programId &&
+        p.idlCanonicalSha256 === notice.idlHash,
+    ) ||
+    typeof notice.owner !== 'string' ||
+    !Number.isSafeInteger(notice.slot) ||
+    notice.slot < 0
+  )
+    return;
+  for (const listener of watchers.get(notice.owner) ?? [])
+    listener(notice.slot);
 }
