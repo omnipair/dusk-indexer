@@ -1,8 +1,7 @@
+import { snapshotFailureReason } from './duskSnapshotFailure';
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { currentVirtualBook, virtualBookSelection } from './duskVirtualBook';
-import { snapshotFailureReason } from './duskSnapshotFailure';
-export { snapshotFailureReason } from './duskSnapshotFailure';
 
 export interface SnapshotValue {
   data: { revision: string; expiresAt: number };
@@ -19,6 +18,7 @@ export interface Subscriber<T> {
  * after the previous read ends. Any read that returns an unexpired snapshot,
  * new or cached, ends the run. */
 export const SNAPSHOT_FAILURE_LIMIT = 5;
+export { snapshotFailureReason };
 /** One producer per selection per API process. PostgreSQL coalesces replicas.
  * Disconnected topics stop work; slow clients disconnect instead of queuing.
  *
