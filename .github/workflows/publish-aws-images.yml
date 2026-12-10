@@ -1,41 +1,78 @@
 name: Publish reviewed AWS images
 on:
+  # Publishes automatically once native integration passes on main (a push or
+  # a manual CI run). Manual dispatch on main stays available for retries.
+  # Both paths re-check CI for the exact source commit.
+  #
+  # After publishing, the API releases itself only when DUSK_AUTO_DEPLOY_API is
+  # 'true' and every file changed since the live API is an API image file (or
+  # cannot affect it). Keepers, gRPC, the indexer and infrastructure never
+  # deploy from here.
+  workflow_run:
+    workflows: [Dusk native integration]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: publish-aws-images-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+env:
+  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
+    # workflow_run jobs run from the default branch, so GITHUB_SHA is the main
+    # tip when the event fired. The tested source commit is head_sha.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.workflow_run.conclusion == 'success' &&
+          (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
       id-token: write
+    outputs:
+      api-digest: ${{ steps.publish.outputs.api-digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
       - name: Require successful main CI for this exact commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh run list --repo "$GITHUB_REPOSITORY" --workflow dusk.yml
-          --branch main --commit "$GITHUB_SHA"
-          --json status,conclusion,event |
-          jq -e 'any(.[]; (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "success")'
-      - uses: aws-actions/configure-aws-credentials@v5
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          # The commit must still be part of main, not only have been pushed to it.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...main" --jq .status)
+          [[ "$status" == identical || "$status" == ahead ]]
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow dusk.yml \
+            --branch main --commit "$SOURCE_SHA" \
+            --json status,conclusion,event |
+            jq -e 'any(.[]; (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "success")'
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           role-to-assume: ${{ vars.DUSK_AWS_IMAGE_PUBLISHER_ROLE }}
           aws-region: ap-southeast-1
-      - uses: aws-actions/amazon-ecr-login@v2
-      - uses: docker/setup-buildx-action@v3
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Publish immutable API, indexer and gRPC images
+        id: publish
         env:
           API_REPOSITORY: ${{ vars.DUSK_ECR_API_REPOSITORY }}
           INDEXER_REPOSITORY: ${{ vars.DUSK_ECR_INDEXER_REPOSITORY }}
           GRPC_REPOSITORY: ${{ vars.DUSK_ECR_GRPC_REPOSITORY }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="$SOURCE_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           for kind in api indexer grpc; do
             case "$kind" in
               api) repository="$API_REPOSITORY"; dockerfile=Dockerfile.dusk-api ;;
@@ -44,13 +81,128 @@ jobs:
             esac
             [[ "$repository" =~ ^[0-9]{12}\.dkr\.ecr\.ap-southeast-1\.amazonaws\.com/[a-z0-9/_-]+$ ]]
             docker buildx build --platform linux/amd64 --file "$dockerfile" \
-              --tag "$repository:$tag" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$repository:$tag" --label "org.opencontainers.image.revision=$SOURCE_SHA" \
               --provenance=true --sbom=true --push --metadata-file "$kind-image.json" .
             digest=$(jq -r '.["containerimage.digest"]' "$kind-image.json")
-            # shellcheck disable=SC2016
-            printf '%s: `%s@%s`\n\n' "$kind" "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            jq -n --arg kind "$kind" --arg repository "$repository" --arg tag "$tag" --arg digest "$digest" \
+              '{($kind): {repository: $repository, tag: $tag, digest: $digest}}' > "$kind-digest.json"
           done
-      - uses: actions/upload-artifact@v4
+          jq -s --arg commit "$SOURCE_SHA" --arg run "$GITHUB_RUN_ID" \
+            '{commit: $commit, run: $run, images: add}' api-digest.json indexer-digest.json grpc-digest.json > aws-images.json
+          echo "api-digest=$(jq -r .images.api.digest aws-images.json)" >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2016
+          {
+            echo "### Published images for \`$SOURCE_SHA\`"
+            echo
+            echo '| Image | Digest | Tag |'
+            echo '| --- | --- | --- |'
+            jq -r '.images | to_entries[] | "| \(.key) | `\(.value.digest)` | `\(.value.tag)` |"' aws-images.json
+            echo
+            echo 'The API releases itself next if only API files changed since the live API (see the following jobs).'
+            echo 'Otherwise run **Prepare API release change set** on main, or locally:'
+            echo
+            echo '```sh'
+            echo "npm run prepare:api-release -- --profile dusk-mainnet --api-digest $(jq -r .images.api.digest aws-images.json) --output-dir /absolute/path/api-release --create-change-set"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: aws-images-${{ github.sha }}
-          path: '*-image.json'
+          name: aws-images-${{ env.SOURCE_SHA }}
+          path: |
+            *-image.json
+            aws-images.json
+
+  plan-api-release:
+    # Read-only decision with the preparer role (it cannot execute anything).
+    needs: release
+    if: vars.DUSK_AUTO_DEPLOY_API == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+    env:
+      API_DIGEST: ${{ needs.release.outputs.api-digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: deploy/aws/infra/package-lock.json
+      - run: npm ci
+        working-directory: deploy/aws/infra
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.DUSK_AWS_API_RELEASE_ROLE }}
+          aws-region: ap-southeast-1
+      - name: Decide whether this merge may release the API by itself
+        id: decide
+        working-directory: deploy/aws/infra
+        run: |
+          set -euo pipefail
+          npm run prepare:api-release -- --auto-deploy --decide-only \
+            --api-digest "$API_DIGEST" --commit "$SOURCE_SHA" --repo-dir "$GITHUB_WORKSPACE" \
+            --output-dir "$RUNNER_TEMP/api-release" --github-output "$GITHUB_OUTPUT" --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+  release-api:
+    # Executes only a change set it has just proven rolls nothing but the API
+    # image tasks, then watches it and rolls back on failure. One at a time.
+    needs: [release, plan-api-release]
+    if: vars.DUSK_AUTO_DEPLOY_API == 'true' && needs.plan-api-release.outputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    environment:
+      name: aws-production
+      url: https://api.dusk.omnipair.fi/api/dusk/v1/status
+    concurrency:
+      group: release-api-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      API_DIGEST: ${{ needs.release.outputs.api-digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: deploy/aws/infra/package-lock.json
+      - run: npm ci
+        working-directory: deploy/aws/infra
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ vars.DUSK_AWS_API_DEPLOY_ROLE }}
+          role-duration-seconds: 7200
+          aws-region: ap-southeast-1
+      - name: Release the API image, watch it, roll back on failure
+        working-directory: deploy/aws/infra
+        run: |
+          set -euo pipefail
+          npm run prepare:api-release -- --auto-deploy \
+            --api-digest "$API_DIGEST" --commit "$SOURCE_SHA" --repo-dir "$GITHUB_WORKSPACE" \
+            --output-dir "$RUNNER_TEMP/api-release" --summary-markdown "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: api-release-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/api-release/summary.json
+            ${{ runner.temp }}/api-release/change-set.json
+            ${{ runner.temp }}/api-release/rollback-change-set.json
+            ${{ runner.temp }}/api-release/api-release-parameters.json
+          if-no-files-found: ignore
+          retention-days: 90

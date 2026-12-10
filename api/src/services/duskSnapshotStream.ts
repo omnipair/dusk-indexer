@@ -9,6 +9,8 @@ export interface SnapshotValue {
 export interface Subscriber<T> {
   snapshot(value: T): void;
   unavailable(): void;
+  /** Set by the socket server on subscriptions from a partner origin. */
+  readonly partner?: boolean;
 }
 /** Failed reads in a row after which subscribers hear `unavailable` even
  * though the latest frame has not expired yet. Each tick starts a second
@@ -160,8 +162,19 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
         }
       };
     },
+    /** Whether subscribing would join a live topic instead of starting one. */
+    has(selection: S) {
+      return topics.has(keyFor(selection));
+    },
     get size() {
       return topics.size;
+    },
+    /** Live topics that only partner subscribers are watching. */
+    partnerOnly() {
+      let count = 0;
+      for (const topic of topics.values())
+        if ([...topic.listeners].every((listener) => listener.partner)) count++;
+      return count;
     },
   };
 }

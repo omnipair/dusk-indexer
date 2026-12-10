@@ -11,6 +11,10 @@ export interface ReleaseConfig {
   readonly indexerRegion: string;
   readonly apiCertificateArn: string;
   readonly browserOrigins?: readonly string[];
+  /** Third-party browser apps admitted to the API, each with its own live
+   * socket budget (1-32; all partners together at most 32). Becomes the API's
+   * DUSK_PARTNER_ORIGINS. Never one of browserOrigins: that would cap the webapp. */
+  readonly partnerOrigins?: Readonly<Record<string, number>>;
   /** Owner-created market selected for the shadow hLP recovery profile. */
   readonly hlpRecoveryMarket?: string;
   readonly kms: Readonly<Record<string, KmsIdentity>>;
@@ -48,6 +52,15 @@ export function validateConfig(config: ReleaseConfig): void {
     try { const url = new URL(origin); return url.protocol !== 'https:' || url.origin !== origin || url.hostname.includes('*'); }
     catch { return true; }
   }))) throw new Error('Browser origins must be exact HTTPS origins');
+  for (const [origin, sockets] of Object.entries(config.partnerOrigins ?? {})) {
+    let exact = false;
+    try { const url = new URL(origin); exact = url.protocol === 'https:' && url.origin === origin && !url.hostname.includes('*'); }
+    catch { exact = false; }
+    if (!exact || (config.browserOrigins ?? ['https://beta.omnipair.fi']).includes(origin))
+      throw new Error('Partner origins must be exact HTTPS origins outside browserOrigins');
+    if (!Number.isSafeInteger(sockets) || sockets < 1 || sockets > 32)
+      throw new Error('Partner socket budgets must be whole numbers from 1 to 32');
+  }
   if (config.hlpRecoveryMarket !== undefined && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(config.hlpRecoveryMarket))
     throw new Error('hLP recovery market must be a Solana public address');
   const keys = new Set<string>(), wallets = new Set<string>();

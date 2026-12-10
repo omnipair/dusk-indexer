@@ -61,15 +61,18 @@ import { displayPublicKey } from '../../services/duskOwnerAccounts';
 import { provenance, renderMetrics } from '../../utils/metrics';
 
 import { PublicKey } from '@solana/web3.js';
+import { refusePartnerStreams } from '../../utils/corsOrigins';
 
 const router = Router();
+// Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
+const partnerStreams = refusePartnerStreams();
 
 router.get('/oracle-feeds', asyncRoute(async (req, res) => {
   res.set('Cache-Control', 'no-store').json(await withDeploymentRead(deployment =>
     oracleFeedCatalog(req.query.baseMint, req.query.quoteMint, deployment.sourceSlot)));
 }));
 
-router.get('/virtual-book/:market/stream', asyncRoute(openVirtualBookStream));
+router.get('/virtual-book/:market/stream', partnerStreams, asyncRoute(openVirtualBookStream));
 
 router.get(
   '/payload-snapshot',
@@ -94,7 +97,7 @@ router.post('/previews/leverage-maximum', asyncRoute(async (req,res) => {
   }
 }));
 
-router.get('/payloads', asyncRoute(openDuskPayloadStream));
+router.get('/payloads', partnerStreams, asyncRoute(openDuskPayloadStream));
 
 router.get('/owners/:owner/accounts/:kind', asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -126,7 +129,7 @@ router.get('/liquidations', asyncRoute(async (_req, res) => {
   res.json(await currentLiquidations());
 }));
 
-router.get('/changes', asyncRoute(openDuskChangeStream));
+router.get('/changes', partnerStreams, asyncRoute(openDuskChangeStream));
 
 router.get('/history/quotes/:market', asyncRoute(async (req,res) => {
   const parameter = (name: string, fallback?: string) => {

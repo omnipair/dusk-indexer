@@ -6,6 +6,8 @@ import type { FrozenLeverageBank } from './duskLeverageMaximumInput';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 import type { VirtualBookSelection } from './duskVirtualBook';
 import type { VirtualBookView } from './virtualBook/virtual-book-view-model';
+import type { FrozenRecenterFunding, RecenterFundingSelection } from './duskRecenterFundingEngine';
+import type { FrozenRateOutlook, RateOutlookSelection } from './duskBorrowRateOutlookEngine';
 
 export interface FrozenBook { book: VirtualBookView; slot: number; firstQuoteSlot: number; baseMint: string; quoteMint: string; baseDecimals: number; quoteDecimals: number }
 interface Worker { child: ChildProcess; ready: Promise<void>; dead: boolean; idle?: NodeJS.Timeout }
@@ -80,15 +82,17 @@ export async function prepareFrozenBookWorker(signal?: AbortSignal) {
   try { await ready(worker,signal); park(worker); }
   catch (error) { retire(worker); throw error; }
 }
-export async function runFrozenVirtualBookProcess(bank: FrozenLeverageBank,selection: VirtualBookSelection,deployment: DuskDeploymentEnvelope,signal?: AbortSignal): Promise<FrozenBook> {
+/** One request on a warm worker; the worker is parked only after an accepted answer. */
+async function request<T>(payload: object,accept: (value: T & { kind?: string; requestId?: string },requestId: string) => boolean,
+  timeoutMs: number,signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   const worker = take();
   try { await ready(worker,signal); }
   catch (error) { retire(worker); throw error; }
-  return new Promise((resolveBook,reject) => {
+  return new Promise((resolveValue,reject) => {
     const requestId = randomUUID(),child = worker.child;
     let settled = false;
-    const finish = (error?: Error,value?: FrozenBook) => {
+    const finish = (error?: Error,value?: T) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -97,24 +101,38 @@ export async function runFrozenVirtualBookProcess(bank: FrozenLeverageBank,selec
       child.removeListener('error',failed);
       child.removeListener('exit',failed);
       if (error) { retire(worker); reject(error); }
-      else { park(worker); resolveBook(value!); }
+      else { park(worker); resolveValue(value!); }
     };
-    const message = (value: FrozenBook & { kind: string; requestId: string }) => {
-      if (value?.kind !== 'book' || value.requestId !== requestId || value.slot !== bank.slot
-        || value.firstQuoteSlot !== bank.slot || value.book?.market !== selection.market)
-        finish(new Error('Native depth capture unavailable'));
+    const message = (value: T & { kind?: string; requestId?: string }) => {
+      if (!accept(value,requestId)) finish(new Error('Native depth capture unavailable'));
       else finish(undefined,value);
     };
     const failed = () => finish(new Error('Native depth worker stopped'));
-    const timer = setTimeout(() => finish(new Error('Native depth capture timed out')),10000);
+    const timer = setTimeout(() => finish(new Error('Native depth capture timed out')),timeoutMs);
     const abort = () => finish(new Error('VOB read cancelled'));
     signal?.addEventListener('abort',abort,{ once: true });
     child.once('message',message);
     child.once('error',failed);
     child.once('exit',failed);
-    child.send({ requestId,bank,selection,deployment },error => {
+    child.send({ ...payload,requestId },error => {
       if (error) finish(new Error('Native depth capture unavailable'));
     });
     if (signal?.aborted) abort();
   });
+}
+export async function runFrozenVirtualBookProcess(bank: FrozenLeverageBank,selection: VirtualBookSelection,deployment: DuskDeploymentEnvelope,signal?: AbortSignal): Promise<FrozenBook> {
+  return request<FrozenBook>({ bank,selection,deployment },(value,requestId) => value?.kind === 'book' && value.requestId === requestId
+    && value.slot === bank.slot && value.firstQuoteSlot === bank.slot && value.book?.market === selection.market,10000,signal);
+}
+/** The recenter search walks up to its step budget, so it gets a longer deadline than depth. */
+export async function runFrozenRecenterProcess(bank: FrozenLeverageBank,selection: RecenterFundingSelection,
+  deployment: Pick<DuskDeploymentEnvelope,'programId' | 'programBinarySha256' | 'sourceSlot'>,signal?: AbortSignal): Promise<FrozenRecenterFunding> {
+  return request<FrozenRecenterFunding>({ task: 'recenter',bank,selection,deployment },(value,requestId) => value?.kind === 'recenter'
+    && value.requestId === requestId && value.slot === bank.slot && value.market === selection.market,30000,signal);
+}
+/** Three warped previews on one bank: well inside the depth deadline. */
+export async function runFrozenRateOutlookProcess(bank: FrozenLeverageBank,selection: RateOutlookSelection,
+  deployment: Pick<DuskDeploymentEnvelope,'programId' | 'programBinarySha256' | 'sourceSlot'>,signal?: AbortSignal): Promise<FrozenRateOutlook> {
+  return request<FrozenRateOutlook>({ task: 'rate-outlook',bank,selection,deployment },(value,requestId) => value?.kind === 'rate-outlook'
+    && value.requestId === requestId && value.slot === bank.slot && value.market === selection.market,10000,signal);
 }
