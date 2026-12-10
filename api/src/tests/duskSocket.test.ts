@@ -1,6 +1,6 @@
 import { PublicKey } from '@solana/web3.js';
 import { loadPinnedProtocol } from '../config/duskProtocol';
-import { listenLeverageOwner, notifyLeverageOwner } from '../services/duskLeverageNotices';
+import { holdingsNotices, listenLeverageOwner, notifyLeverageOwner } from '../services/duskLeverageNotices';
 import test, { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -53,6 +53,7 @@ async function harness(
       payload,
       book,
       owner: listenLeverageOwner,
+      holdings: holdingsNotices.listen,
       changes: (sink) =>
         openDuskChangeFeed(sink, {
           start: async () => {},
@@ -452,4 +453,26 @@ test('100 owners share a market capture and a liquidation wakes only its owner',
   assert.equal(JSON.parse((await changed).data).sequence,2);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(wakes,[owners[42]]);
+});
+
+test('holdings changes reach only the subscribed owner and resync on a lost database listener', async t => {
+  const h = await harness(t);
+  const other = await h.client();
+  const pin = loadPinnedProtocol();
+  const owners = [market, new PublicKey(Buffer.alloc(32, 2)).toBase58()];
+  const holdings: string[] = [];
+  for (const [i, socket] of [h.socket, other].entries()) {
+    const ready = next(socket);
+    await subscribe(socket, 'assets', 'holdings-owner', {owner: owners[i]});
+    assert.deepEqual(JSON.parse((await ready).data), { owner: owners[i], slot: 0, sequence: 1 });
+    socket.on('dusk:frame', (packet: Packet) => holdings.push(packet.data));
+  }
+  const changed = next(other);
+  holdingsNotices.notify(JSON.stringify({owner: owners[1], cluster: pin.cluster, programId: pin.dusk.programId,
+    protocolRevision: pin.revision, idlHash: pin.dusk.idlCanonicalSha256, slot: 42}));
+  assert.equal((await changed).event, 'dusk-holdings-owner');
+  const failed = [next(h.socket, 'dusk:error'), next(other, 'dusk:error')];
+  holdingsNotices.disconnect();
+  await Promise.all(failed);
+  assert.deepEqual(holdings.map(frame => JSON.parse(frame)), [{owner: owners[1], slot: 42, sequence: 2}]);
 });
