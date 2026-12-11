@@ -2,7 +2,7 @@ import { marketLayoutVersion, marketAccountLayout } from './duskProtocolSchema';
 import { utils } from '@coral-xyz/anchor';
 import type { Dusk } from '@omnipair/dusk-sdk';
 import { PublicKey } from '@solana/web3.js';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 
 /** Discover only markets supported by this release. Positions belonging to
  * removed devnet markets must never enter the current account decoder. */
@@ -10,7 +10,7 @@ export async function currentAccountMarkets(dusk: Dusk, minContextSlot: number, 
   const layout = marketAccountLayout();
   const discriminator = dusk.program.coder.accounts.memcmp('market');
   const prefix = Buffer.from(utils.bytes.bs58.decode(discriminator.bytes));
-  const result = await boundedDuskRpcRead(() => dusk.program.provider.connection.getProgramAccounts(
+  const result = await readAtWalletSlot('market-scope', () => dusk.program.provider.connection.getProgramAccounts(
     dusk.program.programId, {
       commitment: 'confirmed', withContext: true, minContextSlot,
       dataSlice: { offset: 0, length: layout.prefixBytes },

@@ -25,6 +25,7 @@ import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 import { displayPublicKey } from './duskOwnerAccounts';
 import { readDuskLeverageCloseReceipt } from './duskLeverageCloseReceipt';
 import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 
 /** A confirmed program rejection is an explicit unavailable quote, not a
  * transport failure. Wallet batches can publish the other positions together. */
@@ -59,12 +60,12 @@ export async function captureLeverageValuation(
 ) {
   const observedAt = Date.now();
   const rpc = dusk.program.provider.connection;
-  const read = <T>(operation: () => Promise<T>) =>
-    boundedDuskRpcRead(operation, signal);
+  const readAccount = <T>(operation: () => Promise<T>) =>
+    readAtWalletSlot('close-account', operation, signal);
   if (dusk.program.programId.toBase58() !== deployment.programId)
     throw new Error('Valuation SDK deployment mismatch');
   const address = new PublicKey(selection.address);
-  const initial = await read(() =>
+  const initial = await readAccount(() =>
     rpc.getAccountInfoAndContext(address, {
       commitment: 'confirmed',
       minContextSlot: deployment.sourceSlot,
@@ -101,7 +102,7 @@ export async function captureLeverageValuation(
     position.debtShares.isZero()
   )
     throw new Error('Valuation position identity changed or is closed');
-  const marketRead = await read(() =>
+  const marketRead = await readAccount(() =>
     rpc.getAccountInfoAndContext(position.market, {
       commitment: 'confirmed',
       minContextSlot: initial.context.slot,
@@ -121,7 +122,7 @@ export async function captureLeverageValuation(
   const debtSide = position.debtAsset === 0 ? 'baseSide' : 'quoteSide';
   const collateralSide = position.debtAsset === 0 ? 'quoteSide' : 'baseSide';
   const mintAddress = market[debtSide].assetMint;
-  const mintRead = await read(() =>
+  const mintRead = await readAccount(() =>
     rpc.getAccountInfoAndContext(mintAddress, {
       commitment: 'confirmed',
       minContextSlot: marketRead.context.slot,
@@ -148,11 +149,12 @@ export async function captureLeverageValuation(
   const payer = new PublicKey(payerAddress),
     recipient = Keypair.generate().publicKey;
   const space = getAccountLenForMint(mint);
-  const rent = await read(() =>
-    rpc.getMinimumBalanceForRentExemption(space, 'confirmed'),
+  const rent = await boundedDuskRpcRead(
+    () => rpc.getMinimumBalanceForRentExemption(space, 'confirmed'),
+    signal,
   );
-  const close = await read(() =>
-    dusk.write.closeLeverageInstruction({
+  const close = await boundedDuskRpcRead(
+    () => dusk.write.closeLeverageInstruction({
       owner: position.owner,
       positionOwner: position.owner,
       market: position.market,
@@ -167,6 +169,7 @@ export async function captureLeverageValuation(
         : position.referralPartner,
       minAmountOut: 0n,
     }),
+    signal,
   );
   const transaction = new VersionedTransaction(
     new TransactionMessage({
@@ -192,8 +195,9 @@ export async function captureLeverageValuation(
       ],
     }).compileToV0Message(),
   );
-  const result = await read(() =>
-    rpc.simulateTransaction(transaction, {
+  const result = await readAtWalletSlot(
+    'close-simulation',
+    () => rpc.simulateTransaction(transaction, {
       sigVerify: false,
       replaceRecentBlockhash: true,
       commitment: 'confirmed',
@@ -208,6 +212,7 @@ export async function captureLeverageValuation(
         ],
       },
     }),
+    signal,
   );
   const slot = result.context.slot;
   if (!Number.isSafeInteger(slot) || slot < mintRead.context.slot)
@@ -281,7 +286,7 @@ export async function captureLeverageValuation(
     token.amount,
   );
   // Changes to margin, shares or collateral during capture invalidate the result.
-  const unchanged = await read(() =>
+  const unchanged = await readAccount(() =>
     rpc.getAccountInfoAndContext(address, {
       commitment: 'confirmed',
       minContextSlot: slot,
