@@ -43,6 +43,24 @@ class PerfMetrics {
   private endpointLatencies: Map<string, RollingLatencyStore> = new Map();
   private dbLatencies: Map<string, RollingLatencyStore> = new Map();
   private cacheByEndpoint: Map<string, CounterSet> = new Map();
+  private work = new Map<string, { calls: number; failures: number; elapsedMs: number }>();
+
+  /** Fixed operation names only. Elapsed time includes I/O, including failed attempts. */
+  async measure<T>(name: string, run: () => Promise<T>): Promise<T> {
+    const entry = this.work.get(name) ?? { calls: 0, failures: 0, elapsedMs: 0 };
+    this.work.set(name, entry);
+    entry.calls++;
+    const start = performance.now();
+    try {
+      return await run();
+    } catch (error) {
+      entry.failures++;
+      throw error;
+    } finally {
+      entry.elapsedMs += performance.now() - start;
+    }
+  }
+
   private started = false;
   private reportInterval: NodeJS.Timeout | null = null;
 
@@ -78,6 +96,9 @@ class PerfMetrics {
   }
 
   logSnapshot(): void {
+    for (const [operation, value] of this.work) {
+      console.log(`[metrics][work] operation=${operation} calls=${value.calls} failures=${value.failures} elapsed_ms=${Math.round(value.elapsedMs)}`);
+    }
     for (const [endpoint, latency] of this.endpointLatencies.entries()) {
       const summary = latency.summary();
       if (summary.count === 0) {

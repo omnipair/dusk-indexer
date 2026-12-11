@@ -1,3 +1,4 @@
+import { perfMetrics } from '../utils/perfMetrics';
 import { captureWalletSnapshot } from './duskWalletSnapshot';
 import { captureStatisticsSnapshot } from './duskStatisticsSnapshot';
 import { displayRuntime } from './duskDisplayState';
@@ -111,7 +112,7 @@ export async function capturePayload(
       try {
         const data =
           selection.kind === 'wallet'
-            ? await captureWalletSnapshot(
+            ? await perfMetrics.measure('wallet.capture', () => captureWalletSnapshot(
                 dusk,
                 boundary,
                 selection.owner,
@@ -119,7 +120,7 @@ export async function capturePayload(
                 controller.signal,
                 undefined,
                 observedAt,
-              )
+              ))
             : await captureStatisticsSnapshot(
                 selection.range,
                 deployment,

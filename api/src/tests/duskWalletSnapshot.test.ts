@@ -279,3 +279,20 @@ test('wallet frames value streamed borrow positions at or after the stream and c
   };
   await assert.rejects(f.capture(), /RPC timeout/);
 });
+
+test('baseline: one unchanged leverage position repeats its scans and close simulation every capture', async () => {
+  const f = await fixture();
+  let scans = 0;
+  f.deps.accounts = async (...args) => {
+    scans++;
+    return captureOwnerAccounts(...args);
+  };
+  f.deps.valuation = captureLeverageValuation;
+  const simulationsBefore = f.state.simulations.length;
+  const readsBefore = f.state.reads;
+  await f.capture();
+  await f.capture();
+  assert.equal(scans, 4);
+  assert.equal(f.state.simulations.length - simulationsBefore, 2);
+  assert.equal(f.state.reads - readsBefore, 12);
+});
