@@ -9,10 +9,10 @@ normal account-setup instructions. Address-table lookups and signatures are not
 accepted. Requests are capped and are never submitted to Solana.
 
 The response is `dusk-leverage-maximum.v1` with the normal deployment envelope and
-`data`: kind (`maximum` or `capacity`), sourceSlot, original transactionSha256,
+`data`: kind (`maximum`, `size`, `capacity`, `balance` or `input`), sourceSlot, original transactionSha256,
 multiplierBps or native rejection, and timing/candidate metadata. The response is
 not cached. Busy is 429; malformed input is 400; unavailable native execution is
-503. Cancellation terminates its isolated evaluator. Ordinary previews and trade
+503. Cancelling the last reader terminates its isolated evaluator. Ordinary previews and trade
 submission do not depend on this endpoint.
 
 The browser binds the result to its exact message, bank floor and deployment,
@@ -56,3 +56,26 @@ Validation: native round-trip size checks cover both debt directions, CPMM and
 concentrated curves, transfer fees, both hLP vaults, and compounding. The devnet
 fixture needs 76,517,341 raw margin for at least 1,000,000,000 raw collateral at
 3.5x; one less raw margin falls short. Unreachable sizes reject at fixed leverage.
+
+
+## Small amounts, fees and concurrent requests
+
+The pinned program may round debt or output to zero at the first grid point.
+For an unsigned open with zero minimum output, the search can move past a Dusk
+`AmountZero` or `InsufficientOutputAmount` rejection. It still requires a
+successful native receipt for the chosen point. If the entire grid fails, the
+API returns an input rejection. Fixed-size searches keep their multiplier.
+Insufficient SOL for transaction fees or account setup is reported as
+`InsufficientSOL`. None of these rejections provides a signable quote.
+
+Up to four distinct captures run at once. Eight more can wait up to two
+seconds before capture, then receive 429 if still busy. Up to 32 simultaneous
+readers of exactly the same request can share one capture. The key includes
+the deployment, unsigned transaction, owner, market, debt side, margin,
+minimum slot and size parameters. Completion removes the entry immediately.
+
+Workers reuse module imports. Each request verifies the executable and creates
+its own VM from a new bank. Workers retire after 30 seconds idle, 32 evaluations,
+or a high memory reading. A cancellation, timeout, worker failure or unavailable
+result also retires the worker. Unexpected evaluation failures log a bounded
+stage, numeric code when available and timings without transaction contents.

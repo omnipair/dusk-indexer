@@ -13,7 +13,7 @@ import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { previewDuskEntryOrder } from './duskEntryOrderPreview';
 import { minimumDuskReadSlot } from './virtualBook/native';
 import { previewDuskHlpOrderTrigger } from './duskOrderTrigger';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { assertRetiredHlpCohort, hlpCohortAddress } from './duskHlpCohort';
 import { currentAccountMarkets, currentAccountMarket } from './duskAccountScope';
 
@@ -141,7 +141,7 @@ export async function readDuskOrders(options: {
   const kinds: Name[] = (['leverageOrder','leverageEntryOrder','hlpOrder'] as const)
     .filter(name => !options.kinds || options.kinds.includes(name));
   const discover = async (name: Name,minimumSlot: number,readSignal = signal) => {
-    const discovery = await boundedDuskRpcRead(() => connection.getProgramAccounts(delegate.programId, {
+    const discovery = await readAtWalletSlot('orders', () => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
     }),readSignal);
@@ -209,7 +209,8 @@ export async function readDuskOrders(options: {
       let response: Awaited<ReturnType<typeof connection.getMultipleAccountsInfoAndContext>> | undefined;
       let readFloor = floor;
       for (let attempt = 0; attempt < 3; attempt++) {
-        const candidate = await boundedDuskRpcRead(
+        const candidate = await readAtWalletSlot(
+          'orders',
           () => connection.getMultipleAccountsInfoAndContext(addresses, {
             commitment: 'confirmed', minContextSlot: readFloor,
           }), signal,

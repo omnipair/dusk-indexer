@@ -1,15 +1,16 @@
 /** One bank capture, local native search, then a caller-side fresh execution check. */
 import { Connection, ComputeBudgetProgram, PublicKey, SYSVAR_CLOCK_PUBKEY, SYSVAR_RENT_PUBKEY, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { createHash } from 'node:crypto';
-import { fork } from 'node:child_process';
-import { resolve } from 'node:path';
+import { createLeveragePreviewQueue, leveragePreviewKey } from './duskLeveragePreviewQueue';
+import { runLeverageMaximumProcess } from './duskLeverageMaximumWorker';
+export { runLeverageMaximumProcess } from './duskLeverageMaximumWorker';
 import { duskApiConfig } from '../config/duskProtocol';
 import { deploymentEnvelope } from './duskDeploymentService';
 import { duskRawIdl } from './duskMarketSimulation';
 import { FrozenLeverageBank, LeverageMaximumInput, parseLeverageMaximumInput, quoteRuntimeBytes } from './duskLeverageMaximumInput';
 
 const UPGRADEABLE = 'BPFLoaderUpgradeab1e11111111111111111111111';
-let inFlight = 0;
+const previews = createLeveragePreviewQueue<Awaited<ReturnType<typeof evaluatePreview>>>();
 const fail = (message: string,status = 503) => Object.assign(new Error(message),{ status });
 // Program-data addresses are metadata only. Every account byte is captured anew.
 const executableAddresses = new Map<string,string>();
@@ -103,64 +104,49 @@ export async function currentLeverageMaximum(body: unknown, signal?: AbortSignal
   let input: LeverageMaximumInput,transaction: VersionedTransaction;
   try { const decoded = parseLeverageMaximumInput(body,idl); input = decoded.input; transaction = decoded.parsed.transaction; }
   catch { throw fail('Invalid leverage maximum input',400); }
-  if (inFlight >= 4) throw fail('Quote service busy; try again',429);
-  inFlight++;
-  const started = performance.now();
-  try {
-    signal?.throwIfAborted();
-    const before = await deploymentEnvelope(input.minimumSourceSlot);
-    if (before.deploymentIdentitySha256 !== input.deploymentIdentitySha256) throw fail('Quote deployment changed',409);
-    quoteRuntimeBytes(before.programId,before.programBinarySha256);
-    const rpc = new Connection(duskApiConfig().rpcUrl,{ commitment: 'confirmed',disableRetryOnRateLimit: true,
-      fetch: (url,init) => quoteRpcFetch(url,{ ...init,signal: AbortSignal.any([AbortSignal.timeout(12000),...(signal ? [signal] : [])]) }) });
-    const payer = [process.env.DUSK_PREVIEW_PAYER?.trim(),before.programUpgradeAuthority].find((key) => key && key !== input.owner);
-    const capturePayer = payer ?? input.owner;
-    const keys = transaction.message.staticAccountKeys;
-    const known = keys.flatMap((key) => { const address = executableAddresses.get(key.toBase58()); return address ? [new PublicKey(address)] : []; });
-    const captureStarted = performance.now();
-    let bank = await captureLeverageQuoteBank(input,[...keys,...known],capturePayer,rpc);
-    // Upgradeable CPI executables are captured with their program-data accounts
-    // in a second complete bank, never grafted from a different observation.
-    const extra = bank.accounts.flatMap((row) => {
-      const a = row.account;
-      if (!a?.executable || row.address === before.programId || a.owner !== UPGRADEABLE) return [];
-      const bytes = Buffer.from(a.data,'base64');
-      if (bytes.length !== 36 || bytes.readUInt32LE(0) !== 2) throw fail('Invalid quote CPI program');
-      const address = new PublicKey(bytes.subarray(4));
-      executableAddresses.set(row.address,address.toBase58());
-      if (executableAddresses.size > 128) executableAddresses.delete(executableAddresses.keys().next().value!);
-      return bank.accounts.some((a) => a.address === address.toBase58()) ? [] : [address];
-    });
-    if (extra.length) bank = await captureLeverageQuoteBank({ ...input,minimumSourceSlot: bank.slot },[...keys,...known,...extra],capturePayer,rpc);
-    const captureMs = performance.now()-captureStarted;
-    const result = await runLeverageMaximumProcess(input,bank,idl,before.programId,before.programBinarySha256,signal);
-    signal?.throwIfAborted();
-    if (result.kind !== 'maximum' && result.kind !== 'size' && result.kind !== 'capacity' && result.kind !== 'balance') throw fail('Native quote unavailable');
-    const after = await deploymentEnvelope(bank.slot);
-    if (after.deploymentIdentitySha256 !== before.deploymentIdentitySha256) throw fail('Quote deployment changed',409);
-    return { schemaVersion: 'dusk-leverage-maximum.v1',deployment: after,data: { ...result,captureMs,sourceSlot: bank.slot,transactionSha256: digest(transaction.serialize()),elapsedMs: performance.now()-started } };
-  } finally { inFlight--; }
+  return previews(leveragePreviewKey(input), shared =>
+    evaluatePreview(input, transaction, idl, shared), signal);
 }
 
-/** Isolated non-signing native evaluator, bounded by both caller cancellation and timeout. */
-export function runLeverageMaximumProcess(input: LeverageMaximumInput,bank: FrozenLeverageBank,idl: ReturnType<typeof duskRawIdl>,programId: string,binarySha256: string,signal?: AbortSignal): Promise<Record<string,unknown>> {
-  signal?.throwIfAborted();
-  return new Promise<Record<string,unknown>>((resolveResult,reject) => {
-      // A separate process also contains native-runtime exits; the API stays live.
-      const worker = fork(resolve(__dirname,'duskLeverageMaximumProcess.js'),[],{ stdio: ['ignore','ignore','ignore','ipc'],execArgv: ['--max-old-space-size=256'] });
-      let settled = false;
-      const finish = (error?: Error,value?: Record<string,unknown>) => {
-        if (settled) return; settled = true; cleanup(); worker.kill('SIGKILL');
-        if (error) reject(error); else resolveResult(value!);
-      };
-      const timer = setTimeout(() => finish(fail('Native quote timed out')),10000);
-      const abort = () => finish(fail('Quote cancelled',499));
-      signal?.addEventListener('abort',abort,{ once: true });
-      const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort',abort); };
-      worker.once('message',(value: Record<string,unknown>) => finish(undefined,value));
-      worker.once('error',(error) => finish(error));
-      worker.once('exit',(code,signal) => { if (!settled) console.error('Native leverage evaluator stopped',{ code,signal }); finish(fail('Native quote worker stopped')); });
-      worker.send({ input,bank,idl,programId: programId,binarySha256: binarySha256 },(error) => { if (error) finish(error); });
-      if (signal?.aborted) abort();
-    });
+async function evaluatePreview(input: LeverageMaximumInput, transaction: VersionedTransaction,
+  idl: ReturnType<typeof duskRawIdl>, signal: AbortSignal) {
+  const started = performance.now();
+  signal.throwIfAborted();
+  const before = await deploymentEnvelope(input.minimumSourceSlot);
+  if (before.deploymentIdentitySha256 !== input.deploymentIdentitySha256) throw fail('Quote deployment changed',409);
+  quoteRuntimeBytes(before.programId,before.programBinarySha256);
+  const rpc = new Connection(duskApiConfig().rpcUrl,{ commitment: 'confirmed',disableRetryOnRateLimit: true,
+    fetch: (url,init) => quoteRpcFetch(url,{ ...init,signal: AbortSignal.any([AbortSignal.timeout(12000), signal]) }) });
+  const payer = [process.env.DUSK_PREVIEW_PAYER?.trim(),before.programUpgradeAuthority].find((key) => key && key !== input.owner);
+  const capturePayer = payer ?? input.owner;
+  const keys = transaction.message.staticAccountKeys;
+  const known = keys.flatMap((key) => { const address = executableAddresses.get(key.toBase58()); return address ? [new PublicKey(address)] : []; });
+  const captureStarted = performance.now();
+  let bank = await captureLeverageQuoteBank(input,[...keys,...known],capturePayer,rpc);
+  // Upgradeable CPI executables are captured with their program-data accounts
+  // in a second complete bank, never grafted from a different observation.
+  const extra = bank.accounts.flatMap((row) => {
+    const a = row.account;
+    if (!a?.executable || row.address === before.programId || a.owner !== UPGRADEABLE) return [];
+    const bytes = Buffer.from(a.data,'base64');
+    if (bytes.length !== 36 || bytes.readUInt32LE(0) !== 2) throw fail('Invalid quote CPI program');
+    const address = new PublicKey(bytes.subarray(4));
+    executableAddresses.set(row.address,address.toBase58());
+    if (executableAddresses.size > 128) executableAddresses.delete(executableAddresses.keys().next().value!);
+    return bank.accounts.some((a) => a.address === address.toBase58()) ? [] : [address];
+  });
+  if (extra.length) bank = await captureLeverageQuoteBank({ ...input,minimumSourceSlot: bank.slot },[...keys,...known,...extra],capturePayer,rpc);
+  const captureMs = performance.now()-captureStarted;
+  const result = await runLeverageMaximumProcess(input,bank,idl,before.programId,before.programBinarySha256,signal);
+  signal.throwIfAborted();
+  if (!['maximum', 'size', 'capacity', 'balance', 'input'].includes(String(result.kind))) {
+    console.warn(JSON.stringify({ event: 'leverage_preview_unavailable',
+      mode: input.size ? 'size' : 'maximum', stage: result.stage, code: result.code,
+      captureMs: Math.round(captureMs), elapsedMs: Math.round(performance.now()-started),
+    }));
+    throw fail('Native quote unavailable');
+  }
+  const after = await deploymentEnvelope(bank.slot);
+  if (after.deploymentIdentitySha256 !== before.deploymentIdentitySha256) throw fail('Quote deployment changed',409);
+  return { schemaVersion: 'dusk-leverage-maximum.v1',deployment: after,data: { ...result,captureMs,sourceSlot: bank.slot,transactionSha256: digest(transaction.serialize()),elapsedMs: performance.now()-started } };
 }

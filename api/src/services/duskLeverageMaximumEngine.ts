@@ -5,6 +5,7 @@ import { convertIdlToCamelCase } from '@coral-xyz/anchor/dist/cjs/idl';
 import { PublicKey, VersionedTransaction } from '@solana/web3.js';
 import { getTransactionDecoder } from '@solana/kit';
 import { FailedTransactionMetadata } from 'litesvm';
+import { TransactionErrorFieldless } from 'litesvm/dist/internal';
 import { createFrozenProgramRuntime } from './duskFrozenProgramRuntime';
 
 export { FrozenQuoteAccount, FrozenLeverageBank, LeverageMaximumInput, parseLeverageMaximumInput, quoteRuntimeBytes } from './duskLeverageMaximumInput';
@@ -19,6 +20,21 @@ export class NativeLeverageBalanceRejection extends Error {
   readonly rejection = 'InsufficientBalance';
   constructor() { super('InsufficientBalance'); }
 }
+export class NativeLeverageInputRejection extends Error {
+  constructor(readonly rejection: 'AmountZero' | 'InsufficientOutputAmount' | 'InsufficientSOL') { super(rejection); }
+}
+
+function belowMinimum(error: unknown): error is NativeLeverageInputRejection {
+  return error instanceof NativeLeverageInputRejection &&
+    (error.rejection === 'AmountZero' || error.rejection === 'InsufficientOutputAmount');
+}
+
+/** Only bounded diagnostics cross the process boundary. Never send VM logs or account data. */
+export class NativeLeverageExecutionError extends Error {
+  constructor(readonly stage: 'setup' | 'entry' | 'cleanup' | 'transaction', readonly code?: number) {
+    super('Native quote execution unavailable');
+  }
+}
 /** Every predicate uses the complete original transaction and exactly the same bank. */
 function frozenLeverageEvaluator(input: LeverageMaximumInput, bank: FrozenLeverageBank, idl: Idl, binary: Uint8Array) {
   const { parsed } = parseLeverageMaximumInput(input,idl), programId = new PublicKey(idl.address);
@@ -26,6 +42,8 @@ function frozenLeverageEvaluator(input: LeverageMaximumInput, bank: FrozenLevera
   const svm = createFrozenProgramRuntime(bank,programId.toBase58(),binary,5_000_000n);
   const coder = new BorshInstructionCoder(convertIdlToCamelCase(idl)), capacities = new Map(idl.errors?.filter((e) => CAPACITY.has(e.name)).map((e) => [e.code,e.name]));
   const balanceCode = idl.errors?.find((e) => e.name === 'InsufficientBalance')?.code;
+  const zeroCode = idl.errors?.find((e) => e.name === 'AmountZero')?.code;
+  const outputCode = idl.errors?.find((e) => e.name === 'InsufficientOutputAmount')?.code;
   let candidates = 0;
   const instruction = convertIdlToCamelCase(idl).instructions.find((ix) => ix.name === 'openLeverage')!;
   const accountIndex = (name: string) => parsed.transaction.message.compiledInstructions[parsed.entryIndex].accountKeyIndexes[instruction.accounts.findIndex((a) => a.name === name)];
@@ -66,12 +84,27 @@ function frozenLeverageEvaluator(input: LeverageMaximumInput, bank: FrozenLevera
       const state = accountsCoder.decode('leveragePosition',Buffer.from(position.data));
       return { collateral: BigInt(state.collateralAmount.toString()),notional: BigInt(state.openNotional.toString()) };
     }
-    const error = result.err() as unknown as { index?: number; err?: () => { code?: number } };
+    const failure = result.err();
+    const error = failure as unknown as { index?: number; err?: () => { code?: number } };
     const code = typeof error.err === 'function' ? error.err()?.code : undefined;
-    const rejection = error.index === entryIndex && code !== undefined ? capacities.get(code) : undefined;
+    const logs = result.meta().logs();
+    const firstFailure = logs.find(line => line.startsWith('Program ') && line.includes(' failed:'));
+    const fromDusk = error.index === entryIndex && firstFailure?.startsWith(`Program ${idl.address} failed:`);
+    const rejection = fromDusk && code !== undefined ? capacities.get(code) : undefined;
     if (rejection) throw new NativeLeverageRejection(rejection);
-    if (error.index === entryIndex && balanceCode !== undefined && code === balanceCode) throw new NativeLeverageBalanceRejection();
-    throw Object.assign(new Error('Native quote execution unavailable'),{ cause: result.err().toString(),logs: result.meta().logs() });
+    if (fromDusk && balanceCode !== undefined && code === balanceCode) throw new NativeLeverageBalanceRejection();
+    if (fromDusk && zeroCode !== undefined && code === zeroCode) throw new NativeLeverageInputRejection('AmountZero');
+    if (fromDusk && outputCode !== undefined && code === outputCode) throw new NativeLeverageInputRejection('InsufficientOutputAmount');
+    if (failure === TransactionErrorFieldless.InsufficientFundsForFee ||
+        (failure === TransactionErrorFieldless.AccountNotFound &&
+         bank.accounts.some(row => row.address === input.owner && row.account === null)) ||
+        (code === 1 && firstFailure?.startsWith('Program 11111111111111111111111111111111 failed:') &&
+         logs.some(line => line.startsWith('Transfer: insufficient lamports ')))) {
+      throw new NativeLeverageInputRejection('InsufficientSOL');
+    }
+    const stage = error.index === undefined ? 'transaction' : error.index < entryIndex ? 'setup' :
+      error.index === entryIndex ? 'entry' : 'cleanup';
+    throw new NativeLeverageExecutionError(stage, typeof failure === 'number' ? failure : code);
   };
   return { read,parsed,count: () => candidates };
 }
@@ -84,12 +117,27 @@ export function quoteFrozenLeverageEntry(input: LeverageMaximumInput, bank: Froz
 export function searchFrozenLeverageMaximum(input: LeverageMaximumInput, bank: FrozenLeverageBank, idl: Idl, binary: Uint8Array) {
   const evaluator = frozenLeverageEvaluator(input,bank,idl,binary);
   let low = 101,high = evaluator.parsed.maximumGrid;
-  evaluator.read(String(low*100));
+  // Debt or output can round down to zero at 1.01x. In that case low
+  // starts below the feasible region. Return only a native-accepted point.
+  let minimumError: NativeLeverageInputRejection | undefined;
+  try { evaluator.read(String(low*100)); }
+  catch (error) {
+    if (!belowMinimum(error)) throw error;
+    minimumError = error;
+  }
   while (low < high) {
     const middle = Math.ceil((low+high)/2);
-    try { evaluator.read(String(middle*100)); low = middle; }
-    catch (error) { if (!(error instanceof NativeLeverageRejection)) throw error; high = middle-1; }
+    try {
+      evaluator.read(String(middle*100));
+      low = middle;
+      minimumError = undefined;
+    } catch (error) {
+      if (error instanceof NativeLeverageRejection) high = middle-1;
+      else if (minimumError && belowMinimum(error)) low = middle;
+      else throw error;
+    }
   }
+  if (minimumError) throw minimumError;
   return { multiplierBps: String(low*100),candidates: evaluator.count() };
 }
 
@@ -99,10 +147,18 @@ export function searchFrozenLeverageSize(input: LeverageMaximumInput, bank: Froz
   const { amount,kind,multiplierBps } = input.size,target = BigInt(amount);
   const evaluator = frozenLeverageEvaluator(input,bank,idl,binary);
   const max = (1n<<64n)-1n;
-  let low = 0n,high = BigInt(input.marginAmount),lastRejection: NativeLeverageRejection | NativeLeverageBalanceRejection | undefined;
+  let low = 0n,high = BigInt(input.marginAmount),lastRejection: NativeLeverageRejection | NativeLeverageBalanceRejection | NativeLeverageInputRejection | undefined;
   const read = (margin: bigint) => {
     try { return evaluator.read(multiplierBps,String(margin))[kind]; }
-    catch (error) { if (!(error instanceof NativeLeverageRejection) && !(error instanceof NativeLeverageBalanceRejection)) throw error; lastRejection = error; return null; }
+    catch (error) {
+      // A zero native amount is below every positive size target. It is
+      // never a successful receipt or an upper limit on wallet capacity.
+      if (belowMinimum(error)) return 0n;
+      if (!(error instanceof NativeLeverageRejection) && !(error instanceof NativeLeverageBalanceRejection) &&
+          !(error instanceof NativeLeverageInputRejection)) throw error;
+      lastRejection = error;
+      return null;
+    }
   };
   let value = read(high);
   // Bracket using native outcomes, never an assumed spot-price conversion.

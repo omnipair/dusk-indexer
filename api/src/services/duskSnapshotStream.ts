@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { currentVirtualBook, virtualBookSelection } from './duskVirtualBook';
+import { isMinimumSlotLag } from './duskWalletRpc';
 
 export interface SnapshotValue {
   data: { revision: string; expiresAt: number };
@@ -20,8 +21,19 @@ export const SNAPSHOT_FAILURE_LIMIT = 5;
 /** Fixed log codes for known capture failures. Never log RPC URLs,
  * credentials, request bodies or raw errors. */
 export function snapshotFailureReason(error: unknown): string {
+  if (isMinimumSlotLag(error)) return 'rpc-slot-lag';
   if (!(error instanceof Error)) return 'capture-failed';
   switch (error.message) {
+    case 'Wallet positions changed during capture':
+    case 'Wallet valuation changed during capture':
+    case 'Leverage position changed during valuation':
+    case 'Oracle valuation position changed during capture':
+      return 'wallet-position-changed';
+    case 'Leverage close valuation cannot execute':
+      return 'close-simulation-failed';
+    case 'The program did not return one leverage close receipt':
+    case 'Leverage close receipt does not match the position and simulation':
+      return 'close-receipt-invalid';
     case 'Depth curve does not match the current reserves':
       return 'curve-reserve-mismatch';
     // The SDK refuses to combine native depth batches that simulated against
