@@ -12,7 +12,14 @@ import {
 const marketHub = createDuskSnapshotHub(currentPayload, (selection) =>
   JSON.stringify(selection),
 );
-const assetsHub = createDuskSnapshotHub(currentPayload, JSON.stringify, 0, 128);
+export function walletAssetsStreamCapacity(raw = process.env.DUSK_WALLET_ASSETS_STREAM_CAPACITY) {
+  const text = raw?.trim();
+  if (!text) return 16;
+  if (!/^[1-9][0-9]*$/.test(text) || Number(text) > 1024)
+    throw new Error('DUSK_WALLET_ASSETS_STREAM_CAPACITY must be an integer from 1 to 1024');
+  return Number(text);
+}
+const assetsHub = createDuskSnapshotHub(currentPayload, JSON.stringify, 0, walletAssetsStreamCapacity());
 const hubFor = (selection: PayloadSelection) =>
   selection.kind === 'wallet-assets' ? assetsHub : marketHub;
 export const payloadHub = {
