@@ -103,8 +103,10 @@ async function request<T>(payload: object,accept: (value: T & { kind?: string; r
       if (error) { retire(worker); reject(error); }
       else { park(worker); resolveValue(value!); }
     };
-    const message = (value: T & { kind?: string; requestId?: string }) => {
-      if (!accept(value,requestId)) finish(new Error('Native depth capture unavailable'));
+    const message = (value: T & { kind?: string; requestId?: string; reason?: unknown }) => {
+      if (!accept(value,requestId))
+        finish(Object.assign(new Error('Native depth capture unavailable'),
+          value?.kind === 'unavailable' && value.requestId === requestId ? { failureReason: value.reason } : {}));
       else finish(undefined,value);
     };
     const failed = () => finish(new Error('Native depth worker stopped'));
