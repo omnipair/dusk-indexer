@@ -140,8 +140,11 @@ So a merge is the only way code reaches `main`, and every merge was reviewed.
    - refuses while the stack is busy, another change set waits for review, or a
      release gate alarm (`DuskApiReleaseUnhealthyTargets`, `DuskApiRelease5xx`) fires;
    - executes it, and cancels the update if a gate fires before it finishes;
-   - checks every API image service finished one deployment of the new task
-     definition and every running task reports the new digest;
+   - verifies every running task has the expected task definition and digest.
+     When the tasks already match but ECS is still finishing the deployment
+     or removing an empty old deployment, it polls for up to three minutes.
+     It requires one completed deployment per service before continuing. The
+     same convergence check applies when restoring the previous digest.
    - watches both gates and `https://api.dusk.omnipair.fi/api/dusk/v1/status` for
      10 minutes (3 failed checks in a row count as a failure); and
    - on any failure, rolls back to the previous digest through the same checks
