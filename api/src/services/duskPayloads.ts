@@ -1,5 +1,5 @@
 import { perfMetrics } from '../utils/perfMetrics';
-import { captureWalletSnapshot } from './duskWalletSnapshot';
+import { captureWalletAssets, captureWalletSnapshot } from './duskWalletSnapshot';
 import { captureStatisticsSnapshot } from './duskStatisticsSnapshot';
 import { displayRuntime } from './duskDisplayState';
 import { displayPublicKey } from './duskOwnerAccounts';
@@ -17,6 +17,7 @@ import { sharedDuskSnapshot } from './duskSharedSnapshot';
 
 export type PayloadSelection =
   | { kind: 'wallet'; owner: string }
+  | { kind: 'wallet-assets'; owner: string }
   | { kind: 'statistics'; range: '24h' | 'all' }
   | { kind: 'markets' }
   | { kind: 'trades'; market: string }
@@ -47,10 +48,10 @@ export function payloadSelection(
       status: 400,
     });
   };
-  if (input.kind === 'wallet') {
+  if (input.kind === 'wallet' || input.kind === 'wallet-assets') {
     if (Object.keys(input).some((key) => !['kind', 'owner'].includes(key)))
       invalid();
-    return { kind: 'wallet', owner: displayPublicKey(input.owner) };
+    return { kind: input.kind, owner: displayPublicKey(input.owner) };
   }
   if (input.kind === 'statistics') {
     if (
@@ -96,7 +97,7 @@ export function payloadSelection(
   };
 }
 export const payloadLifetime = (selection: PayloadSelection) =>
-  ['markets', 'wallet'].includes(selection.kind) ? 15_000 : 60_000;
+  ['markets', 'wallet', 'wallet-assets'].includes(selection.kind) ? 15_000 : 60_000;
 
 /** Full bounded snapshots recover without a per-subscriber replay log. Older
  * history is still paginated through the existing immutable cursor endpoints. */
@@ -105,7 +106,7 @@ export async function capturePayload(
 ): Promise<PayloadEnvelope> {
   const observedAt = Date.now();
   const result = await withDeploymentRead<unknown>(async (deployment) => {
-    if (selection.kind === 'wallet' || selection.kind === 'statistics') {
+    if (selection.kind === 'wallet' || selection.kind === 'wallet-assets' || selection.kind === 'statistics') {
       const { dusk, boundary } = await displayRuntime();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 14_000);
@@ -121,6 +122,8 @@ export async function capturePayload(
                 undefined,
                 observedAt,
               ))
+            : selection.kind === 'wallet-assets'
+            ? await captureWalletAssets(dusk,boundary,selection.owner,deployment,controller.signal,undefined,observedAt)
             : await captureStatisticsSnapshot(
                 selection.range,
                 deployment,
@@ -130,7 +133,7 @@ export async function capturePayload(
           data,
           sourceSlot: Math.max(
             data.sourceSlot,
-            'verificationSlot' in data ? data.verificationSlot : 0,
+            'verificationSlot' in data && typeof data.verificationSlot === 'number' ? data.verificationSlot : 0,
           ),
         };
       } finally {

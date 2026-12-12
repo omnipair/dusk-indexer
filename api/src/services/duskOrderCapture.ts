@@ -119,6 +119,7 @@ export async function readDuskOrders(options: {
   owner: string;
   previewPayer?: string;
   kinds?: readonly Name[];
+  selectedEntry?: PublicKey;
   signal?: AbortSignal;
 }, dependencies = { exitMark: previewDuskExitOrderMark }): Promise<DuskOrderSnapshot> {
   const observedAt = Date.now();
@@ -135,12 +136,22 @@ export async function readDuskOrders(options: {
     throw new Error('Order SDK deployment mismatch');
   const connection = dusk.program.provider.connection;
   const before = await boundary.assertCompatibleForRead(deployment, signal);
-  let floor = Math.max(before.observedSlot, minimumDuskReadSlot(deployment));
+  let floor = Math.max(deployment.sourceSlot, before.observedSlot, minimumDuskReadSlot(deployment));
   const scope = await currentAccountMarkets(dusk, floor, signal);
   floor = scope.sourceSlot;
   const kinds: Name[] = (['leverageOrder','leverageEntryOrder','hlpOrder'] as const)
     .filter(name => !options.kinds || options.kinds.includes(name));
   const discover = async (name: Name,minimumSlot: number,readSignal = signal) => {
+    if (options.selectedEntry) {
+      const pubkey = options.selectedEntry;
+      if (name !== 'leverageEntryOrder') throw new Error('Invalid selected order kind');
+      const result = await readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getAccountInfo', minimumSlot }, () => connection.getAccountInfoAndContext(pubkey, {
+        commitment: 'confirmed', minContextSlot: minimumSlot,
+      }), readSignal);
+      if (!Number.isSafeInteger(result.context.slot) || result.context.slot < minimumSlot)
+        throw new Error('Order discovery is behind confirmed state');
+      return {context: result.context, value: result.value ? [{pubkey, account: result.value}] : []};
+    }
     const discovery = await readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getProgramAccounts', minimumSlot: minimumSlot }, () => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
