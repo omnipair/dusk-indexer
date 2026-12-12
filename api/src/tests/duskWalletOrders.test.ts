@@ -177,6 +177,24 @@ test('backend order capture rejects a wrong owner and missing market evidence', 
   );
 });
 
+test('a lagging order batch retries the same keys and confirmed floor', async () => {
+  const f = await fixture();
+  const rpc = f.dusk.program.provider.connection;
+  const read = rpc.getMultipleAccountsInfoAndContext.bind(rpc);
+  const requests: string[] = [];
+  rpc.getMultipleAccountsInfoAndContext = async (keys, options) => {
+    assert.deepEqual(options, { commitment: 'confirmed', minContextSlot: 1010 });
+    requests.push(JSON.stringify(keys));
+    if (requests.length === 1) throw Object.assign(new Error('lag'), { code: -32016 });
+    return read(keys, options);
+  };
+  const orders = await readDuskOrders({ dusk: f.dusk, boundary: f.boundary,
+    deployment: f.deployment, owner: f.selection.owner, kinds: ['leverageEntryOrder'] });
+  assert.equal(orders.entry.length, 1);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+});
+
 test('an inconsistent RPC Clock retries the complete order batch and never accepts a wrong bank', async () => {
   const f = await fixture();
   const connection = f.dusk.program.provider.connection;

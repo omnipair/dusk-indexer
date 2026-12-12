@@ -14,6 +14,7 @@
 //      smoke test for 10 minutes, and
 //   5. rolls back to the previous digest, through the same checks, on failure.
 import { parseArgs } from 'node:util';
+import { waitForApiRollout } from './wait-for-api-rollout.ts';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -262,8 +263,8 @@ function executeAndWait(changeSetName, cancelOnGate) {
   }
 }
 
-/** Problems with the ECS rollout of a plan's tasks at a digest. */
-function rollout(release, digest) {
+/** Read the actual running tasks as well as the service deployment state. */
+function snapshot(release, digest) {
   const expected = {};
   for (const [service, task] of Object.entries(release.services))
     expected[physicalId(service)] = { taskDefinition: physicalId(task), containers: release.imageContainers[task] };
@@ -275,7 +276,16 @@ function rollout(release, digest) {
     const list = aws('ecs', 'list-tasks', '--cluster', cluster, '--service-name', arn.split('/').pop(), '--desired-status', 'RUNNING').taskArns ?? [];
     tasks[arn] = list.length ? aws('ecs', 'describe-tasks', '--cluster', cluster, '--tasks', ...list).tasks ?? [] : [];
   }
-  return rolloutProblems({ expected, services, tasks, digest });
+  return { expected, services, tasks, digest };
+}
+
+function rollout(release, digest, restoring = false) {
+  return waitForApiRollout({
+    inspect: () => snapshot(release, digest),
+    // The alarm that required rollback must not interrupt restoration.
+    gates: restoring ? () => [] : gates,
+    pause, intervalMs: pollSeconds * 1000,
+  });
 }
 
 async function smoke() {
@@ -298,7 +308,7 @@ async function watch(release, digest) {
     if (Date.now() >= end) break;
     pause(pollSeconds * 1000);
   }
-  const after = rollout(release, digest);
+  const after = rolloutProblems(snapshot(release, digest));
   return after.length ? `after watching: ${after.join('; ')}` : null;
 }
 
@@ -313,7 +323,7 @@ function rollBack(previousDigest) {
   const status = executeAndWait(changeSet.name, false);
   changeSet.executed = true;
   if (status !== 'UPDATE_COMPLETE') { problems.push(`The rollback ended ${status}.`); return false; }
-  const left = rollout(back, previousDigest);
+  const left = rollout(back, previousDigest, true);
   if (left.length) { problems.push(`After the rollback: ${left.join('; ')}`); return false; }
   steps.push(`Rolled back: ECS runs ${short(previousDigest)} everywhere again.`);
   return true;

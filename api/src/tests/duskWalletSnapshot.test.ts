@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Connection } from '@solana/web3.js';
 import {
   captureWalletSnapshot,
   captureWalletAssets,
@@ -7,6 +8,8 @@ import {
   walletCaptureDependencies,
 } from '../services/duskWalletSnapshot';
 import { captureOwnerAccounts } from '../services/duskOwnerAccounts';
+import { snapshotFailureReason } from '../services/duskSnapshotStream';
+import { readAtWalletSlot } from '../services/duskWalletRpc';
 import {
   captureLeverageValuation,
   DuskLeverageValuationUnavailable,
@@ -123,6 +126,108 @@ test('wallet positions, exact quotes and orders share one complete bounded revis
   assert.equal(result.orders.owner, result.owner);
   assert.equal(result.expiresAt - result.observedAt, 15000);
   assert.equal(result.accounts, f.capturedAccounts);
+});
+
+test('a lagging close simulation retries only the unsigned RPC at the identical confirmed floor', async () => {
+  const f = await fixture();
+  const lagging = new Connection('https://lag.invalid', {
+    fetch: async (_url, init) => {
+      const request = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: request.id,
+        error: { code: -32016, message: 'Minimum context slot has not been reached',
+          data: { contextSlot: f.state.slot - 1 } },
+      }));
+    },
+  });
+  const simulate = f.connection.simulateTransaction;
+  const attempts: string[] = [];
+  f.connection.simulateTransaction = async (tx, config) => {
+    assert.equal(config.minContextSlot, f.state.slot);
+    assert.equal(config.commitment, 'confirmed');
+    assert.equal(config.sigVerify, false);
+    attempts.push(JSON.stringify([tx.serialize(), config]));
+    if (attempts.length === 1) {
+      await lagging.simulateTransaction(tx, config);
+      assert.fail('the first simulation should have been rejected by web3.js');
+    }
+    return simulate(tx, config);
+  };
+  f.deps.valuation = captureLeverageValuation;
+  let scans = 0;
+  f.deps.accounts = async (...args) => {
+    scans++;
+    return captureOwnerAccounts(...args);
+  };
+  const result = await f.capture();
+  assert.equal(scans, 2);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(result.complete, true);
+  assert.equal(result.expiresAt - result.observedAt, 15_000);
+  assert.equal(result.valuations.length, 1);
+  assert.ok('netOutputRaw' in result.valuations[0]);
+  assert.equal(result.valuations[0].netOutputRaw, f.valuation.netOutputRaw);
+});
+
+test('persistent account lag fails the wallet with a fixed reason after two retries', async () => {
+  const f = await fixture();
+  const lag = Object.assign(new Error('private RPC response'), { code: -32016 });
+  let reads = 0;
+  f.connection.getAccountInfoAndContext = async () => {
+    reads++;
+    throw lag;
+  };
+  f.deps.valuation = captureLeverageValuation;
+  await assert.rejects(f.capture(), error => error === lag && snapshotFailureReason(error) === 'rpc-slot-lag');
+  assert.equal(reads, 3);
+  assert.equal(snapshotFailureReason(new Error('failed to simulate transaction: Minimum context slot has not been reached')), 'rpc-slot-lag');
+});
+
+test('a retry of the final position read still rejects changes since the close simulation', async () => {
+  const f = await displayFixture();
+  const rpc = f.dusk.program.provider.connection;
+  const read = rpc.getAccountInfoAndContext.bind(rpc);
+  const floors: number[] = [];
+  rpc.getAccountInfoAndContext = async (key, config) => {
+    if (key.equals(f.positionAddress) && f.state.simulations.length) {
+      assert.ok(config && typeof config === 'object');
+      floors.push(config.minContextSlot!);
+      if (floors.length === 1) throw Object.assign(new Error('lag'), { code: -32016 });
+      f.state.changed = true;
+    }
+    return read(key, config);
+  };
+  await assert.rejects(captureLeverageValuation(f.dusk, f.selection, f.deployment),
+    error => snapshotFailureReason(error) === 'wallet-position-changed');
+  assert.deepEqual(floors, [f.state.slot, f.state.slot]);
+  assert.equal(f.state.simulations.length, 1);
+});
+
+test('abort interrupts wallet slot backoff and unrelated RPC errors never retry', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const waiting = readAtWalletSlot('inventory', async () => {
+    calls++;
+    throw Object.assign(new Error('lag'), { code: -32016 });
+  }, controller.signal);
+  await pause();
+  controller.abort();
+  await assert.rejects(waiting, /VOB read cancelled/);
+  assert.equal(calls, 1);
+  for (const error of [
+    new Error('RPC denied'),
+    new Error('failed to simulate transaction: Minimum context slot has not been reached: private'),
+    Object.assign(new Error('failed to simulate transaction: Minimum context slot has not been reached'), { code: -32005 }),
+  ]) {
+    let tries = 0;
+    await assert.rejects(readAtWalletSlot('orders', async () => {
+      tries++;
+      throw error;
+    }), e => e === error);
+    assert.equal(tries, 1);
+    assert.equal(snapshotFailureReason(error), 'capture-failed');
+  }
 });
 
 test('auxiliary LP history is bounded by the original streamed wallet observation', async () => {

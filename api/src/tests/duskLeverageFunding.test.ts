@@ -5,8 +5,15 @@ import { gunzipSync } from 'node:zlib';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadProtocolAt } from '../config/duskProtocol';
-import { FrozenLeverageBank,LeverageMaximumInput,NativeLeverageBalanceRejection,NativeLeverageRejection,quoteFrozenLeverageEntry,quoteRuntimeBytes,searchFrozenLeverageSize } from '../services/duskLeverageMaximumEngine';
+import {
+  FrozenLeverageBank, LeverageMaximumInput, NativeLeverageBalanceRejection,
+  NativeLeverageRejection, NativeLeverageInputRejection, parseLeverageMaximumInput,
+  quoteFrozenLeverageEntry, quoteRuntimeBytes, searchFrozenLeverageMaximum, searchFrozenLeverageSize,
+} from '../services/duskLeverageMaximumEngine';
 import { runLeverageMaximumProcess } from '../services/duskLeverageMaximum';
+import { BN, BorshInstructionCoder } from '@coral-xyz/anchor';
+import { convertIdlToCamelCase } from '@coral-xyz/anchor/dist/cjs/idl';
+import { VersionedTransaction } from '@solana/web3.js';
 const root=resolve(__dirname,'../../../protocol');
 const pin=loadProtocolAt(root),idl=JSON.parse(readFileSync(resolve(root,'idl/dusk.json'),'utf8'));
 const fixture=()=>JSON.parse(gunzipSync(readFileSync(resolve(__dirname,'../../src/tests/fixtures/leverage-mainnet-layout19-usdv.json.gz'))).toString()) as {input:LeverageMaximumInput;bank:FrozenLeverageBank;capture:{protocolRevision:string;transactionsSent:number}};
@@ -27,4 +34,56 @@ test('a small requested size still converges when its initial margin estimate ex
 test('the isolated evaluator preserves the balance outcome and never returns a feasible quote',async()=>{
  const f=fixture();const result=await runLeverageMaximumProcess(f.input,f.bank,idl,pin.dusk.programId,pin.dusk.binarySha256);
  assert.deepEqual(result,{kind:'balance',rejection:'InsufficientBalance'});
+});
+
+
+function withMargin(marginAmount: string, size?: LeverageMaximumInput['size']) {
+  const { input, bank } = fixture();
+  const { parsed } = parseLeverageMaximumInput(input, idl);
+  const tx = VersionedTransaction.deserialize(Buffer.from(input.transaction, 'base64'));
+  const coder = new BorshInstructionCoder(convertIdlToCamelCase(idl));
+  tx.message.compiledInstructions[parsed.entryIndex].data = coder.encode('openLeverage', { args: {
+    ...parsed.args, marginAmount: new BN(marginAmount), multiplierBps: new BN(size?.multiplierBps ?? '10100'),
+  } });
+  return { bank, input: { ...input, size, marginAmount, transaction: Buffer.from(tx.serialize()).toString('base64') } };
+}
+
+test('an empty debt at 1.01x is a lower bound, not an outage or the maximum', () => {
+  const { input, bank } = withMargin('5');
+  const program = binary();
+  const read = (bps: string) => quoteFrozenLeverageEntry(input, bank, idl, program, bps, input.marginAmount);
+  assert.throws(() => read('10100'), NativeLeverageInputRejection);
+  const max = searchFrozenLeverageMaximum(input, bank, idl, program);
+  assert.equal(max.multiplierBps, '83900');
+  assert.ok(read(max.multiplierBps).collateral > 0n);
+  assert.throws(() => read('84000'), NativeLeverageRejection);
+});
+
+test('a size search starting below the minimum finds a native receipt at the original multiplier', () => {
+  const { input, bank } = withMargin('1', { kind: 'notional', amount: '101', multiplierBps: '10100' });
+  const program = binary();
+  const result = searchFrozenLeverageSize(input, bank, idl, program);
+  assert.equal(result.multiplierBps, '10100');
+  assert.equal(result.marginAmount, '100');
+  assert.equal(quoteFrozenLeverageEntry(input, bank, idl, program, '10100', result.marginAmount).notional, 101n);
+  assert.throws(() => quoteFrozenLeverageEntry(input, bank, idl, program, '10100', '99'), NativeLeverageInputRejection);
+});
+
+test('each worker job uses a new bank, reports input failures and keeps VM faults unavailable', async () => {
+  const tiny = withMargin('1'), funded = withMargin('1000');
+  const run = (f: typeof tiny) => runLeverageMaximumProcess(f.input, f.bank, idl, pin.dusk.programId, pin.dusk.binarySha256);
+  assert.deepEqual(await run(tiny), { kind: 'input', rejection: 'AmountZero' });
+  assert.equal((await run(funded)).kind, 'maximum');
+  const wallet = funded.bank.accounts.find(row => row.address === funded.input.owner)!;
+  const original = wallet.account!;
+  for (const lamports of [10, 10000]) {
+    wallet.account = { ...original, lamports };
+    assert.deepEqual(await run(funded), { kind: 'input', rejection: 'InsufficientSOL' });
+  }
+  wallet.account = null;
+  assert.deepEqual(await run(funded), { kind: 'input', rejection: 'InsufficientSOL' });
+  wallet.account = original;
+  assert.equal((await run(funded)).kind, 'maximum');
+  funded.bank.slot++;
+  assert.deepEqual(await run(funded), { kind: 'unavailable', stage: 'evaluation' });
 });
