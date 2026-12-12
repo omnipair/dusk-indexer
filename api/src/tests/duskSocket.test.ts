@@ -1,3 +1,6 @@
+import { PublicKey } from '@solana/web3.js';
+import { loadPinnedProtocol } from '../config/duskProtocol';
+import { listenLeverageOwner, notifyLeverageOwner } from '../services/duskLeverageNotices';
 import test, { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -49,6 +52,7 @@ async function harness(
     {
       payload,
       book,
+      owner: listenLeverageOwner,
       changes: (sink) =>
         openDuskChangeFeed(sink, {
           start: async () => {},
@@ -416,4 +420,36 @@ test('brief acknowledgement latency queues frames in sequence instead of droppin
   assert.equal(secondFrame.data.sequence, 2);
   assert.equal(secondFrame.data.streamId, firstFrame.data.streamId);
   assert.equal(h.payload.size, 1);
+});
+
+test('100 owners share a market capture and a liquidation wakes only its owner', async t => {
+  const h = await harness(t);
+  const pin = loadPinnedProtocol();
+  const clients = await Promise.all(Array.from({length:99}, () => h.client()));
+  clients.push(h.socket);
+  const owners = clients.map((_,i) => new PublicKey(Buffer.alloc(32,i+1)).toBase58());
+  const wakes: string[] = [];
+  await Promise.all(clients.map(async (client,i) => {
+    const ready = next(client);
+    assert.equal((await subscribe(client,'owner','leverage-owner',{owner:owners[i]})).ok,true);
+    assert.equal(JSON.parse((await ready).data).slot,0);
+    const snapshot = next(client);
+    assert.equal((await subscribe(client,'market','payload',{kind:'markets'})).ok,true);
+    await snapshot;
+    client.on('dusk:frame',(packet: Packet) => {
+      if (packet.event === 'dusk-leverage-owner') wakes.push(JSON.parse(packet.data).owner);
+    });
+  }));
+  assert.equal(h.reads(),1);
+  const ticks = clients.map(client => next(client));
+  h.update();
+  await Promise.all(ticks);
+  assert.equal(h.reads(),2);
+  assert.deepEqual(wakes,[]);
+  const changed = next(clients[42]);
+  notifyLeverageOwner(JSON.stringify({owner:owners[42],cluster:pin.cluster,programId:pin.dusk.programId,
+    protocolRevision:pin.revision,idlHash:pin.dusk.idlCanonicalSha256,slot:1234}));
+  assert.equal(JSON.parse((await changed).data).sequence,2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(wakes,[owners[42]]);
 });

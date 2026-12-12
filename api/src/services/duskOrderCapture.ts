@@ -141,7 +141,7 @@ export async function readDuskOrders(options: {
   const kinds: Name[] = (['leverageOrder','leverageEntryOrder','hlpOrder'] as const)
     .filter(name => !options.kinds || options.kinds.includes(name));
   const discover = async (name: Name,minimumSlot: number,readSignal = signal) => {
-    const discovery = await readAtWalletSlot('orders', () => connection.getProgramAccounts(delegate.programId, {
+    const discovery = await readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getProgramAccounts', minimumSlot: minimumSlot }, () => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
     }),readSignal);
@@ -210,7 +210,7 @@ export async function readDuskOrders(options: {
       let readFloor = floor;
       for (let attempt = 0; attempt < 3; attempt++) {
         const candidate = await readAtWalletSlot(
-          'orders',
+          { readKind: 'orders', rpcMethod: 'getMultipleAccounts', minimumSlot: readFloor },
           () => connection.getMultipleAccountsInfoAndContext(addresses, {
             commitment: 'confirmed', minContextSlot: readFloor,
           }), signal,

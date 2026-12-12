@@ -1,3 +1,4 @@
+import { disconnectLeverageOwners, notifyLeverageOwner } from './duskLeverageNotices';
 import type { PoolClient } from 'pg';
 import pool from '../config/database';
 import { cache } from '../utils/cache';
@@ -37,18 +38,24 @@ async function connect(): Promise<void> {
     if (connection === client) connection = undefined;
     client.release(true);
     clearEventHistoryCache();
+    disconnectLeverageOwners();
     publishDuskReadChange({ kind: 'unavailable', sourceSlot: 0 });
     scheduleReconnect();
   };
   client.on('error', disconnect);
   client.on('end', disconnect);
   client.on('notification', (notice) => {
+    if (notice.channel === 'dusk_leverage_owner') {
+      try { if (notice.payload) notifyLeverageOwner(notice.payload); }
+      catch { disconnectLeverageOwners(); }
+      return;
+    }
     if (notice.channel !== 'dusk_events_updated' && notice.channel !== 'dusk_accounts_updated') return;
     try { invalidateDuskReadCaches(notice.payload); }
     catch { console.error('Invalid Dusk database notification'); }
   });
   try {
-    await client.query('LISTEN dusk_events_updated; LISTEN dusk_accounts_updated');
+    await client.query('LISTEN dusk_events_updated; LISTEN dusk_accounts_updated; LISTEN dusk_leverage_owner');
     if (stopped || released) { disconnect(); return; }
     connection = client;
     // Notifications missed during downtime cannot be replayed.
@@ -76,6 +83,7 @@ export async function startDuskInvalidationListener(): Promise<void> {
 
 export async function stopDuskInvalidationListener(): Promise<void> {
   stopped = true;
+  disconnectLeverageOwners();
   publishDuskReadChange({ kind: 'unavailable', sourceSlot: 0 });
   if (reconnect) clearTimeout(reconnect);
   reconnect = undefined;
