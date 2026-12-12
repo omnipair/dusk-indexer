@@ -145,14 +145,14 @@ export async function readDuskOrders(options: {
     if (options.selectedEntry) {
       const pubkey = options.selectedEntry;
       if (name !== 'leverageEntryOrder') throw new Error('Invalid selected order kind');
-      const result = await readAtWalletSlot('orders', () => connection.getAccountInfoAndContext(pubkey, {
+      const result = await readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getAccountInfo', minimumSlot }, () => connection.getAccountInfoAndContext(pubkey, {
         commitment: 'confirmed', minContextSlot: minimumSlot,
       }), readSignal);
       if (!Number.isSafeInteger(result.context.slot) || result.context.slot < minimumSlot)
         throw new Error('Order discovery is behind confirmed state');
       return {context: result.context, value: result.value ? [{pubkey, account: result.value}] : []};
     }
-    const discovery = await readAtWalletSlot('orders', () => connection.getProgramAccounts(delegate.programId, {
+    const discovery = await readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getProgramAccounts', minimumSlot: minimumSlot }, () => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
     }),readSignal);
@@ -221,7 +221,7 @@ export async function readDuskOrders(options: {
       let readFloor = floor;
       for (let attempt = 0; attempt < 3; attempt++) {
         const candidate = await readAtWalletSlot(
-          'orders',
+          { readKind: 'orders', rpcMethod: 'getMultipleAccounts', minimumSlot: readFloor },
           () => connection.getMultipleAccountsInfoAndContext(addresses, {
             commitment: 'confirmed', minContextSlot: readFloor,
           }), signal,

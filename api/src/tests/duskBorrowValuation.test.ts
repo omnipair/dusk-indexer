@@ -26,6 +26,8 @@ async function fixture(oracle?: boolean) {
     owner: displayKey(71),
     distressActive: false,
     simulations: [] as SimulateTransactionConfig[],
+    simulateLagOnce: false,
+    transactions: [] as VersionedTransaction[],
   };
   let dusk!: Dusk;
   let market: ReturnType<ReturnType<typeof IdlCoder.typeDefLayout>['decode']>;
@@ -34,8 +36,11 @@ async function fixture(oracle?: boolean) {
       context: { slot: state.slot },
       value: address.equals(marketAddress) ? encode('market', market, 'account') : null,
     }),
-    simulateTransaction: async (_transaction: VersionedTransaction, config: SimulateTransactionConfig) => {
+    simulateTransaction: async (transaction: VersionedTransaction, config: SimulateTransactionConfig) => {
       state.simulations.push(config);
+      state.transactions.push(transaction);
+      if (state.simulateLagOnce && state.simulations.length === 1)
+        throw new Error('failed to simulate transaction: Minimum context slot has not been reached');
       const clock = Buffer.alloc(40);
       clock.writeBigUInt64LE(BigInt(state.clockSlot ?? state.slot));
       clock.writeBigInt64LE(1_790_000_000n, 32);
@@ -143,6 +148,18 @@ async function fixture(oracle?: boolean) {
   const ref = { address: address.toBase58(), market: marketAddress.toBase58(), owner: state.owner.toBase58() };
   return { dusk, state, ref, previewValue };
 }
+
+test('transient replica lag repeats the same unsigned borrow simulation at the same slot floor', async () => {
+  const f = await fixture();
+  f.state.simulateLagOnce = true;
+  const value = await captureBorrowValuation(f.dusk, f.ref, 1990, displayKey(80).toBase58());
+  assert.equal(value.status, 'available');
+  assert.equal(f.state.transactions.length, 2);
+  assert.equal(f.state.transactions[0], f.state.transactions[1]);
+  assert.deepEqual(f.state.simulations[1], f.state.simulations[0]);
+  assert.equal(f.state.simulations[1].minContextSlot, 1990);
+  assert.equal(f.state.simulations[1].sigVerify, false);
+});
 
 test('a borrow valuation reads accrued debt, liquidation terms and distress from one bank', async () => {
   const f = await fixture();
