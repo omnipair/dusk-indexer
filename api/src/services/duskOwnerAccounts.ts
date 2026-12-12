@@ -58,7 +58,7 @@ export async function captureOwnerAccounts(
   const discriminator = dusk.program.coder.accounts.memcmp(name);
   const scope = await currentAccountMarkets(dusk, deployment.sourceSlot, signal);
   const result = await readAtWalletSlot(
-    'inventory',
+    { readKind: 'inventory', rpcMethod: 'getProgramAccounts', minimumSlot: scope.sourceSlot },
     () =>
       dusk.program.provider.connection.getProgramAccounts(
         dusk.program.programId,

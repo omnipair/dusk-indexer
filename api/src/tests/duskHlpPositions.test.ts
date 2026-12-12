@@ -4,7 +4,11 @@ import { BN } from '@coral-xyz/anchor';
 import type { Dusk } from '@omnipair/dusk-sdk';
 import { captureHlpPositions } from '../services/duskHlpPositions';
 import type { DuskOrderRow } from '../services/duskOrderCapture';
-import { displayKey } from './duskDisplayStateFixtures';
+import { displayFixture, displayKey } from './duskDisplayStateFixtures';
+
+import type { Connection, SimulateTransactionConfig, VersionedTransaction } from '@solana/web3.js';
+import { createSdkTestRuntime } from './duskSdkTestRuntime';
+import { previewDuskHlpOrderTrigger } from '../services/duskOrderTrigger';
 
 const market = displayKey(40),
   baseHlp = displayKey(41),
@@ -15,6 +19,26 @@ const order = (target: typeof baseHlp, amount: number, kind: number, status = 0)
     account: { market, targetHlpMint: target, hlpAmount: new BN(amount), kind, status },
     market: { baseSide: { hlpMint: baseHlp }, quoteSide: { hlpMint: quoteHlp } },
   }) as unknown as DuskOrderRow<'hlpOrder'>;
+
+test('the hLP preview retries a lagging replica without changing its floor or transaction', async () => {
+  const calls: { tx: VersionedTransaction; config: SimulateTransactionConfig }[] = [];
+  const f = await displayFixture();
+  const { dusk } = await createSdkTestRuntime({
+    getAccountInfoAndContext: f.connection.getAccountInfoAndContext,
+    simulateTransaction: async (tx: VersionedTransaction, config: SimulateTransactionConfig) => {
+      calls.push({ tx, config });
+      if (calls.length === 1) throw Object.assign(new Error('lag'), { code: -32016 });
+      return { context: { slot: 701 }, value: { err: { InstructionError: [2, 'InvalidArgument'] } } };
+    },
+  } as unknown as Connection);
+  const result = await previewDuskHlpOrderTrigger(dusk, f.marketAddress, 1, new BN(50), payer, 700);
+  assert.deepEqual(result, { slot: 701, value: null });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].tx, calls[1].tx);
+  assert.deepEqual(calls[0].config, calls[1].config);
+  assert.equal(calls[1].config.minContextSlot, 700);
+  assert.equal(calls[1].config.sigVerify, false);
+});
 
 test('hLP positions add open stop escrows to wallet shares and quote the total once per vault', async () => {
   const quotes: [number, string, number][] = [];

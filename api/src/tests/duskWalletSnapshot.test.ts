@@ -8,7 +8,7 @@ import {
 } from '../services/duskWalletSnapshot';
 import { captureOwnerAccounts } from '../services/duskOwnerAccounts';
 import { snapshotFailureReason } from '../services/duskSnapshotStream';
-import { readAtWalletSlot } from '../services/duskWalletRpc';
+import { readAtWalletSlot, walletSlotFailureDetails } from '../services/duskWalletRpc';
 import {
   captureLeverageValuation,
   DuskLeverageValuationUnavailable,
@@ -171,7 +171,7 @@ test('a lagging close simulation retries only the unsigned RPC at the identical 
 
 test('persistent account lag fails the wallet with a fixed reason after two retries', async () => {
   const f = await fixture();
-  const lag = Object.assign(new Error('private RPC response'), { code: -32016 });
+  const lag = Object.assign(new Error('private RPC response'), { code: -32016, data: { contextSlot: 900, privateField: 'private' } });
   let reads = 0;
   f.connection.getAccountInfoAndContext = async () => {
     reads++;
@@ -179,6 +179,10 @@ test('persistent account lag fails the wallet with a fixed reason after two retr
   };
   f.deps.valuation = captureLeverageValuation;
   await assert.rejects(f.capture(), error => error === lag && snapshotFailureReason(error) === 'rpc-slot-lag');
+  assert.deepEqual(walletSlotFailureDetails(lag), {
+    readKind: 'close-account', rpcMethod: 'getAccountInfo',
+    minimumSlot: Math.max(f.deployment.sourceSlot, f.state.slot), attempts: 3, replicaSlot: 900,
+  });
   assert.equal(reads, 3);
   assert.equal(snapshotFailureReason(new Error('failed to simulate transaction: Minimum context slot has not been reached')), 'rpc-slot-lag');
 });
@@ -206,7 +210,7 @@ test('a retry of the final position read still rejects changes since the close s
 test('abort interrupts wallet slot backoff and unrelated RPC errors never retry', async () => {
   const controller = new AbortController();
   let calls = 0;
-  const waiting = readAtWalletSlot('inventory', async () => {
+  const waiting = readAtWalletSlot({ readKind: 'inventory', rpcMethod: 'getProgramAccounts', minimumSlot: 100 }, async () => {
     calls++;
     throw Object.assign(new Error('lag'), { code: -32016 });
   }, controller.signal);
@@ -220,7 +224,7 @@ test('abort interrupts wallet slot backoff and unrelated RPC errors never retry'
     Object.assign(new Error('failed to simulate transaction: Minimum context slot has not been reached'), { code: -32005 }),
   ]) {
     let tries = 0;
-    await assert.rejects(readAtWalletSlot('orders', async () => {
+    await assert.rejects(readAtWalletSlot({ readKind: 'orders', rpcMethod: 'getProgramAccounts', minimumSlot: 100 }, async () => {
       tries++;
       throw error;
     }), e => e === error);
