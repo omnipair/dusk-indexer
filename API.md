@@ -450,6 +450,7 @@ and refuse data from a program they were not built against.
 | `GET /api/dusk/v1/markets` | Indexed markets with activity window, event count, creation provenance |
 | `GET /api/dusk/v1/markets/:market` | Per-event-name counts and activity window for one market |
 | `GET /api/dusk/v1/markets/:market/events` | That market's event history |
+| `GET /api/dusk/v1/markets/:market/concentration-ramps` | Concentration ramps scheduled for the market, newest first (see below) |
 | `GET /api/dusk/v1/events` | Global activity feed |
 | `GET /api/dusk/v1/health` | Ingestion counters, cursor lag, envelope status (no envelope wrapper) |
 | `GET /api/dusk/v1/liquidations` | Liquidatable and auctioned borrow positions with program-previewed terms |
@@ -459,6 +460,32 @@ and refuse data from a program they were not built against.
 
 Feed queries accept `events=Name1,Name2`, `since`/`until` (ISO 8601),
 `limit` (≤500) and `offset`.
+
+`concentration-ramps` reads streamed `ConcentrationRampScheduled` events
+(migration 066) under the active identity. A non-canonical market is a 400;
+a market without ramps returns an empty list. `data` is:
+
+```ts
+{
+  market: string,
+  ramps: Array<{                 // newest first, in stream order
+    proposal: string,            // the operator proposal account
+    start:  { peakAmplificationNad: string, coreHalfWidthBps: number, fadeWidthBps: number }, // applied when scheduled
+    target: { peakAmplificationNad: string, coreHalfWidthBps: number, fadeWidthBps: number },
+    startSlot: string,
+    endSlot: string,             // scheduled; a ramp held back by a guard can finish later
+    scheduledAt: string | null,  // block time (ISO 8601) of the scheduling transaction
+    signature: string,
+  }>
+}
+```
+
+Completion is not an event: the markets payload's live `concentrationRamp`
+(`dusk-concentration-ramp.v1`: `active`, the record's `start`, `target`,
+`startSlot`, `endSlot`, `lastAttemptSlot`) says whether the latest ramp still
+runs. The event exists only from candidate
+`protocol/candidates/next-2026-12-02-concentration-ramp`; until a revision
+carrying it is pinned, every market's list is empty.
 
 `GET /api/v2/fork/config` is a compatibility alias for `/deployment`, so
 clients written against the fork lab only change their base URL.
