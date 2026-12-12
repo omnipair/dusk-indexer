@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { currentVirtualBook, virtualBookSelection } from './duskVirtualBook';
-import { isMinimumSlotLag } from './duskWalletRpc';
+import { isMinimumSlotLag, walletSlotFailureDetails } from './duskWalletRpc';
 
 export interface SnapshotValue {
   data: { revision: string; expiresAt: number };
@@ -141,6 +141,7 @@ export function createDuskSnapshotHub<S, T extends SnapshotValue>(
             console.warn('Dusk shared snapshot capture failed', {
               topic: key,
               reason: snapshotFailureReason(error),
+              ...walletSlotFailureDetails(error),
               consecutiveFailures: state.failures,
             });
           }

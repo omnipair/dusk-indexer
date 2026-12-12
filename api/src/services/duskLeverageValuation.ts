@@ -60,12 +60,12 @@ export async function captureLeverageValuation(
 ) {
   const observedAt = Date.now();
   const rpc = dusk.program.provider.connection;
-  const readAccount = <T>(operation: () => Promise<T>) =>
-    readAtWalletSlot('close-account', operation, signal);
+  const readAccount = <T>(minimumSlot: number, operation: () => Promise<T>) =>
+    readAtWalletSlot({ readKind: 'close-account', rpcMethod: 'getAccountInfo', minimumSlot }, operation, signal);
   if (dusk.program.programId.toBase58() !== deployment.programId)
     throw new Error('Valuation SDK deployment mismatch');
   const address = new PublicKey(selection.address);
-  const initial = await readAccount(() =>
+  const initial = await readAccount(deployment.sourceSlot, () =>
     rpc.getAccountInfoAndContext(address, {
       commitment: 'confirmed',
       minContextSlot: deployment.sourceSlot,
@@ -102,7 +102,7 @@ export async function captureLeverageValuation(
     position.debtShares.isZero()
   )
     throw new Error('Valuation position identity changed or is closed');
-  const marketRead = await readAccount(() =>
+  const marketRead = await readAccount(initial.context.slot, () =>
     rpc.getAccountInfoAndContext(position.market, {
       commitment: 'confirmed',
       minContextSlot: initial.context.slot,
@@ -122,7 +122,7 @@ export async function captureLeverageValuation(
   const debtSide = position.debtAsset === 0 ? 'baseSide' : 'quoteSide';
   const collateralSide = position.debtAsset === 0 ? 'quoteSide' : 'baseSide';
   const mintAddress = market[debtSide].assetMint;
-  const mintRead = await readAccount(() =>
+  const mintRead = await readAccount(marketRead.context.slot, () =>
     rpc.getAccountInfoAndContext(mintAddress, {
       commitment: 'confirmed',
       minContextSlot: marketRead.context.slot,
@@ -196,7 +196,7 @@ export async function captureLeverageValuation(
     }).compileToV0Message(),
   );
   const result = await readAtWalletSlot(
-    'close-simulation',
+    { readKind: 'close-simulation', rpcMethod: 'simulateTransaction', minimumSlot: mintRead.context.slot },
     () => rpc.simulateTransaction(transaction, {
       sigVerify: false,
       replaceRecentBlockhash: true,
@@ -286,7 +286,7 @@ export async function captureLeverageValuation(
     token.amount,
   );
   // Changes to margin, shares or collateral during capture invalidate the result.
-  const unchanged = await readAccount(() =>
+  const unchanged = await readAccount(slot, () =>
     rpc.getAccountInfoAndContext(address, {
       commitment: 'confirmed',
       minContextSlot: slot,
