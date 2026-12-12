@@ -20,10 +20,10 @@ import type { Pool, PoolClient } from 'pg';
 import type { BorrowPosition, BorrowPositionPreview, Dusk, Market } from '@omnipair/dusk-sdk';
 
 import pool from '../config/database';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { loadPinnedProtocol } from '../config/duskProtocol';
 import { readStreamCursor } from './duskHistoryCoverage';
 import {
-  boundedDuskRpcRead,
   decodePreviewBorrowPositionReturnData,
   deriveBorrowPositionAddress,
 } from './virtualBook/native';
@@ -165,7 +165,8 @@ export async function captureBorrowValuation(
       ],
     }).compileToV0Message(),
   );
-  const result = await boundedDuskRpcRead(
+  const result = await readAtWalletSlot(
+    { readKind: 'borrow-simulation', rpcMethod: 'simulateTransaction', minimumSlot: minSlot },
     () =>
       dusk.program.provider.connection.simulateTransaction(transaction, {
         commitment: 'confirmed',

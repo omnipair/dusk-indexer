@@ -8,7 +8,7 @@ import {
 } from '@solana/web3.js';
 
 import { BN } from './virtualBook/native';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 
 import type { Dusk, HlpCohort, Market, HlpOrderTriggerPreview } from '@omnipair/dusk-sdk';
 import { assertRetiredHlpCohort, hlpCohortAddress } from './duskHlpCohort';
@@ -47,7 +47,8 @@ export async function previewDuskHlpOrderTrigger(
       ],
     }).compileToV0Message(),
   );
-  const result = await boundedDuskRpcRead(
+  const result = await readAtWalletSlot(
+    { readKind: 'hlp-simulation', rpcMethod: 'simulateTransaction', minimumSlot: floor },
     () =>
       dusk.program.provider.connection.simulateTransaction(tx, {
         commitment: 'confirmed',

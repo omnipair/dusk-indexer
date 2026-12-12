@@ -10,7 +10,7 @@ export async function currentAccountMarkets(dusk: Dusk, minContextSlot: number, 
   const layout = marketAccountLayout();
   const discriminator = dusk.program.coder.accounts.memcmp('market');
   const prefix = Buffer.from(utils.bytes.bs58.decode(discriminator.bytes));
-  const result = await readAtWalletSlot('market-scope', () => dusk.program.provider.connection.getProgramAccounts(
+  const result = await readAtWalletSlot({ readKind: 'market-scope', rpcMethod: 'getProgramAccounts', minimumSlot: minContextSlot }, () => dusk.program.provider.connection.getProgramAccounts(
     dusk.program.programId, {
       commitment: 'confirmed', withContext: true, minContextSlot,
       dataSlice: { offset: 0, length: layout.prefixBytes },
