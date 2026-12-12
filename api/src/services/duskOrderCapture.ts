@@ -13,7 +13,7 @@ import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { previewDuskEntryOrder } from './duskEntryOrderPreview';
 import { minimumDuskReadSlot } from './virtualBook/native';
 import { previewDuskHlpOrderTrigger } from './duskOrderTrigger';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { assertRetiredHlpCohort, hlpCohortAddress } from './duskHlpCohort';
 import { currentAccountMarkets, currentAccountMarket } from './duskAccountScope';
 
@@ -145,14 +145,14 @@ export async function readDuskOrders(options: {
     if (options.selectedEntry) {
       const pubkey = options.selectedEntry;
       if (name !== 'leverageEntryOrder') throw new Error('Invalid selected order kind');
-      const result = await boundedDuskRpcRead(() => connection.getAccountInfoAndContext(pubkey, {
+      const result = await readAtWalletSlot('orders', () => connection.getAccountInfoAndContext(pubkey, {
         commitment: 'confirmed', minContextSlot: minimumSlot,
       }), readSignal);
       if (!Number.isSafeInteger(result.context.slot) || result.context.slot < minimumSlot)
         throw new Error('Order discovery is behind confirmed state');
       return {context: result.context, value: result.value ? [{pubkey, account: result.value}] : []};
     }
-    const discovery = await boundedDuskRpcRead(() => connection.getProgramAccounts(delegate.programId, {
+    const discovery = await readAtWalletSlot('orders', () => connection.getProgramAccounts(delegate.programId, {
       commitment: 'confirmed',withContext: true,minContextSlot: minimumSlot,
       filters: [{ memcmp: delegate.coder.accounts.memcmp(name) },{ memcmp: { offset: 8,bytes: owner } }],
     }),readSignal);
@@ -220,7 +220,8 @@ export async function readDuskOrders(options: {
       let response: Awaited<ReturnType<typeof connection.getMultipleAccountsInfoAndContext>> | undefined;
       let readFloor = floor;
       for (let attempt = 0; attempt < 3; attempt++) {
-        const candidate = await boundedDuskRpcRead(
+        const candidate = await readAtWalletSlot(
+          'orders',
           () => connection.getMultipleAccountsInfoAndContext(addresses, {
             commitment: 'confirmed', minContextSlot: readFloor,
           }), signal,

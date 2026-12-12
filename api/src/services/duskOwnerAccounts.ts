@@ -2,7 +2,7 @@ import { PublicKey } from '@solana/web3.js';
 import { utils } from '@coral-xyz/anchor';
 import type { Dusk } from '@omnipair/dusk-sdk';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { currentAccountMarkets, currentAccountMarket } from './duskAccountScope';
 
 export const ownerAccountNames = {
@@ -57,7 +57,8 @@ export async function captureOwnerAccounts(
   const name = ownerAccountNames[selection.kind];
   const discriminator = dusk.program.coder.accounts.memcmp(name);
   const scope = await currentAccountMarkets(dusk, deployment.sourceSlot, signal);
-  const result = await boundedDuskRpcRead(
+  const result = await readAtWalletSlot(
+    'inventory',
     () =>
       dusk.program.provider.connection.getProgramAccounts(
         dusk.program.programId,
