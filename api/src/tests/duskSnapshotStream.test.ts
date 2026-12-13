@@ -2,6 +2,7 @@ import test, { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { Request, Response } from 'express';
+import { walletAssetsStreamCapacity } from '../services/duskPayloadStream';
 import {
   createVirtualBookHub,
   openVirtualBookStream,
@@ -424,5 +425,15 @@ test('SSE sequences snapshots, keeps an oversized frame open, and drops a reader
     }
     assert.equal(res.writableEnded, true);
     assert.equal(unsubscribed, 1);
+  }
+});
+
+test('wallet-assets has a bounded, independently configurable topic limit', () => {
+  assert.equal(walletAssetsStreamCapacity('  '), 16);
+  assert.equal(walletAssetsStreamCapacity('1'), 1);
+  assert.equal(walletAssetsStreamCapacity(' 128 '), 128);
+  assert.equal(walletAssetsStreamCapacity('1024'), 1024);
+  for (const bad of ['0', '-1', '1.5', '1025', '12x']) {
+    assert.throws(() => walletAssetsStreamCapacity(bad), /DUSK_WALLET_ASSETS_STREAM_CAPACITY/);
   }
 });
