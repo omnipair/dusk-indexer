@@ -168,3 +168,16 @@ removed. It is undeployed, its SDK is unpublished, and it does not replace the
 active lock or historical observation identities. See
 [its notes](candidates/next-2026-11-15-accrued-interest/README.md) for the
 interface changes and activation steps.
+
+## Concentration-ramp candidate
+
+`candidates/next-2026-12-02-concentration-ramp/` contains the generated Dusk and
+leverage-delegate interfaces from Dusk branch `feat/concentration-ramp-event`
+(commit `79a1f43b`, unmerged): market layout 22 plus the
+`ConcentrationRampScheduled` event, which records the shape a ramp starts from
+now that the market's ramp record follows the applied shape (DUSK-002). It is
+undeployed, its SDK (`3.0.4`) is unpublished, and it does not replace the active
+lock or historical observation identities. Migration 066 and the
+`concentration-ramps` route read the event by name under the active identity,
+so they stay empty until a revision carrying it is pinned. See
+[its notes](candidates/next-2026-12-02-concentration-ramp/README.md).
