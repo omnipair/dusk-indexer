@@ -225,6 +225,8 @@ export async function previewDuskEntryOrder(
     payer,
     market: order.market,
     positionId: order.positionId,
+    // The order funds the open. Its validated position belongs to the wallet.
+    leveragePosition: order.position,
     debtAsset: order.debtAsset === 0 ? 'base' : 'quote',
     debtMint: order.debtMint,
     collateralMint: order.collateralMint,
