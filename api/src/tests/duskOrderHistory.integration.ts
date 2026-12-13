@@ -66,3 +66,12 @@ test('a redelivered instruction keeps its first arrival time; a changed one is a
   assert.equal(rows.rows[0].count,1);assert.equal(Number(rows.rows[0].time),when);
   assert.equal(await observe(c,[0],'cancel_leverage_order',signature,first+2,when+60),false);
 }));
+
+test('leveraged order revisions deduplicate redelivery and ignore hLP changes',()=>transaction(async c=>{
+  await observe(c,[0],'create_leverage_order');
+  await observe(c,[0],'create_leverage_order');
+  await observe(c,[1],'cancel_leverage_order');
+  await observe(c,[2],'create_hlp_order');
+  const result=await c.query('SELECT revision::text FROM dusk_ingestion.leverage_owner_revisions WHERE owner_address=$1',[owner]);
+  assert.deepEqual(result.rows,[{revision:'2'}]);
+}));
