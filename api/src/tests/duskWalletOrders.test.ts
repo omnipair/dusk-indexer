@@ -12,6 +12,7 @@ import {
   deriveLeverageOrderAddress,
 } from '../services/virtualBook/native';
 import { readDuskOrders } from '../services/duskOrderCapture';
+import { previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
 import {
   captureWalletSnapshot,
   walletCaptureDependencies,
@@ -328,6 +329,40 @@ test('an intervening newer-bank mark invalidates an older cached exit mark',asyn
   }});
   assert.deepEqual(reads,[1010,1010,1011]);assert.equal(result.exit.length,3);
   assert.equal(result.exit[2].exitMark?.slot,1011);assert.equal(result.slot,1011);
+});
+
+test('entry preview uses the delegated position and the order as funding authority', async () => {
+  const f = await fixture();
+  const { entry } = await readDuskOrders({
+    dusk: f.dusk,
+    boundary: f.boundary,
+    deployment: f.deployment,
+    owner: f.selection.owner,
+    kinds: ['leverageEntryOrder'],
+  });
+  const [row] = entry;
+  f.accounts.set(row.account.market.toBase58(), f.marketInfo);
+  row.account.debtMint = f.market.quoteSide.assetMint;
+  row.account.collateralMint = f.market.baseSide.assetMint;
+  row.account.expiryUnixTimestamp = new BN(2_000_000);
+  // Stop at simulation. The close-valuation fixture has no open receipt.
+  f.state.err = 'simulation stopped';
+  await previewDuskEntryOrder(f.dusk, row, displayKey(80).toBase58(), row.slot);
+  assert.equal(f.state.simulations.length, 1);
+  const { message } = f.state.simulations[0].transaction;
+  const open = message.compiledInstructions.find((ix) =>
+    message.staticAccountKeys[ix.programIdIndex].equals(f.dusk.program.programId),
+  );
+  assert.ok(open);
+  const accounts = f.dusk.program.idl.instructions.find(
+    (ix) => ix.name === 'openLeverage',
+  )!.accounts;
+  const key = (name: string) =>
+    message.staticAccountKeys[
+      open.accountKeyIndexes[accounts.findIndex((a) => a.name === name)]
+    ];
+  assert.equal(key('owner').toBase58(), row.address);
+  assert.equal(key('leveragePosition').toBase58(), row.account.position.toBase58());
 });
 
 test('a selected entry preview reads only the requested delegate address', async () => {
