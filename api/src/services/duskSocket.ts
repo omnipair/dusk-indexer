@@ -1,6 +1,6 @@
-import { listenLeverageOwner } from './duskLeverageNotices';
+import { listenLeverageOwner, holdingsNotices } from './duskLeverageNotices';
 import { displayPublicKey } from './duskOwnerAccounts';
-import { duskInvalidationListenerReady } from './duskInvalidationService';
+import { duskHoldingsListenerReady, duskInvalidationListenerReady } from './duskInvalidationService';
 import type { Server as HttpServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { Server } from 'socket.io';
@@ -39,6 +39,7 @@ export interface DuskSocketSources {
     has(selection: VirtualBookSelection): boolean;
     partnerOnly(): number;
   };
+  holdings?(owner: string, wake: (slot: number | null) => void): () => void;
   owner?(owner: string, wake: (slot: number | null) => void): () => void;
   changes(sink: DuskChangeSink): { ready: Promise<void>; close(): void };
 }
@@ -46,6 +47,10 @@ const sources: DuskSocketSources = {
   payload: payloadHub,
   book: virtualBookHub,
   changes: openDuskChangeFeed,
+  holdings(owner, wake) {
+    if (!duskHoldingsListenerReady()) throw new Error('Holdings change listener unavailable');
+    return holdingsNotices.listen(owner,wake);
+  },
   owner(owner, wake) {
     if (!duskInvalidationListenerReady()) throw new Error('Owner change listener unavailable');
     return listenLeverageOwner(owner,wake);
@@ -149,7 +154,7 @@ export function createDuskSocketServer(
         let owner: string | undefined;
         let selection: PayloadSelection | VirtualBookSelection | undefined;
         try {
-          if (channel === 'leverage-owner') {
+          if (channel === 'leverage-owner' || channel === 'holdings-owner') {
             if (!isRecord(request.selection) || Object.keys(request.selection).length !== 1) throw new Error();
             owner = displayPublicKey(request.selection.owner);
           } else if (channel === 'changes') {
@@ -272,12 +277,13 @@ export function createDuskSocketServer(
         respond(true);
         try {
           if (owner) {
-            if (!feeds.owner) throw new Error('Owner feed unavailable');
+            const listen = channel === 'holdings-owner' ? feeds.holdings : feeds.owner;
+            if (!listen) throw new Error('Owner feed unavailable');
             const wake = (slot: number | null) => {
               if (slot === null) return fail();
-              send('dusk-leverage-owner', {owner,slot,sequence:++sequence});
+              send(channel === 'holdings-owner' ? 'dusk-holdings-owner' : 'dusk-leverage-owner', {owner,slot,sequence:++sequence});
             };
-            unsubscribe = feeds.owner(owner,wake);
+            unsubscribe = listen(owner,wake);
             wake(0);
           } else if (channel === 'changes') {
             const feed = feeds.changes({

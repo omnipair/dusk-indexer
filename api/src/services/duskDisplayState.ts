@@ -1,3 +1,4 @@
+import { captureBorrowValuation, type BorrowPositionRef } from './duskBorrowValuation';
 import {
   deploymentEnvelope,
   DuskDeploymentEnvelope,
@@ -113,4 +114,19 @@ export function currentLeverageValuation(
       );
     },
   );
+}
+
+// Only lending displays that need amount-specific program risk request this
+// mark. It does not discover holdings, scan orders, or read a wallet portfolio.
+export function currentBorrowRisk(position: BorrowPositionRef) {
+  return currentDisplayState(`borrow-risk:${position.owner}:${position.market}:${position.address}`, async deployment => {
+    const observedAt = Date.now();
+    const { dusk } = await displayRuntime();
+    const payer = process.env.DUSK_PREVIEW_PAYER?.trim() || deployment.programUpgradeAuthority;
+    if (!payer) throw new Error('A read-only preview payer must be configured');
+    const valuation = await captureWithDeadline(signal =>
+      captureBorrowValuation(dusk, position, deployment.sourceSlot, payer, signal));
+    return {schemaVersion: 'dusk-borrow-risk.v1', observedAt, expiresAt: observedAt + 15_000,
+      sourceSlot: valuation.sourceSlot, valuation};
+  });
 }

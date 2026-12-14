@@ -91,3 +91,25 @@ test('shared payload delivery preserves evidence age and checks identity after c
   value.data.expiresAt = Date.now();
   assert.equal(await currentPayload(selection, deps), null);
 });
+
+test('concurrent holdings bootstrap and socket reads share an in-flight capture only', async () => {
+  const deployment = { deploymentIdentitySha256: 'c'.repeat(64), sourceSlot: 99 } as DuskDeploymentEnvelope;
+  const selection = { kind: 'wallet-assets' as const, owner: market };
+  const value: PayloadEnvelope = {
+    success: true, deployment,
+    data: { schemaVersion: 'dusk-payload.v1', selection, revision: 'r1', sourceSlot: 99,
+      observedAt: Date.now(), expiresAt: Date.now() + 15_000, payload: {} },
+  };
+  let reads = 0;
+  const deps: typeof payloadDependencies = {
+    envelope: async () => deployment,
+    shared: async options => { reads++; return options.compute(); },
+    capture: async () => value,
+  };
+  const [rest, socket] = await Promise.all([currentPayload(selection, deps), currentPayload(selection, deps)]);
+  assert.equal(reads, 1);
+  assert.equal(rest?.data, value.data);
+  assert.equal(socket?.data, value.data);
+  await currentPayload(selection, deps);
+  assert.equal(reads, 2);
+});
