@@ -4,7 +4,7 @@ use {
         datasource::{Datasource, DatasourceId, TransactionUpdate, Update, UpdateType},
         error::CarbonResult,
         metrics::MetricsCollection,
-        transformers::transaction_metadata_from_original_meta,
+        wire::MAX_TRANSACTION_VERSION,
     },
     futures::StreamExt,
     solana_client::{
@@ -14,9 +14,7 @@ use {
     solana_commitment_config::CommitmentConfig,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
-    solana_transaction_status::{
-        EncodedConfirmedTransactionWithStatusMeta, UiLoadedAddresses, UiTransactionEncoding,
-    },
+    solana_transaction_status::{EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding},
     std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration},
     tokio::{
         sync::mpsc::{self, Receiver, Sender},
@@ -402,7 +400,7 @@ fn transaction_fetcher(
                                     commitment: Some(
                                         commitment.unwrap_or(CommitmentConfig::confirmed()),
                                     ),
-                                    max_supported_transaction_version: Some(0),
+                                    max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                                 },
                             ).await {
                                 Ok(tx) => {
@@ -492,78 +490,31 @@ fn task_processor(
                 }
                 Some((signature, fetched_transaction)) = transaction_receiver.recv() => {
                     let start = Instant::now();
-                    let transaction = fetched_transaction.transaction;
-
-                    let meta_original = if let Some(meta) = transaction.clone().meta {
-                        meta
-                    } else {
-                        log::warn!("Meta is malformed for transaction: {:?}", signature);
-                        continue;
+                    let update = match TransactionUpdate::from_encoded(
+                        signature, fetched_transaction.slot, fetched_transaction.block_time,
+                        fetched_transaction.transaction,
+                    ) {
+                        Ok(update) => update,
+                        Err(error) => {
+                            log::error!("Failed to decode RPC transaction {signature}: {error}");
+                            continue;
+                        }
                     };
-
-                    if meta_original.status.is_err() {
+                    if update.meta.status.is_err() {
                         continue;
                     }
-
-                    let Some(decoded_transaction) = transaction.transaction.decode() else {
-                        log::error!("Failed to decode transaction: {:?}", transaction);
-                        continue;
-                    };
-
                     if let Some(accounts) = &filters.accounts {
-                        let account_set: HashSet<Pubkey> = accounts.iter().cloned().collect();
-
-                        let static_accounts = decoded_transaction.message.static_account_keys();
-
-                        let loaded_addresses =
-                            meta_original
-                                .loaded_addresses
-                                .clone()
-                                .unwrap_or_else(|| UiLoadedAddresses {
-                                    writable: vec![],
-                                    readonly: vec![],
-                                });
-
-                        let all_accounts: HashSet<Pubkey> = static_accounts
-                            .iter()
-                            .cloned()
-                            .chain(
-                                loaded_addresses
-                                    .writable
-                                    .iter()
-                                    .filter_map(|s| Pubkey::from_str(s).ok()),
-                            )
-                            .chain(
-                                loaded_addresses
-                                    .readonly
-                                    .iter()
-                                    .filter_map(|s| Pubkey::from_str(s).ok()),
-                            )
-                            .collect();
-
-                        if !all_accounts
-                            .iter()
-                            .any(|account| account_set.contains(account))
+                        let account_set: HashSet<_> = accounts.iter().copied().collect();
+                        let loaded = &update.meta.loaded_addresses;
+                        if !update.transaction.message.static_account_keys().iter()
+                            .map(|key| Pubkey::new_from_array(key.to_bytes()))
+                            .chain(loaded.writable.iter().chain(&loaded.readonly).copied())
+                            .any(|account| account_set.contains(&account))
                         {
                             continue;
                         }
                     }
-
-                    let Ok(meta_needed) = transaction_metadata_from_original_meta(meta_original) else {
-                        log::error!("Error getting metadata from transaction original meta.");
-                        continue;
-                    };
-
-                    let update = Update::Transaction(Box::new(TransactionUpdate {
-                        signature,
-                        transaction: decoded_transaction.clone(),
-                        meta: meta_needed,
-                        is_vote: false,
-                        slot: fetched_transaction.slot,
-                        block_time: fetched_transaction.block_time,
-                        block_hash: None,
-                    }));
-
+                    let update = Update::Transaction(Box::new(update));
 
                     metrics
                             .record_histogram(

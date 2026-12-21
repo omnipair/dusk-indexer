@@ -5,7 +5,7 @@ interface FinalizedBlock {
 }
 interface BlockReader {
   getBlock(slot: number, config: {
-    commitment: 'finalized' | 'confirmed'; transactionDetails: 'none'; rewards: false; maxSupportedTransactionVersion: 0;
+    commitment: 'finalized' | 'confirmed'; transactionDetails: 'none'; rewards: false; maxSupportedTransactionVersion: 1;
   }): Promise<FinalizedBlock | null>;
 }
 
@@ -29,7 +29,7 @@ async function readBlockAtCommitment(rpc: BlockReader,slot: number,commitment: '
   for (let attempt = 0; ; attempt++) {
     try {
       // Always retry this exact bank. A newer block cannot timestamp its bytes.
-      const block = await rpc.getBlock(slot,{ commitment,transactionDetails: 'none',rewards: false,maxSupportedTransactionVersion: 0 });
+      const block = await rpc.getBlock(slot,{ commitment,transactionDetails: 'none',rewards: false,maxSupportedTransactionVersion: 1 });
       if (!block || block.blockTime === null || !Number.isSafeInteger(block.blockTime))
         throw new Error('Finalized source block/time is unavailable');
       return { ...block,blockTime: block.blockTime };

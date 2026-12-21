@@ -15,6 +15,7 @@
 use {
     crate::{liveness::StreamLiveness, persist, processors},
     anyhow::{Context as _, Result},
+    carbon_core::wire::MAX_TRANSACTION_VERSION,
     dusk_indexer_foundation::{DUSK_PROGRAM_ID, LEVERAGE_DELEGATE_PROGRAM_ID},
     solana_client::{
         nonblocking::rpc_client::RpcClient, rpc_client::GetConfirmedSignaturesForAddress2Config,
@@ -134,19 +135,22 @@ pub async fn catch_up(
         ..Report::default()
     };
     for transaction in missed {
+        let signature = Signature::from_str(&transaction.signature).context("planned signature")?;
         let fetched = rpc
             .get_transaction_with_config(
-                &Signature::from_str(&transaction.signature).context("planned signature")?,
+                &signature,
                 RpcTransactionConfig {
                     encoding: Some(UiTransactionEncoding::Base64),
                     commitment: Some(CommitmentConfig::confirmed()),
-                    max_supported_transaction_version: Some(0),
+                    max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                 },
             )
             .await;
         let replayed = match fetched {
             Ok(fetched) => {
-                let metadata = processors::metadata_from_rpc(&fetched)?;
+                let metadata = processors::update_from_rpc(signature, fetched)
+                    .with_context(|| format!("decoding {signature}"))?
+                    .try_into()?;
                 // Serialized with the stream's writes and the heartbeat.
                 let _cursor = cursor.lock().await;
                 processor.replay(&metadata).await

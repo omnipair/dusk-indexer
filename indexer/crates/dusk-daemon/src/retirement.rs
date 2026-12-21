@@ -4,6 +4,7 @@ use {
     crate::{extract, persist, processors},
     anyhow::{bail, Context as _, Result},
     base64::{engine::general_purpose::STANDARD, Engine as _},
+    carbon_core::wire::MAX_TRANSACTION_VERSION,
     chrono::{TimeZone as _, Utc},
     dusk_indexer_foundation::{
         canonical_json,
@@ -418,7 +419,7 @@ async fn ingest_bytes(pool: &PgPool, rpc: &RpcClient, bytes: Vec<u8>) -> Result<
                 RpcTransactionConfig {
                     encoding: Some(UiTransactionEncoding::Base64),
                     commitment: Some(CommitmentConfig::finalized()),
-                    max_supported_transaction_version: Some(0),
+                    max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                 },
             )
             .await?;
@@ -433,12 +434,10 @@ async fn ingest_bytes(pool: &PgPool, rpc: &RpcClient, bytes: Vec<u8>) -> Result<
         if serde_json::to_value(&saved)? != serde_json::to_value(&fetched)? {
             bail!("FINALIZED_INVARIANT: finalized retirement transaction changed");
         }
-        let tx = fetched
+        let update = processors::update_from_rpc(signature, fetched)?;
+        update
             .transaction
-            .transaction
-            .decode()
-            .context("missing signed retirement transaction")?;
-        tx.verify_and_hash_message()
+            .verify_and_hash_message()
             .context("invalid retirement transaction signatures")?;
         let block = rpc
             .get_block_with_config(
@@ -447,7 +446,7 @@ async fn ingest_bytes(pool: &PgPool, rpc: &RpcClient, bytes: Vec<u8>) -> Result<
                     transaction_details: Some(TransactionDetails::Signatures),
                     rewards: Some(false),
                     commitment: Some(CommitmentConfig::finalized()),
-                    max_supported_transaction_version: Some(0),
+                    max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                     ..Default::default()
                 },
             )
@@ -475,21 +474,13 @@ async fn ingest_bytes(pool: &PgPool, rpc: &RpcClient, bytes: Vec<u8>) -> Result<
         {
             bail!("FINALIZED_INVARIANT: retirement block membership differs");
         }
-        if fetched
-            .transaction
-            .meta
-            .as_ref()
-            .context("missing meta")?
-            .err
-            .is_some()
-        {
+        if update.meta.status.is_err() {
             continue;
         }
-        let metadata = processors::metadata_from_rpc(&fetched)?;
+        let metadata = update.try_into()?;
         let observed = extract::decode_transaction(
             &decoder,
-            &signature.to_string(),
-            &processors::encode_transaction(&metadata)?,
+            &metadata,
             &extract::ObservationSource {
                 blockhash: &block.blockhash,
                 parent_slot: Some(block.parent_slot),
@@ -498,15 +489,7 @@ async fn ingest_bytes(pool: &PgPool, rpc: &RpcClient, bytes: Vec<u8>) -> Result<
                 source: "verified-legacy-retirement-archive.v1",
             },
         )?;
-        let mut keys = metadata.message.static_account_keys().to_vec();
-        keys.extend(
-            metadata
-                .meta
-                .loaded_addresses
-                .writable
-                .iter()
-                .chain(&metadata.meta.loaded_addresses.readonly),
-        );
+        let keys = metadata.account_keys();
         for event in &observed.events {
             let path = &event.observation.key.instruction_path;
             let root = path

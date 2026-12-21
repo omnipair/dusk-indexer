@@ -25,9 +25,12 @@ mod persist;
 mod pipeline;
 mod processors;
 mod retirement;
+#[cfg(test)]
+mod transaction_tests;
 
 use {
     anyhow::{anyhow, Context as _, Result},
+    carbon_core::wire::MAX_TRANSACTION_VERSION,
     dusk_indexer_foundation::{decoder::PinnedIdlDecoder, verify_vendored_protocol},
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcTransactionConfig},
     solana_commitment_config::CommitmentConfig,
@@ -199,13 +202,14 @@ async fn main() -> Result<()> {
 
     // The stream logs every transaction it drops; this re-ingests one.
     if let Some(signature) = flag_value("--replay") {
+        let signature = Signature::from_str(&signature).context("invalid --replay signature")?;
         let fetched = rpc
             .get_transaction_with_config(
-                &Signature::from_str(&signature).context("invalid --replay signature")?,
+                &signature,
                 RpcTransactionConfig {
                     encoding: Some(UiTransactionEncoding::Base64),
                     commitment: Some(CommitmentConfig::confirmed()),
-                    max_supported_transaction_version: Some(0),
+                    max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                 },
             )
             .await
@@ -219,11 +223,11 @@ async fn main() -> Result<()> {
             guard,
         );
         let events = processor
-            .replay(&processors::metadata_from_rpc(&fetched)?)
+            .replay(&processors::update_from_rpc(signature, fetched)?.try_into()?)
             .await?;
         println!(
             "{}",
-            serde_json::json!({"replayedTransaction": signature, "events": events})
+            serde_json::json!({"replayedTransaction": signature.to_string(), "events": events})
         );
         return Ok(());
     }

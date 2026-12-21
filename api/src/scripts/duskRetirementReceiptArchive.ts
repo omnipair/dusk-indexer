@@ -89,9 +89,9 @@ export async function archiveRetirementReceipts(args:string[]){
   }
   const observations:RetirementTransactionObservation[]=[],blocks=new Map<number,any>();
   for(const signature of signatures){
-    const transaction=await read('getTransaction',[signature,{encoding:'base64',commitment:'finalized',maxSupportedTransactionVersion:0}]);
+    const transaction=await read('getTransaction',[signature,{encoding:'base64',commitment:'finalized',maxSupportedTransactionVersion:1}]);
     let block=blocks.get(transaction.slot);
-    if(!block){block=await read('getBlock',[transaction.slot,{transactionDetails:'signatures',rewards:false,commitment:'finalized',maxSupportedTransactionVersion:0}]);blocks.set(transaction.slot,block);}
+    if(!block){block=await read('getBlock',[transaction.slot,{transactionDetails:'signatures',rewards:false,commitment:'finalized',maxSupportedTransactionVersion:1}]);blocks.set(transaction.slot,block);}
     observe('transaction',{signature,transaction,block});
     assert.ok(transaction.slot>before.deploySlot&&transaction.slot<=before.slot,'Transaction lies outside verified temporary interval');
     observations.push({signature,transaction,block});

@@ -134,6 +134,7 @@ pub mod processor;
 pub mod schema;
 pub mod transaction;
 pub mod transformers;
+pub mod wire;
 
 pub use borsh;
 #[cfg(feature = "macros")]
