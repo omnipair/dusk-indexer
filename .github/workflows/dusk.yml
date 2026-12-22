@@ -184,3 +184,5 @@ jobs:
           dist/tests/duskQuoteHistory.integration.js
           dist/tests/duskArchivedQuoteHistory.integration.js
           dist/tests/duskPortfolioEvidenceBanks.integration.js
+          dist/tests/duskEmptyPortfolio.integration.js
+          dist/tests/duskYieldRates.integration.js

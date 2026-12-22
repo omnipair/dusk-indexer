@@ -18,6 +18,12 @@ const app = express();
 
 app.set('trust proxy', 2);
 
+// The load balancer probes the process even during shared DB/RPC outages.
+// Keep the full dependency and freshness checks on /api/dusk/v1/status.
+app.get('/healthz', (_req, res) => {
+  res.set('Cache-Control', 'no-store').status(200).send('ok');
+});
+
 app.use('/docs-assets', express.static(path.join(__dirname, '../public')));
 
 app.use(compression());

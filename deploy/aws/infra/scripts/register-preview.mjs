@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { commandJson } from './aws-cli.mjs';
+import { browserOriginsFor } from '../lib/config.ts';
 
 const projectId = 'prj_ztwzUn81e0xHqLa2NjoHbnqXy0EF';
 const teamId = 'team_mUKFDc1HjGHQuYhtdIuDIh0x';
@@ -46,8 +47,7 @@ export async function registerPreviews(args) {
   const configPath = process.env.DUSK_AWS_CONFIG ?? new URL('../release.config.json', import.meta.url);
   const before = readFileSync(configPath, 'utf8');
   const config = JSON.parse(before);
-  const existing = config.browserOrigins ?? ['https://beta.omnipair.fi'];
-  if (!Array.isArray(existing) || !existing.length) throw new Error('Invalid existing browser origins');
+  const existing = browserOriginsFor(config);
   existing.forEach(exactOrigin);
   const verified = [];
   for (const origin of origins) {

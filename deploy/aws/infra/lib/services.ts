@@ -12,7 +12,7 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as discovery from 'aws-cdk-lib/aws-servicediscovery';
 import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
-import type { FleetSettings, ParitySpec, ProtocolIdentity, ReleaseConfig, ServiceSpec } from './config.js';
+import { browserOriginsFor, type FleetSettings, type ParitySpec, type ProtocolIdentity, type ReleaseConfig, type ServiceSpec } from './config.js';
 import type { NetworkStack } from './network.js';
 
 export class RegistryStack extends Stack {
@@ -101,7 +101,8 @@ export class ServicesStack extends Stack {
       apiHostname: props.fleet?.apiHostname ?? 'api.dusk.omnipair.fi',
       grpcHostname: props.fleet?.grpcHostname ?? 'grpc.dusk.omnipair.fi',
       certificateArn: props.fleet?.certificateArn ?? props.config.apiCertificateArn,
-      browserOrigins: props.fleet?.browserOrigins ?? props.config.browserOrigins ?? ['https://beta.omnipair.fi'],
+      // The original fleet keeps main's allowlist; a fleet beside it names its own.
+      browserOrigins: props.fleet?.browserOrigins ?? browserOriginsFor(props.config),
     };
     const cluster = new ecs.Cluster(this, 'Cluster', {
       vpc: props.network.vpc,

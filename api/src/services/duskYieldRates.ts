@@ -1,8 +1,11 @@
+import { timedClientQuery } from '../utils/dbQuery';
 import { PoolClient } from 'pg';
 import { PublicKey } from '@solana/web3.js';
 import pool from '../config/database';
+import { analyticsRead, snapshotVersion } from './duskAnalytics';
+import { QuoteCache } from './duskQuoteCache';
 import { loadPinnedProtocol, sha256, canonicalJson } from '../config/duskProtocol';
-import { HistoryDeploymentQuery, historyDeploymentIdentities } from './duskHistoryDeployment';
+import { assertPinnedHistoryDeployment, HistoryDeploymentQuery, historyDeploymentIdentities } from './duskHistoryDeployment';
 import { readProviderPriceObservations, withDisplayPriceObservations } from './duskDisplayPrices';
 import { deploymentEnvelope } from './duskDeploymentService';
 import { activePriceReferences, projectObservedPrices } from './duskPriceMath';
@@ -10,6 +13,11 @@ import { MarketGrowthPoint, observedGrowthPoint, recordedSrlpRates, YieldRatePri
 
 export interface YieldRatesQuery extends HistoryDeploymentQuery { since: string; until: string; market?: string }
 interface Observation { market: string; slot: string; time: Date; payload: unknown; payload_hash: string }
+type Boundary = Observation & { boundary: 'start' | 'end' };
+// Only cache immutable inputs at a verified event revision. Historical prices
+// and deployment registrations may arrive independently of a market event.
+const boundaries = new QuoteCache<Boundary[]>(64,15_000);
+const priceSources = new QuoteCache<Observation | undefined>(256,15_000);
 type ActiveProtocol = [string,string,string,string];
 
 function activeProtocol(pin: ReturnType<typeof loadPinnedProtocol>): ActiveProtocol {
@@ -19,13 +27,15 @@ function activeProtocol(pin: ReturnType<typeof loadPinnedProtocol>): ActiveProto
 /** A committed snapshot remains the market's state until the next swap, so the
  * latest one at or before a growth point prices it. */
 async function observedPricesAt(client: PoolClient,pin: ReturnType<typeof loadPinnedProtocol>,
-  references: ReturnType<typeof activePriceReferences>,deploymentIdentitySha256: string,point: MarketGrowthPoint,deployments: readonly string[]) {
-  const rows = await client.query<Observation>(`SELECT market,slot::text,time,payload,payload_hash
+  references: ReturnType<typeof activePriceReferences>,deploymentIdentitySha256: string,point: MarketGrowthPoint,deployments: readonly string[],
+  version?: string) {
+  const load = async () => (await timedClientQuery<Observation>(client,'yield.price-source',`SELECT market,slot::text,time,payload,payload_hash
     FROM dusk_ingestion.streamed_market_snapshots
     WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
       AND market=$5 AND slot<=$6 AND time<=$7
-    ORDER BY slot DESC,observation_id DESC LIMIT 1`,[...activeProtocol(pin),point.market,point.slot,point.blockTime]);
-  const row = rows.rows[0];
+    ORDER BY slot DESC,observation_id DESC LIMIT 1`,[...activeProtocol(pin),point.market,point.slot,point.blockTime])).rows[0];
+  const row = version ? await priceSources.get(JSON.stringify([version,deploymentIdentitySha256,
+    point.market,point.slot,point.blockTime]),load) : await load();
   if (!row) return { prices: [],provenance: null };
   const projected = projectObservedPrices({ pin,observation: row.payload,blockTime: row.time.toISOString(),references });
   const view = { ...projected.bound,state: { previewStatus: 'available' },
@@ -40,29 +50,37 @@ async function observedPricesAt(client: PoolClient,pin: ReturnType<typeof loadPi
  * whether or not borrowers have repaid it; compounding and protocol revenue
  * remain separate, and these rates are never a full APY. Growth points and
  * their prices come from post-swap market snapshots. */
-export async function readYieldRates(client: PoolClient,options: YieldRatesQuery) {
+export async function readYieldRates(client: PoolClient,options: YieldRatesQuery,useCache=false) {
   const pin = loadPinnedProtocol(),active = activeProtocol(pin);
   const since = Date.parse(options.since),until = Date.parse(options.until);
   if (!/^[0-9a-f]{64}$/.test(options.deploymentIdentitySha256) || !Number.isFinite(since) || !Number.isFinite(until)
     || until-since<3600_000 || until-since>90*86400_000 || until>Date.now()
     || options.market !== undefined && new PublicKey(options.market).toBase58() !== options.market)
     throw Object.assign(new Error('Invalid recorded yield window'),{ status: 400 });
-  const sources = await client.query<Observation & { boundary: 'start' | 'end' }>(`
-    WITH markets AS (
-      SELECT DISTINCT market FROM dusk_ingestion.streamed_market_snapshots
-      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND ($7::text IS NULL OR market=$7)
-    ), boundaries(boundary,at) AS (VALUES ('start',$5::timestamptz),('end',$6::timestamptz))
-    SELECT m.market,o.slot::text,o.time,o.payload,o.payload_hash,b.boundary
-    FROM markets m CROSS JOIN boundaries b
-    JOIN LATERAL (
-      SELECT slot,time,payload,payload_hash,observation_id FROM dusk_ingestion.streamed_market_snapshots
+  // Pick both cutoffs using narrow rows. Reconstruct JSON through the
+  // canonical view only for the selected observation IDs.
+  const version = useCache ? await snapshotVersion(client,active) : undefined;
+  const selectBoundaries = async () => (await timedClientQuery<Boundary>(client,'yield.boundaries',`
+    WITH eligible AS MATERIALIZED (
+      SELECT market,slot,time,observation_id FROM dusk_ingestion.streamed_market_snapshots
       WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
-        AND market=m.market AND time<=b.at
-      ORDER BY slot DESC,observation_id DESC LIMIT 1
-    ) o ON true ORDER BY m.market,b.boundary`,
-    [...active,new Date(since).toISOString(),new Date(until).toISOString(),options.market ?? null]);
+        AND ($7::text IS NULL OR market=$7) AND time<=$6::timestamptz
+    ), boundaries(boundary,at) AS (VALUES ('start',$5::timestamptz),('end',$6::timestamptz)),
+    winners AS MATERIALIZED (
+      SELECT DISTINCT ON (s.market,b.boundary) s.market,b.boundary,s.observation_id,s.time
+      FROM eligible s JOIN boundaries b ON s.time<=b.at
+      ORDER BY s.market,b.boundary,s.slot DESC,s.observation_id DESC
+    )
+    SELECT w.market,o.slot::text,o.time,o.payload,o.payload_hash,w.boundary
+    FROM winners w JOIN dusk_ingestion.streamed_market_snapshots o
+      ON o.observation_id=w.observation_id AND o.market=w.market AND o.time=w.time
+    WHERE o.cluster=$1 AND o.program_id=$2 AND o.idl_hash=$3 AND o.protocol_revision=$4
+    ORDER BY w.market,w.boundary`,
+    [...active,new Date(since).toISOString(),new Date(until).toISOString(),options.market ?? null])).rows;
+  const sources = version ? await boundaries.get(JSON.stringify([version,options.deploymentIdentitySha256,
+    since,until,options.market ?? null]),selectBoundaries) : await selectBoundaries();
   const byMarket = new Map<string,Partial<Record<'start'|'end',{ point: MarketGrowthPoint; contentHash: string }>>>();
-  for (const row of sources.rows) {
+  for (const row of sources) {
     const point = observedGrowthPoint({ pin,marketAddress: row.market,observation: row.payload,slot: Number(row.slot),
       blockTime: row.time.toISOString(),deploymentIdentitySha256: options.deploymentIdentitySha256 });
     const market = byMarket.get(point.market) ?? {};
@@ -73,7 +91,7 @@ export async function readYieldRates(client: PoolClient,options: YieldRatesQuery
   const references = activePriceReferences();
   const deployments = await historyDeploymentIdentities(client,options,pin);
   const priceAt = (point: MarketGrowthPoint) =>
-    observedPricesAt(client,pin,references,options.deploymentIdentitySha256,point,deployments);
+    observedPricesAt(client,pin,references,options.deploymentIdentitySha256,point,deployments,version);
   const markets = [];
   for (const [market,{start,end}] of byMarket) {
     if (!start || !end || start.point.slot>=end.point.slot) continue; // Missing brackets remain explicitly unmeasured.
@@ -92,7 +110,7 @@ export async function readYieldRates(client: PoolClient,options: YieldRatesQuery
     coverage: { cluster: pin.cluster,programId: pin.dusk.programId,idlSha256: pin.dusk.idlCanonicalSha256,
       protocolRevision: pin.revision,deploymentIdentitySha256: options.deploymentIdentitySha256,commitment: 'confirmed' as const,
       basis: 'committed-market-growth.v1' as const,fullApyAvailable: false as const,
-      sourceSlot: Math.max(0,...sources.rows.map(row => Number(row.slot))),
+      sourceSlot: Math.max(0,...sources.map(row => Number(row.slot))),
       selectionHash: sha256(canonicalJson([active,options.deploymentIdentitySha256,window,markets])) } };
 }
 
@@ -187,13 +205,25 @@ export async function listTrailingSrlpRate(options: Parameters<typeof readTraili
   finally { client.release(); }
 }
 
+// Join identical reads before obtaining a connection. Stop admitting callers
+// before the first snapshot is taken, so a later read sees intervening commits.
+const pending = new Map<string,ReturnType<typeof readYieldRates>>();
 export async function listYieldRates(options: YieldRatesQuery) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const result = await readYieldRates(client,options);
-    await client.query('COMMIT');
-    return result;
-  } catch (error) { await client.query('ROLLBACK'); throw error; }
-  finally { client.release(); }
+  const pin = loadPinnedProtocol();
+  if (options.deployment) {
+    assertPinnedHistoryDeployment(options.deployment,pin);
+    if (options.deployment.deploymentIdentitySha256 !== options.deploymentIdentitySha256)
+      throw new Error('Historical query differs from its verified deployment');
+  }
+  const key = JSON.stringify([activeProtocol(pin),options.deploymentIdentitySha256,!!options.deployment,
+    options.since,options.until,options.market]);
+  const existing = pending.get(key);
+  if (existing) return existing;
+  const operation = analyticsRead(client => {
+    pending.delete(key);
+    return readYieldRates(client,options,true);
+  });
+  pending.set(key,operation);
+  try { return await operation; }
+  finally { if (pending.get(key) === operation) pending.delete(key); }
 }
