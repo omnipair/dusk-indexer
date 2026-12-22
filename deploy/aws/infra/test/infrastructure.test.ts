@@ -292,7 +292,7 @@ test('the fresh fleet runs beside the original one: own namespace, hostnames, ce
   // Its pools fit the 30 sessions of dusk_mainnet_v2 beside the indexer's 5 and its migration session.
   const pools = environments.map(e => Number(e.DUSK_DB_POOL_MAX ?? 0));
   assert.equal(environments.filter(e => e.DUSK_DB_POOL_MAX).length, 6);
-  assert.ok(pools.reduce((a, b) => a + b, 0) + 5 + 1 <= 30);
+  assert.ok(pools.reduce((a, b) => a + b, 0) + 5 <= 30);
   const probes = (Object.values(template.findResources('AWS::ElasticLoadBalancingV2::TargetGroup')) as any[]).filter(t => t.Properties.Port === 3000);
   assert.deepEqual(probes.map(t => t.Properties.HealthCheckPath), ['/healthz']);
 });

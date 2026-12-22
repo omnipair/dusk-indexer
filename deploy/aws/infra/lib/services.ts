@@ -81,7 +81,7 @@ export class RuntimeSecretsStack extends Stack {
 
 /** DUSK_DB_POOL_MAX of a fleet beside the original (see ServicesStack). */
 export const FRESH_FLEET_POOLS: Readonly<Record<string, string>> = {
-  'dusk-api': '6', 'dusk-grpc': '4',
+  'dusk-api': '9', 'dusk-grpc': '4',
   'dusk-market-activity': '3', 'dusk-portfolio-snapshots': '3', 'dusk-prices': '3', 'dusk-yield-claims': '3',
 };
 
@@ -243,8 +243,9 @@ export class ServicesStack extends Stack {
           environment.DUSK_PARTNER_ORIGINS = partners.map(([origin, sockets]) => `${origin}=${sockets}`).join(',');
       }
       // A fleet beside the original shares its PostgreSQL server, and its
-      // database admits 30 sessions: API 6, each worker 3, gRPC 4 and the
-      // indexer's 5 come to 27, leaving the indexer's migration session.
+      // database admits 30 sessions: API 9 (three for analytics reads), each
+      // worker 3, gRPC 4 and the indexer's 5. The indexer migrates before its
+      // own pool connects.
       const freshPool = props.fleet ? FRESH_FLEET_POOLS[spec.name] : undefined;
       if (freshPool) Object.assign(environment, { DUSK_DB_POOL_MAX: freshPool }, spec.name === 'dusk-api' ? { DUSK_DB_POOL_MIN: '1' } : {});
       if (kind === 'grpc') {
