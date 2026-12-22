@@ -200,11 +200,15 @@ async function overlay(frozen: FrozenDeployment, rows: StoredAccount[], rpc: Acc
       const open = live !== null && live.owner.toBase58() === row.owner_program && live.data.length > 0;
       return {
         address: row.address, accountType: row.account_type, wallet: row.wallet, market: row.market,
-        snapshot: { slot: Number(row.slot), data: row.data.toString('base64'),
-          decoded: decodeFrozenAccount(frozen, row.address, row.owner_program, row.data).decoded },
+        // `layout` names the market layout the bytes decode with (19, or 17 for
+        // an account still in the older layout; null when neither fits): decode
+        // raw `data` only with that layout's SDK.
+        snapshot: (() => { const decoded = decodeFrozenAccount(frozen, row.address, row.owner_program, row.data);
+          return { slot: Number(row.slot), layout: decoded.layout, data: row.data.toString('base64'), decoded: decoded.decoded }; })(),
         live: open
-          ? { closed: false, data: live!.data.toString('base64'), decoded: decodeFrozenAccount(frozen, row.address, row.owner_program, live!.data).decoded }
-          : { closed: true, data: null, decoded: null },
+          ? (() => { const decoded = decodeFrozenAccount(frozen, row.address, row.owner_program, live!.data);
+            return { closed: false, layout: decoded.layout, data: live!.data.toString('base64'), decoded: decoded.decoded }; })()
+          : { closed: true, layout: null, data: null, decoded: null },
       };
     }),
   };

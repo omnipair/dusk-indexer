@@ -130,16 +130,27 @@ if (mode === 'candidate') {
     const checked = before.programs.find(entry => entry.name === name);
     // ProgramData records the LAST deploy. History starts at the first one, so
     // an upgrade after it would silently drop earlier events: refuse instead.
-    // Only deploys, upgrades and authority changes name ProgramData.
-    let oldest = null;
+    // Anyone can list the ProgramData address in a transaction, so only a
+    // successful upgradeable-loader deploy or upgrade OF THIS ProgramData counts.
+    const changes = [];
     for (let page = await rpc.getSignaturesForAddress(programData, { limit: 1000 }, 'finalized'); page.length;) {
-      oldest = page.filter(entry => entry.err === null).at(-1) ?? oldest;
+      for (const entry of page.filter(row => row.err === null)) {
+        const tx = await rpc.getParsedTransaction(entry.signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 });
+        const instructions = [...(tx?.transaction.message.instructions ?? []),
+          ...(tx?.meta?.innerInstructions ?? []).flatMap(inner => inner.instructions)];
+        for (const instruction of instructions)
+          if (instruction.programId.equals(LOADER) && ['deployWithMaxDataLen', 'upgrade'].includes(instruction.parsed?.type)
+            && instruction.parsed?.info?.programDataAccount === programData.toBase58())
+            changes.push({ slot: entry.slot, type: instruction.parsed.type });
+      }
       if (page.length < 1000) break;
       page = await rpc.getSignaturesForAddress(programData, { limit: 1000, before: page.at(-1).signature }, 'finalized');
     }
-    assert.ok(oldest, `${name}: no finalized deployment transaction for its ProgramData`);
-    assert.equal(oldest.slot, Number(checked.deploymentSlot),
-      `${name} was upgraded after its first deployment at slot ${oldest.slot}; pin that deployment and record the upgrade in compatible-deployment.json`);
+    const deploys = changes.filter(change => change.type === 'deployWithMaxDataLen'), upgrades = changes.filter(change => change.type === 'upgrade');
+    assert.equal(deploys.length, 1, `${name}: expected exactly one finalized deployment of its ProgramData, found ${deploys.length}`);
+    assert.equal(upgrades.length, 0,
+      `${name} was upgraded after its first deployment at slot ${deploys[0].slot}; pin that deployment and record the upgrade in compatible-deployment.json`);
+    assert.equal(deploys[0].slot, Number(checked.deploymentSlot), `${name}: ProgramData slot differs from its deployment transaction`);
     programs.push(programRow(name, row, sha(allocated), {
       deploySlot: Number(checked.deploymentSlot), upgradeAuthority: authority, allocatedBinaryBytes: allocated.length,
     }));
