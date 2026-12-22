@@ -248,10 +248,10 @@ export function renderApiReleaseMarkdown(summary: any): string {
 // would have to ship together with something this workflow does not deploy.
 
 /** Exactly what Dockerfile.dusk-api copies (protocol/ is copied too, but holds: see below). */
-export const API_IMAGE_FILES = [/^Dockerfile\.dusk-api$/, /^api\/(package\.json|package-lock\.json|tsconfig\.json)$/, /^api\/(src|public)\//];
+export const API_IMAGE_FILES = [/^Dockerfile\.dusk-api$/, /^api\/(package\.json|package-lock\.json|tsconfig\.json)$/, /^api\/(src|public|vendor)\//];
 /** Paths that cannot change the API image or what has to ship with it. */
 const UNRELATED_FILES = [
-  /^api\//, // the rest of api/ (scripts, vendor, notes) is not in the image
+  /^api\//, // the rest of api/ (scripts, notes) is not in the image
   /^(indexer|grpc|docs|scripts)\//, // other images and tooling, released by hand
   /^\.github\//,
   /^deploy\/aws\/infra\/(scripts|test)\//,
@@ -262,6 +262,28 @@ const UNRELATED_FILES = [
   /^railway\.[a-z-]+\.toml$/,
   /(^|\/)[^/]+\.md$/, // .dockerignore keeps every Markdown file out of images
 ];
+
+/**
+ * Why an image built from a commit must not be released: its protocol lock
+ * (`git show <commit>:protocol/protocol.lock.json`) is missing, unreadable or
+ * not `deployed`. A candidate pin names programs that may not exist yet, and
+ * the API refuses to serve one in production anyway. Null when releasable.
+ */
+export function protocolReleaseProblem(lockText: string | null, live?: Record<string, unknown>): string | null {
+  if (lockText === null) return 'The protocol lock of this image commit cannot be read, so its programs cannot be checked. Release it by hand after checking out that commit.';
+  let lock: { status?: unknown; revision?: unknown; programs?: { name?: unknown; programId?: unknown; idl?: { canonicalSha256?: unknown } }[] };
+  try { lock = JSON.parse(lockText); }
+  catch { return 'The protocol lock of this image commit is not valid JSON.'; }
+  if (lock.status !== 'deployed')
+    return `The image pins protocol ${String(lock.revision)} with status ${String(lock.status)}: its programs are not verified on chain. Promote the pin (api/scripts/pin-dusk-release.mjs promote) and release that commit.`;
+  // An API-only release keeps the live identity variables. An image pinning
+  // another identity would refuse them: that move is a protocol cutover.
+  const dusk = Array.isArray(lock.programs) ? lock.programs.find(program => program.name === 'dusk') : undefined;
+  const pinned = { DUSK_PROTOCOL_REVISION: lock.revision, DUSK_PROGRAM_ID: dusk?.programId, DUSK_IDL_HASH: dusk?.idl?.canonicalSha256 };
+  if (live && Object.entries(pinned).some(([name, value]) => live[name] !== value))
+    return `The image pins ${String(pinned.DUSK_PROTOCOL_REVISION)} (${String(pinned.DUSK_PROGRAM_ID)}) but the live services run ${String(live.DUSK_PROTOCOL_REVISION)} (${String(live.DUSK_PROGRAM_ID)}). That identity runs in its own fleet (the V2 stacks), never as an API-only release of these services.`;
+  return null;
+}
 
 export type ChangedFiles = { api: string[]; held: string[]; unrelated: string[] };
 export function classifyChangedFiles(files: string[]): ChangedFiles {
@@ -284,8 +306,11 @@ export type AutoDeployDecision = {
 
 export function decideApiAutoDeploy(input: {
   liveCommit: string | null; targetCommit: string; relation: CommitRelation | null; files: string[];
+  /** `protocolReleaseProblem` of the target commit's lock; null when releasable. */
+  protocolProblem?: string | null;
 }): AutoDeployDecision {
   const base = { liveCommit: input.liveCommit, targetCommit: input.targetCommit, relation: input.relation, apiFiles: [], heldFiles: [], unrelatedFiles: 0 };
+  if (input.protocolProblem) return { ...base, action: 'hold', reason: input.protocolProblem };
   if (!input.liveCommit)
     return { ...base, action: 'hold', reason: 'The live API image has no published commit tag, so its source cannot be compared. Release this one by hand.' };
   if (input.relation === 'same') return { ...base, action: 'skip', reason: 'This commit is already the live API.' };

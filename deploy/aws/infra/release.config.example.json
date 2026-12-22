@@ -25,5 +25,13 @@
       "keyArn": "arn:aws:kms:us-east-1:009853298730:key/57b6043b-d82b-49e7-b890-641023cdc0f4",
       "publicKey": "D7V9MGmMTUhVFkVjtVtp327iypFhuspdNU4dFdcBiFPT"
     }
+  },
+  "freshFleet": {
+    "apiHostname": "api.v2.dusk.omnipair.fi",
+    "grpcHostname": "grpc.v2.dusk.omnipair.fi",
+    "certificateArn": "arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979",
+    "browserOrigins": [
+      "https://v2.omnipair.fi"
+    ]
   }
 }

@@ -12,7 +12,7 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as discovery from 'aws-cdk-lib/aws-servicediscovery';
 import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
-import { browserOriginsFor, type ParitySpec, type ReleaseConfig, type ServiceSpec } from './config.js';
+import { browserOriginsFor, type FleetSettings, type ParitySpec, type ProtocolIdentity, type ReleaseConfig, type ServiceSpec } from './config.js';
 import type { NetworkStack } from './network.js';
 
 export class RegistryStack extends Stack {
@@ -79,6 +79,12 @@ export class RuntimeSecretsStack extends Stack {
   }
 }
 
+/** DUSK_DB_POOL_MAX of a fleet beside the original (see ServicesStack). */
+export const FRESH_FLEET_POOLS: Readonly<Record<string, string>> = {
+  'dusk-api': '6', 'dusk-grpc': '4',
+  'dusk-market-activity': '3', 'dusk-portfolio-snapshots': '3', 'dusk-prices': '3', 'dusk-yield-claims': '3',
+};
+
 export class ServicesStack extends Stack {
   readonly services: Readonly<Record<string, ecs.BaseService>>;
   constructor(scope: Construct, id: string, props: StackProps & {
@@ -89,14 +95,27 @@ export class ServicesStack extends Stack {
     readonly parity: ParitySpec;
     readonly config: ReleaseConfig;
     readonly primary: boolean;
+    readonly protocol: ProtocolIdentity;
+    /** A fleet beside the original one (fresh deployment): its own Cloud Map
+     * namespace, hostnames, certificate and browser origins. Defaults are the
+     * original fleet's, so its synthesized template stays as it is. */
+    readonly fleet?: FleetSettings;
   }) {
     super(scope, id, props);
+    const fleet: Required<FleetSettings> = {
+      namespace: props.fleet?.namespace ?? 'dusk-mainnet.internal',
+      apiHostname: props.fleet?.apiHostname ?? 'api.dusk.omnipair.fi',
+      grpcHostname: props.fleet?.grpcHostname ?? 'grpc.dusk.omnipair.fi',
+      certificateArn: props.fleet?.certificateArn ?? props.config.apiCertificateArn,
+      // The original fleet keeps main's allowlist; a fleet beside it names its own.
+      browserOrigins: props.fleet?.browserOrigins ?? browserOriginsFor(props.config),
+    };
     const cluster = new ecs.Cluster(this, 'Cluster', {
       vpc: props.network.vpc,
       // Standard ECS CPU/memory metrics are sufficient for launch sizing;
       // enhanced Container Insights has an additional per-observation charge.
       containerInsightsV2: ecs.ContainerInsights.DISABLED,
-      ...(props.primary ? { defaultCloudMapNamespace: { name: 'dusk-mainnet.internal', type: discovery.NamespaceType.HTTP, useForServiceConnect: true } } : {}),
+      ...(props.primary ? { defaultCloudMapNamespace: { name: fleet.namespace, type: discovery.NamespaceType.HTTP, useForServiceConnect: true } } : {}),
     });
     let capacityProvider: ecs.AsgCapacityProvider | undefined;
     if (props.primary) {
@@ -152,7 +171,6 @@ export class ServicesStack extends Stack {
         description: 'Explicit operator activation after execution, journal and signer checks; sentinel remains monitoring-only',
       }) : undefined;
     const services: Record<string, ecs.BaseService> = {};
-    const browserOrigins = browserOriginsFor(props.config).join(',');
     for (const spec of props.specs) {
       const limits = props.parity.sizing.services[spec.name];
       if (!limits || spec.replicas !== 1) throw new Error(`Service differs from reviewed parity inventory: ${spec.name}`);
@@ -189,10 +207,11 @@ export class ServicesStack extends Stack {
           ? ['JUPITER_API_KEY', 'BIRDEYE_API_KEY'] : [])];
       const environment: Record<string, string> = {
         ...spec.sourcePublicSettings,
-        NODE_ENV: 'production', DUSK_CLUSTER: 'mainnet-beta',
-        DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19',
-        DUSK_PROGRAM_ID: 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj',
-        DUSK_IDL_HASH: 'feaeb5ddbdec18a7b1c103fdc2e09730114c57f7c4948e5f6ce2ef50368e18a0',
+        // The identity of the vendored lock; each image refuses any other.
+        NODE_ENV: 'production', DUSK_CLUSTER: props.protocol.cluster,
+        DUSK_PROTOCOL_REVISION: props.protocol.revision,
+        DUSK_PROGRAM_ID: props.protocol.programId,
+        DUSK_IDL_HASH: props.protocol.idlHash,
         DUSK_DEVNET_MOCK_ORACLE_ENABLED: 'false',
         DUSK_BUILD_REVISION: indexerCommit.valueAsString,
       };
@@ -208,15 +227,20 @@ export class ServicesStack extends Stack {
         }
       } else if (kind === 'api') {
         environment.PORT = '3000';
-        environment.CORS_ORIGIN = browserOrigins;
+        environment.CORS_ORIGIN = fleet.browserOrigins.join(',');
         const partners = Object.entries(props.config.partnerOrigins ?? {});
         if (partners.length)
           environment.DUSK_PARTNER_ORIGINS = partners.map(([origin, sockets]) => `${origin}=${sockets}`).join(',');
       }
+      // A fleet beside the original shares its PostgreSQL server, and its
+      // database admits 30 sessions: API 6, each worker 3, gRPC 4 and the
+      // indexer's 5 come to 27, leaving the indexer's migration session.
+      const freshPool = props.fleet ? FRESH_FLEET_POOLS[spec.name] : undefined;
+      if (freshPool) Object.assign(environment, { DUSK_DB_POOL_MAX: freshPool }, spec.name === 'dusk-api' ? { DUSK_DB_POOL_MIN: '1' } : {});
       if (kind === 'grpc') {
         environment.GRPC_PORT = '50051'; environment.PORT = '50051';
-        environment.ALLOWED_ORIGINS = browserOrigins;
-        environment.DUSK_API_URL = 'http://api.dusk-mainnet.internal:3000';
+        environment.ALLOWED_ORIGINS = fleet.browserOrigins.join(',');
+        environment.DUSK_API_URL = `http://api.${fleet.namespace}:3000`;
       }
       const logGroup = new logs.LogGroup(this, `${spec.name}Logs`, { retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.RETAIN });
       const container = task.addContainer(spec.name, {
@@ -254,7 +278,7 @@ export class ServicesStack extends Stack {
           ...commonService, taskDefinition: task as ecs.Ec2TaskDefinition,
           capacityProviderStrategies: [{ capacityProvider: capacityProvider!.capacityProviderName, weight: 1 }],
           ...(usesServiceConnect ? { serviceConnectConfiguration: {
-            services: spec.name === 'dusk-api' ? [{ portMappingName: 'api', discoveryName: 'api', dnsName: 'api.dusk-mainnet.internal', port: 3000 }] : [],
+            services: spec.name === 'dusk-api' ? [{ portMappingName: 'api', discoveryName: 'api', dnsName: `api.${fleet.namespace}`, port: 3000 }] : [],
           } } : {}),
         })
         : new ecs.FargateService(this, spec.name, {
@@ -295,18 +319,21 @@ export class ServicesStack extends Stack {
       });
       const listener = loadBalancer.addListener('Https', {
         port: 443, protocol: elb.ApplicationProtocol.HTTPS, open: false,
-        certificates: [acm.Certificate.fromCertificateArn(this, 'ApiCertificate', props.config.apiCertificateArn)],
+        certificates: [acm.Certificate.fromCertificateArn(this, 'ApiCertificate', fleet.certificateArn)],
         sslPolicy: elb.SslPolicy.RECOMMENDED_TLS,
         defaultAction: elb.ListenerAction.fixedResponse(404),
       });
       const apiTarget = listener.addTargets('Api', {
-        priority: 10, conditions: [elb.ListenerCondition.hostHeaders(['api.dusk.omnipair.fi'])],
+        priority: 10, conditions: [elb.ListenerCondition.hostHeaders([fleet.apiHostname])],
         port: 3000, protocol: elb.ApplicationProtocol.HTTP,
-        targets: [services['dusk-api']], healthCheck: { path: '/api/dusk/v1/status', healthyHttpCodes: '200', interval: Duration.seconds(30) },
+        // Every image of a fleet beside the original serves /healthz, which
+        // does not depend on the shared database; the original fleet's older
+        // images serve only the status route.
+        targets: [services['dusk-api']], healthCheck: { path: props.fleet ? '/healthz' : '/api/dusk/v1/status', healthyHttpCodes: '200', interval: Duration.seconds(30) },
         deregistrationDelay: Duration.seconds(60),
       });
       const grpcWebTarget = listener.addTargets('GrpcWeb', {
-        priority: 20, conditions: [elb.ListenerCondition.hostHeaders(['grpc.dusk.omnipair.fi']), elb.ListenerCondition.httpHeader('content-type', ['application/grpc-web*'])],
+        priority: 20, conditions: [elb.ListenerCondition.hostHeaders([fleet.grpcHostname]), elb.ListenerCondition.httpHeader('content-type', ['application/grpc-web*'])],
         port: 50051, protocol: elb.ApplicationProtocol.HTTP, protocolVersion: elb.ApplicationProtocolVersion.HTTP1,
         // tonic-web rejects an HTTP/1 GET without grpc-web content type with
         // HTTP400. This probe checks the web transport; the second target group
@@ -318,11 +345,11 @@ export class ServicesStack extends Stack {
       // the native gRPC target group rejects non-gRPC requests at the ALB.
       listener.addAction('GrpcWebPreflight', {
         priority: 15,
-        conditions: [elb.ListenerCondition.hostHeaders(['grpc.dusk.omnipair.fi']), elb.ListenerCondition.httpRequestMethods(['OPTIONS'])],
+        conditions: [elb.ListenerCondition.hostHeaders([fleet.grpcHostname]), elb.ListenerCondition.httpRequestMethods(['OPTIONS'])],
         action: elb.ListenerAction.forward([grpcWebTarget]),
       });
       const grpcTarget = listener.addTargets('Grpc', {
-        priority: 30, conditions: [elb.ListenerCondition.hostHeaders(['grpc.dusk.omnipair.fi'])],
+        priority: 30, conditions: [elb.ListenerCondition.hostHeaders([fleet.grpcHostname])],
         port: 50051, protocol: elb.ApplicationProtocol.HTTP, protocolVersion: elb.ApplicationProtocolVersion.GRPC,
         targets: [services['dusk-grpc']], healthCheck: { path: '/grpc.health.v1.Health/Check', healthyGrpcCodes: '0' },
       });

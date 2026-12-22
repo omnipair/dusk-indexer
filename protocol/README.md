@@ -1,5 +1,21 @@
 # Dusk mainnet protocol pin
 
+The active revision is `mainnet-2026-12-22`: a **fresh deployment** under new program IDs, market layout 25, SDK `@omnipair/dusk-sdk@4.0.0`. The previous upgrade authority was lost, so the previous deployment is frozen (see below) and keeps running on its own fleet.
+
+- Dusk: `Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr`; delegate: `DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim`.
+- Deployer, initial upgrade and IDL authority: `CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3`.
+- **Deployed** from Dusk commit `4956e99c7f40d6d69bf63f7387b2d9098f95b962` (release-build run 51158886245), SBPF v3: Dusk at slot 484738105, delegate at slot 484738645. `api/scripts/pin-dusk-release.mjs promote` verified both finalized ProgramData payloads, both IDL accounts and the upgrade authority against the release bundle. The SDK is the published `@omnipair/dusk-sdk@4.0.0`, vendored byte for byte.
+- A lock that says `"status": "candidate"` is refused by the daemon, the API in production, the fresh fleet's CDK services stacks and the API release tooling; `promote` is what makes it `deployed`.
+- Prices are `u128` at 1e18 (`*_e18`). Projections and API responses keep each `*_nad` price as the 1e18 value floored to 1e9 and add the exact value beside it.
+
+See [the launch-day checklist](../docs/mainnet-fresh-deployment-2026-12-22.md) and [the API changes](../docs/dusk-api-layout25-changes.md).
+
+## Frozen deployment `mainnet-2026-11-19`
+
+`archive/mainnet-2026-11-19/` preserves the previous active pin byte for byte (lock, IDLs, quote runtime, feature snapshot, price policy). Its programs (`DuskWhsw…`, `DeLegABh…`) can never be upgraded again but stay live, and owners exit through them with SDK 3.0.1. The original fleet (stacks `DuskServicesSingapore` and `DuskIndexerOregon`, database `dusk_mainnet`, `api.dusk.omnipair.fi`) keeps running this archived pin unchanged: the CDK app reads that fleet's identity from this archive, not from the active lock. The new deployment runs in the fresh fleet (`*V2` stacks, database `dusk_mainnet_v2`), which indexes only the new program IDs. `history-revisions.json` registers no archive: stored-history reads accept only archives of the active program IDs.
+
+## Previous mainnet pin (now frozen)
+
 The active revision is `mainnet-2026-11-19`, from Dusk commit `aa196e3423fd5f46b00630a4f161d91f95ef7b3d`. Both finalized programs and Anchor IDLs match the tested production bundle, and both independent source verifications passed. The exact registry SDK is `@omnipair/dusk-sdk@3.0.1`.
 
 - Dusk: `DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj`, upgraded at slot 471276209.

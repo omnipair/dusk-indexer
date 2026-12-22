@@ -3,7 +3,7 @@
  * Market account its snapshot captured.
  *
  * The band edges come from `concentrated_curve_cache` (sqrt prices, squared
- * back to prices). The center moves toward `price_ema_nad` one controller step
+ * back to prices). The center moves toward `price_ema_e18` one controller step
  * at a time, and only when the protected recenter reserve funds that step;
  * `deferred_controller_target` names the pending step. `last_adjustment_slot`
  * is written only when the center moves.
@@ -19,6 +19,7 @@ import type { IndexedOraclePolicy } from './duskOraclePolicy';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 import type { RecenterFunding } from './duskRecenterFunding';
 import type { FrozenRecenterFunding, RecenterFundingSelection } from './duskRecenterFundingEngine';
+import { PRICE_SCALE, priceE18Field, priceNadFromE18 } from './duskPriceScale';
 
 const NAD = 1_000_000_000n;
 /** `DeferredControllerTarget::RECENTER`: the pending target is a center move. */
@@ -27,9 +28,13 @@ const RECENTER = 2;
 export interface ConcentratedCurveProjection {
   schemaVersion: 'dusk-concentrated-curve.v1';
   sourceSlot: number;
+  /** NAD prices are the 1e18 prices floored; the `*E18` siblings are exact. */
   centerPriceNad: string;
   centerTargetPriceNad: string;
   lastTradePriceNad: string;
+  centerPriceE18: string;
+  centerTargetPriceE18: string;
+  lastTradePriceE18: string;
   lastRecenterSlot: number;
   lastRecenterAt: string | null;
   band: {
@@ -37,12 +42,16 @@ export interface ConcentratedCurveProjection {
     coreUpperPriceNad: string;
     outerLowerPriceNad: string;
     outerUpperPriceNad: string;
+    coreLowerPriceE18: string;
+    coreUpperPriceE18: string;
+    outerLowerPriceE18: string;
+    outerUpperPriceE18: string;
     tailLiquidity: string;
     concentratedLiquidity: string;
   };
   recenterReserve: { baseRaw: string; quoteRaw: string };
   retainingSurcharge: boolean;
-  nextStep: { centerPriceNad: string; saturated: boolean } | null;
+  nextStep: { centerPriceNad: string; centerPriceE18: string; saturated: boolean } | null;
   /** From its own captured bank (`sourceSlot`), for the same center as this placement. */
   funding: (RecenterFunding & { sourceSlot: number }) | null;
 }
@@ -64,19 +73,26 @@ export function projectConcentratedCurve(marketAccount: unknown, sourceSlot: num
   const amm = field(marketAccount, 'amm');
   if (field(amm, 'initialized') !== true) return null;
   const curve = field(amm, 'concentratedCurveCache', 'concentrated_curve_cache');
+  // Layout 25 carries the coordinate `isqrt(price_e18 * 1e18)`, so a band
+  // edge's price is `sqrt^2 / 1e18`. Earlier layouts carried it at NAD.
   const price = (camel: string, snake: string) => {
-    const sqrt = integer(field(curve, camel, snake), snake);
-    return sqrt * sqrt / NAD;
+    const e18 = field(curve, `${camel}E18`, `${snake}_e18`);
+    if (e18 !== undefined && e18 !== null) {
+      const sqrt = integer(e18, `${snake}_e18`);
+      return sqrt * sqrt / PRICE_SCALE;
+    }
+    const sqrt = integer(field(curve, `${camel}Nad`, `${snake}_nad`), `${snake}_nad`);
+    return sqrt * sqrt / NAD * NAD;
   };
-  const outerLower = price('outerLowerSqrtPriceNad', 'outer_lower_sqrt_price_nad');
-  const coreLower = price('coreLowerSqrtPriceNad', 'core_lower_sqrt_price_nad');
-  const coreUpper = price('coreUpperSqrtPriceNad', 'core_upper_sqrt_price_nad');
-  const outerUpper = price('outerUpperSqrtPriceNad', 'outer_upper_sqrt_price_nad');
+  const outerLower = price('outerLowerSqrtPrice', 'outer_lower_sqrt_price');
+  const coreLower = price('coreLowerSqrtPrice', 'core_lower_sqrt_price');
+  const coreUpper = price('coreUpperSqrtPrice', 'core_upper_sqrt_price');
+  const outerUpper = price('outerUpperSqrtPrice', 'outer_upper_sqrt_price');
   // An unbuilt cache is all zeros; a built one is strictly nested.
   if (!(0n < outerLower && outerLower < coreLower && coreLower < coreUpper && coreUpper < outerUpper)) return null;
-  const center = integer(field(amm, 'centerPriceNad', 'center_price_nad'), 'center_price_nad');
-  const target = integer(field(amm, 'priceEmaNad', 'price_ema_nad'), 'price_ema_nad');
-  const lastTrade = integer(field(amm, 'lastTradePriceNad', 'last_trade_price_nad'), 'last_trade_price_nad');
+  const center = priceE18Field(amm, 'centerPrice', 'center_price') ?? 0n;
+  const target = priceE18Field(amm, 'priceEma', 'price_ema') ?? 0n;
+  const lastTrade = priceE18Field(amm, 'lastTradePrice', 'last_trade_price') ?? 0n;
   if (center === 0n || target === 0n || lastTrade === 0n) return null;
   const lastRecenterSlot = Number(integer(field(amm, 'lastAdjustmentSlot', 'last_adjustment_slot'), 'last_adjustment_slot'));
   const pending = field(amm, 'deferredControllerTarget', 'deferred_controller_target');
@@ -87,26 +103,35 @@ export function projectConcentratedCurve(marketAccount: unknown, sourceSlot: num
   return {
     schemaVersion: 'dusk-concentrated-curve.v1',
     sourceSlot,
-    centerPriceNad: center.toString(),
-    centerTargetPriceNad: target.toString(),
-    lastTradePriceNad: lastTrade.toString(),
+    centerPriceNad: priceNadFromE18(center).toString(),
+    centerTargetPriceNad: priceNadFromE18(target).toString(),
+    lastTradePriceNad: priceNadFromE18(lastTrade).toString(),
+    centerPriceE18: center.toString(),
+    centerTargetPriceE18: target.toString(),
+    lastTradePriceE18: lastTrade.toString(),
     lastRecenterSlot,
     lastRecenterAt: null,
     band: {
-      coreLowerPriceNad: coreLower.toString(),
-      coreUpperPriceNad: coreUpper.toString(),
-      outerLowerPriceNad: outerLower.toString(),
-      outerUpperPriceNad: outerUpper.toString(),
+      coreLowerPriceNad: priceNadFromE18(coreLower).toString(),
+      coreUpperPriceNad: priceNadFromE18(coreUpper).toString(),
+      outerLowerPriceNad: priceNadFromE18(outerLower).toString(),
+      outerUpperPriceNad: priceNadFromE18(outerUpper).toString(),
+      coreLowerPriceE18: coreLower.toString(),
+      coreUpperPriceE18: coreUpper.toString(),
+      outerLowerPriceE18: outerLower.toString(),
+      outerUpperPriceE18: outerUpper.toString(),
       tailLiquidity: integer(field(curve, 'tailLiquidity', 'tail_liquidity'), 'tail_liquidity').toString(),
       concentratedLiquidity: integer(field(curve, 'concentratedLiquidity', 'concentrated_liquidity'), 'concentrated_liquidity').toString(),
     },
     recenterReserve: { baseRaw: reserve('base'), quoteRaw: reserve('quote') },
     retainingSurcharge: field(amm, 'retainDynamicSurcharge', 'retain_dynamic_surcharge') === true,
     nextStep: Number(field(pending, 'kind')) === RECENTER
-      ? {
-        centerPriceNad: integer(field(pending, 'centerPriceNad', 'center_price_nad'), 'deferred_controller_target.center_price_nad').toString(),
-        saturated: field(pending, 'saturated') === true,
-      }
+      ? (() => {
+        const next = priceE18Field(pending, 'centerPrice', 'center_price');
+        if (next === null) throw new Error('Concentrated curve deferred_controller_target.center_price is missing');
+        return { centerPriceNad: priceNadFromE18(next).toString(), centerPriceE18: next.toString(),
+          saturated: field(pending, 'saturated') === true };
+      })()
       : null,
     funding: null,
   };
@@ -142,7 +167,7 @@ const running = new Set<string>();
 export function withRecenterFunding<T extends Record<string, unknown>>(payload: T, deployment: () => Promise<DuskDeploymentEnvelope>,
   capture?: CaptureFunding, now: () => number = Date.now): T {
   const curve = payload.concentratedCurve as ConcentratedCurveProjection | null | undefined;
-  if (!curve || (curve.nextStep === null && curve.centerPriceNad === curve.centerTargetPriceNad)) return payload;
+  if (!curve || (curve.nextStep === null && curve.centerPriceE18 === curve.centerTargetPriceE18)) return payload;
   const market = String(payload.marketAddress);
   if (!running.has(market) && now() - (attempts.get(market) ?? -Infinity) >= FUNDING_REFRESH_MS) {
     running.add(market);
@@ -156,7 +181,7 @@ export function withRecenterFunding<T extends Record<string, unknown>>(payload: 
     })().catch(() => undefined).finally(() => running.delete(market));
   }
   const known = fundings.get(market);
-  if (!known?.funding || known.centerPriceNad !== curve.centerPriceNad) return payload;
+  if (!known?.funding || known.centerPriceE18 !== curve.centerPriceE18) return payload;
   return { ...payload, concentratedCurve: { ...curve, funding: { ...known.funding, sourceSlot: known.slot } } };
 }
 

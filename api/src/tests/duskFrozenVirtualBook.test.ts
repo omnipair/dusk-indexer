@@ -7,13 +7,22 @@ import { Idl } from '@coral-xyz/anchor';
 import { convertIdlToCamelCase } from '@coral-xyz/anchor/dist/cjs/idl';
 import { PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { address } from '@solana/kit';
-import { quoteFrozenVirtualBook } from '../services/duskFrozenVirtualBookEngine';
+import { sbfSkip, unlessSkipped } from './duskQuoteRuntimeGate';
+import type * as FrozenBookEngine from '../services/duskFrozenVirtualBookEngine';
+import type * as FrozenProgramRuntime from '../services/duskFrozenProgramRuntime';
+import type * as FrozenPreviewConnection from '../services/duskFrozenPreviewConnection';
 import { runFrozenVirtualBookProcess } from '../services/duskFrozenVirtualBook';
-import { createFrozenProgramRuntime } from '../services/duskFrozenProgramRuntime';
-import { frozenPreviewConnection } from '../services/duskFrozenPreviewConnection';
 import { quoteRuntimeBytes, FrozenLeverageBank } from '../services/duskLeverageMaximumInput';
 import type { DuskDeploymentEnvelope } from '../services/duskDeploymentService';
 import type { VirtualBookSelection } from '../services/duskVirtualBook';
+// These tests execute the active lock's vendored runtime against captured banks.
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/virtual-book-layout19-bank.json.gz'));
+const { quoteFrozenVirtualBook } =
+  unlessSkipped(skip, (): typeof FrozenBookEngine => require('../services/duskFrozenVirtualBookEngine'));
+const { createFrozenProgramRuntime } =
+  unlessSkipped(skip, (): typeof FrozenProgramRuntime => require('../services/duskFrozenProgramRuntime'));
+const { frozenPreviewConnection } =
+  unlessSkipped(skip, (): typeof FrozenPreviewConnection => require('../services/duskFrozenPreviewConnection'));
 
 const protocol = resolve(__dirname, '../../../protocol');
 process.env.DUSK_PROTOCOL_DIR = protocol;
@@ -22,7 +31,7 @@ const fixture = () => JSON.parse(gunzipSync(readFileSync(resolve(__dirname, '../
   bank: FrozenLeverageBank; deployment: DuskDeploymentEnvelope; selection: VirtualBookSelection; expectedMid: number;
 };
 
-test('the exact production SBF prices all 12/24/36 levels from one unchanged synthetic harness bank', async () => {
+test('the exact production SBF prices all 12/24/36 levels from one unchanged synthetic harness bank', { skip }, async () => {
   const f = fixture(), original = JSON.stringify(f.bank);
   const frames: Awaited<ReturnType<typeof quoteFrozenVirtualBook>>[] = [];
   for (const levels of [12, 24, 36]) {
@@ -45,7 +54,7 @@ test('the exact production SBF prices all 12/24/36 levels from one unchanged syn
   assert.deepEqual(await quoteFrozenVirtualBook(f.bank, f.selection, f.deployment), frames[0]);
 });
 
-test('missing accounts, a mixed Clock or a different deployed binary invalidate native depth', async () => {
+test('missing accounts, a mixed Clock or a different deployed binary invalidate native depth', { skip }, async () => {
   const f = fixture();
   await assert.rejects(quoteFrozenVirtualBook({ ...f.bank, slot: f.bank.slot + 1 }, f.selection, f.deployment), /clock/i);
   await assert.rejects(quoteFrozenVirtualBook(f.bank, f.selection, { ...f.deployment, sourceSlot: f.bank.slot + 1 }), /deployment differs/);
@@ -55,7 +64,7 @@ test('missing accounts, a mixed Clock or a different deployed binary invalidate 
   await assert.rejects(quoteFrozenVirtualBook(missing.bank, missing.selection, missing.deployment));
 });
 
-test('the frozen SDK transport has no send/sign path and rejects writes or newer read floors', async () => {
+test('the frozen SDK transport has no send/sign path and rejects writes or newer read floors', { skip }, async () => {
   const f = fixture(), bytes = quoteRuntimeBytes(f.deployment.programId, f.deployment.programBinarySha256);
   const svm = createFrozenProgramRuntime(f.bank, f.deployment.programId, bytes);
   const tags = convertIdlToCamelCase(idl).instructions.filter(ix => ['previewMarket', 'previewSwap'].includes(ix.name)).map(ix => Uint8Array.from(ix.discriminator));
@@ -82,7 +91,7 @@ test('the frozen SDK transport has no send/sign path and rejects writes or newer
   assert.deepEqual(Buffer.from(after.data), before);
 });
 
-test('the shipped isolated book worker returns coherent depth and terminates on cancellation', async () => {
+test('the shipped isolated book worker returns coherent depth and terminates on cancellation', { skip }, async () => {
   const f = fixture();
   const result = await runFrozenVirtualBookProcess(f.bank, { ...f.selection, levels: 36 }, f.deployment);
   assert.equal(result.slot, f.bank.slot);
@@ -96,7 +105,7 @@ test('the shipped isolated book worker returns coherent depth and terminates on 
   assert.equal((await runFrozenVirtualBookProcess(f.bank,f.selection,f.deployment)).slot,f.bank.slot);
 });
 
-test('a reused process always quotes a new VM with the requested Clock and accounts',async () => {
+test('a reused process always quotes a new VM with the requested Clock and accounts', { skip }, async () => {
   const f = fixture(),first = await runFrozenVirtualBookProcess(f.bank,f.selection,f.deployment);
   const next = fixture();
   next.bank.slot += 5;

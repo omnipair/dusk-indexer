@@ -29,7 +29,9 @@ jobs:
           DUSK_AWS_CONFIG: release.config.example.json
         run: |
           npm run synth -- --no-lookups --quiet
-          npm run synth -- --no-lookups --quiet -c services=true --output cdk.out.services
+          # A candidate protocol pin (programs not yet verified on chain) synthesizes
+          # only with this explicit flag; a production deploy never passes it.
+          npm run synth -- --no-lookups --quiet -c services=true -c allowCandidateProtocol=true --output cdk.out.services
       - name: Validate bootstrap and workflows
         run: |
           shellcheck deploy/aws/infra/assets/database.sh deploy/aws/infra/assets/keeper-migrations/initialize.sh deploy/aws/infra/test/bootstrap-database.sh
@@ -41,6 +43,7 @@ jobs:
           node --check deploy/aws/infra/scripts/capture-ready-previews.mjs
           node --check deploy/aws/infra/scripts/prepare-keeper-activation.mjs
           node --check deploy/aws/infra/scripts/prepare-api-release.mjs
+          node --check deploy/aws/infra/scripts/seed-fresh-fleet.mjs
       - name: Exercise production bootstrap on the exact pinned TimescaleDB image
         run: sudo --preserve-env=CI bash deploy/aws/infra/test/bootstrap-database.sh
   native-grpc:
@@ -96,6 +99,8 @@ jobs:
         working-directory: api
       - run: npm run test:unit
         working-directory: api
+      - name: The pinned Dusk binary loads under the pinned quote feature set
+        run: node api/scripts/capture-quote-features.mjs
       - name: Rollback-only database integration
         working-directory: api
         run: node --test --test-concurrency=1 dist/tests/*.integration.js
@@ -111,6 +116,15 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint sh dusk-indexer:test -c 'while read name; do if ! test -f "/app/migrations/$name"; then echo "Missing packaged migration: $name" >&2; exit 1; fi; done < /app/dusk-migrations.txt'
           docker run --rm --network none --entrypoint node dusk-api:test -e 'const pin=require("./dist/config/duskProtocol").loadPinnedProtocol(); if(pin.cluster!=="mainnet-beta")process.exit(1); console.log(pin.revision)'
+      - name: The indexer image refuses a task before touching its database
+        run: |
+          set +e
+          out=$(docker run --rm --network none -e DATABASE_URL=postgres://nobody@127.0.0.1:1/none -e DUSK_MIGRATE_ONLY=true dusk-indexer:test 2>&1)
+          code=$?
+          set -e
+          printf '%s\n' "$out"
+          test "$code" -ne 0
+          if grep -q 'waiting for postgres' <<<"$out"; then echo 'entrypoint reached the database before the protocol preflight' >&2; exit 1; fi
 
   history-timescale:
     name: ${{ matrix.check }}

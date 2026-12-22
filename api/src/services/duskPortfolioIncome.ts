@@ -143,11 +143,12 @@ export function projectPortfolioIncome(group: MarketSimulationSnapshot,evidence:
 }
 
 /** Prove a zero anchor using the verified schema's own income accounting.
- * Layout 17 carries receivable books; layout 19 carries credited ledgers.
+ * Layout 17 carries receivable books; layouts 19 and 25 carry credited ledgers.
  * Absence of the new ledger in an older capture never establishes zero. */
 export function zeroIncomeSource(source:{groups:MarketSimulationSnapshot[]}) {
   const idl=duskRawIdl(),version=marketLayoutVersion(idl),coder=new BorshCoder(idl);
-  if(version!==17&&version!==19)return false;
+  if(version!==17&&version!==19&&version!==25)return false;
+  const credited=version!==17;
   return source.groups.length>0&&source.groups.every(group=>{
     if(group.preview===null)return false;
     const market=nativeFields(coder.accounts.decode('Market',Buffer.from(group.marketAccount.data,'base64')));
@@ -156,7 +157,7 @@ export function zeroIncomeSource(source:{groups:MarketSimulationSnapshot[]}) {
       const fees=nativeFields(nativeFields(market[`${side}_side`]).fees);
       for(const field of ['swap_fee_growth_index_q64','interest_growth_index_q64','unallocated_swap_fee_liability'])
         if(unsigned(fees[field])!==0n)return false;
-      if(version===19){
+      if(credited){
         if(unsigned(nativeFields(fees.ledger).credited)!==0n)return false;
       }else if(unsigned(fees.unallocated_interest_liability)!==0n)return false;
       const junior=nativeFields(fees.junior);
@@ -165,7 +166,7 @@ export function zeroIncomeSource(source:{groups:MarketSimulationSnapshot[]}) {
         for(const index of ['swap_fee_growth_index_q64','interest_growth_index_q64'])
           if(unsigned(nativeFields(market[vault])[`${side}_${index}`])!==0n)return false;
     }
-    if(version===19)return true;
+    if(credited)return true;
     const books=nativeFields(market.income).books;
     return Array.isArray(books)&&books.length===4&&books.every(book=>{
       const value=nativeFields(book);

@@ -4,11 +4,16 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { BorshCoder } from '@coral-xyz/anchor';
-import { quoteBorrowRateOutlook } from '../services/duskBorrowRateOutlookEngine';
+import { sbfSkip, unlessSkipped } from './duskQuoteRuntimeGate';
+import type * as RateOutlookEngine from '../services/duskBorrowRateOutlookEngine';
 import { rateInputsKey } from '../services/duskBorrowRateOutlook';
 import { runFrozenRateOutlookProcess } from '../services/duskFrozenVirtualBookWorker';
 import { duskRawIdl } from '../services/duskMarketSimulation';
 import type { FrozenLeverageBank } from '../services/duskLeverageMaximumInput';
+// These tests execute the active lock's vendored runtime against captured banks.
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/recenter-mainnet-omfg-bank.json.gz'));
+const { quoteBorrowRateOutlook } =
+  unlessSkipped(skip, (): typeof RateOutlookEngine => require('../services/duskBorrowRateOutlookEngine'));
 
 const protocol = resolve(__dirname, '../../../protocol');
 process.env.DUSK_PROTOCOL_DIR = protocol;
@@ -30,7 +35,7 @@ const EXPECTED = [
   { days: 7, slot: 480_484_221, baseBorrowAprNad: '14634319', quoteBorrowAprNad: '14634532' },
 ];
 
-test('the exact production SBF projects the mainnet market’s borrow APR', () => {
+test('the exact production SBF projects the mainnet market’s borrow APR', { skip }, () => {
   const f = fixture(), original = JSON.stringify(f.bank);
   const result = quoteBorrowRateOutlook(f.bank, selection(f), f.deployment);
   assert.equal(result.slot, f.bank.slot);
@@ -41,14 +46,14 @@ test('the exact production SBF projects the mainnet market’s borrow APR', () =
   assert.equal(JSON.stringify(f.bank), original);
 });
 
-test('the isolated worker answers the same outlook from the same bank', async () => {
+test('the isolated worker answers the same outlook from the same bank', { skip }, async () => {
   const f = fixture();
   const result = await runFrozenRateOutlookProcess(f.bank, selection(f), f.deployment);
   assert.equal(result.slot, f.bank.slot);
   assert.deepEqual(result.horizons, EXPECTED);
 });
 
-test('a bank before the deployment, or without its market, is refused', () => {
+test('a bank before the deployment, or without its market, is refused', { skip }, () => {
   const f = fixture();
   assert.throws(() => quoteBorrowRateOutlook(f.bank, selection(f), { ...f.deployment, sourceSlot: f.bank.slot + 1 }), /deployment differs/);
   assert.throws(() => quoteBorrowRateOutlook({ ...f.bank, accounts: f.bank.accounts.filter(row => row.address !== f.selection.market) },

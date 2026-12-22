@@ -5,9 +5,15 @@ import { resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { Idl } from '@coral-xyz/anchor';
 import { loadProtocolAt } from '../config/duskProtocol';
-import { FrozenLeverageBank, LeverageMaximumInput, quoteRuntimeBytes, searchFrozenLeverageMaximum, quoteFrozenLeverageEntry, NativeLeverageRejection } from '../services/duskLeverageMaximumEngine';
+import { sbfSkip, unlessSkipped } from './duskQuoteRuntimeGate';
+import type * as LeverageEngine from '../services/duskLeverageMaximumEngine';
+import { FrozenLeverageBank, LeverageMaximumInput, quoteRuntimeBytes } from '../services/duskLeverageMaximumInput';
 
 const root = resolve(__dirname, '../../../protocol/archive/devnet-2026-11-09-fresh-layout14');
+// These tests execute the archived runtime vendored with their own lock.
+const skip = sbfSkip(root);
+const { searchFrozenLeverageMaximum,quoteFrozenLeverageEntry,NativeLeverageRejection } =
+  unlessSkipped(skip, (): typeof LeverageEngine => require('../services/duskLeverageMaximumEngine'));
 const idl = JSON.parse(readFileSync(resolve(root, 'idl/dusk.json'), 'utf8')) as Idl;
 const pin = loadProtocolAt(root);
 const suite = JSON.parse(gunzipSync(readFileSync(resolve(__dirname, '../../src/tests/fixtures/leverage-maximum-fresh-devnet-20261109.json.gz'))).toString()) as {
@@ -17,7 +23,7 @@ const suite = JSON.parse(gunzipSync(readFileSync(resolve(__dirname, '../../src/t
   }[];
 };
 
-test('archived layout-14 native capacity matches RPC-accepted receipts for both pool forms and debt directions', () => {
+test('archived layout-14 native capacity matches RPC-accepted receipts for both pool forms and debt directions', { skip }, () => {
   assert.equal(suite.protocolRevision, pin.revision);
   assert.equal(suite.fixtures.length, 4);
   assert.equal(new Set(suite.fixtures.map(f => `${f.input.market}:${f.input.debtAsset}`)).size, 4);

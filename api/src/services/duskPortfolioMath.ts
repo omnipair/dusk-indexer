@@ -3,6 +3,7 @@ import { PublicKey } from '@solana/web3.js';
 import { DuskPinnedProtocol } from '../config/duskProtocol';
 import { priceMarketBindings, projectMarketPrices } from './duskPriceMath';
 import { unsigned } from './duskYieldAccounting';
+import { PRICE_SCALE, priceE18Field } from './duskPriceScale';
 import { withDisplayPriceObservations, DisplayPriceObservation } from './duskDisplayPrices';
 
 const NAD = 1_000_000_000n,U64 = (1n<<64n)-1n,U128 = (1n<<128n)-1n,USD_SCALE = 10n**36n;
@@ -101,11 +102,11 @@ export function hlpPortfolioPrincipal(market: Record<string,unknown>,preview: Re
   const scale = Math.max(MIN_AMOUNT_DECIMALS,targetDecimals,oppositeDecimals);
   const underlying = (side: 'base'|'quote') => srlp === 0n ? 0n : unsigned(multiplyDivide(srlp,curveReserve(market,side),srlpSupply),U64);
   const borrowed = unsigned(indexedPortfolioDebt(vault.debt_shares,indexOf(market,opposite)),U64);
-  const basePrice = unsigned(nativeFields(preview.base).spot_price_nad,U64);
+  // Prices are at 1e18 (`spot_price_e18`). The program derives the reciprocal
+  // from this same base price (`PriceMath::invert`, never below one unit).
+  const basePrice = unsigned(priceE18Field(nativeFields(preview.base),'spotPrice','spot_price') ?? 0n,U128);
   if (basePrice === 0n) throw new Error('hLP valuation has no executable price');
-  // The program derives the reciprocal from this same base price.
-  const quotePrice = unsigned(NAD*NAD/basePrice,U64);
-  if (quotePrice === 0n) throw new Error('hLP reciprocal price underflow');
+  const inverted = PRICE_SCALE*PRICE_SCALE/basePrice,quotePrice = inverted>0n ? inverted : 1n;
   const normalize = (amount: bigint,decimals: number) => checked(amount*10n**BigInt(scale-decimals));
   const oppositePrice = opposite === 'base' ? basePrice : quotePrice;
   // Interest a frozen vault holds for its creditors is the vault's, not its
@@ -113,8 +114,8 @@ export function hlpPortfolioPrincipal(market: Record<string,unknown>,preview: Re
   // an unfreeze publishes it to holders.
   const held = (side: 'base'|'quote') => unsigned(vault[`held_${side}_interest`],U64);
   const targetValue = normalize(underlying(target)+held(target),targetDecimals);
-  const oppositeValue = multiplyDivide(normalize(underlying(opposite)+held(opposite),oppositeDecimals),oppositePrice,NAD);
-  const debtValue = multiplyDivide(normalize(borrowed,oppositeDecimals),oppositePrice,NAD);
+  const oppositeValue = multiplyDivide(normalize(underlying(opposite)+held(opposite),oppositeDecimals),oppositePrice,PRICE_SCALE);
+  const debtValue = multiplyDivide(normalize(borrowed,oppositeDecimals),oppositePrice,PRICE_SCALE);
   const signedNav = checked(targetValue+oppositeValue)-debtValue;
   const principal = signedNav>0n && holding>0n ? multiplyDivide(signedNav,holding,supply)/10n**BigInt(scale-targetDecimals) : 0n;
   return { amount: unsigned(principal,U64),signedVaultNav: signedNav.toString(),quantityDecimals: scale,underwater: signedNav<0n };
@@ -174,6 +175,12 @@ export function projectPortfolioComponent(input: PortfolioPriceSource & {
     const debtSide = unsigned(state.debt_asset,1n) === 0n ? 'base' : 'quote';
     add(debtSide === 'base' ? 'quote' : 'base',unsigned(state.collateral_amount,U64),'asset');
     if (preview) add(debtSide,unsigned(indexedPortfolioDebt(state.debt_shares,indexOf(market,debtSide)),U64),'debt');
+    // A payout the outflow breaker parked is owed to the owner in the debt
+    // token until withdrawn; a fully closed position may hold only that.
+    if (state.parked_payout !== undefined && state.parked_payout !== null) {
+      const parked = unsigned(state.parked_payout,U64);
+      if (parked > 0n) add(debtSide,parked,'asset');
+    }
     // margin_amount and open_notional are cost-basis fields, not extra assets.
   } else {
     const holding = unsigned(state.amount,U64),mint = nativeKey(state.mint);

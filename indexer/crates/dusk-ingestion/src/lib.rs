@@ -13,18 +13,18 @@ use {
     thiserror::Error,
 };
 
-pub const PROTOCOL_REVISION: &str = "mainnet-2026-11-19";
-pub const DUSK_PROGRAM_ID: &str = "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj";
+pub const PROTOCOL_REVISION: &str = "mainnet-2026-12-22";
+pub const DUSK_PROGRAM_ID: &str = "Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr";
 pub const DUSK_IDL_RAW_SHA256: &str =
-    "bea931d63bbccb7d5b985f02dce293d4910cdef0d14b668a55eec7999ffc1485";
-pub const LEVERAGE_DELEGATE_PROGRAM_ID: &str = "DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ";
+    "33e2ed141352b5b9a8e20269922cd2fe6d69955728db472ae59833db5eba3328";
+pub const LEVERAGE_DELEGATE_PROGRAM_ID: &str = "DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim";
 pub const LEVERAGE_DELEGATE_IDL_RAW_SHA256: &str =
-    "71646c872d8b66759bed9f45c728263a9d864d0d271fcf47ea49e3b1edcc2e2a";
+    "85c8cda7b2743c14dc887b5182165462046e95a7036d0ae9beb5654b8661ebcd";
 
 pub const DUSK_IDL_SHA256: &str =
-    "feaeb5ddbdec18a7b1c103fdc2e09730114c57f7c4948e5f6ce2ef50368e18a0";
+    "cf5d1d9b2e3cafa1f30b7e91e31d1828cbe4aaf537cd4accc4ddde2a97401ffd";
 pub const LEVERAGE_DELEGATE_IDL_SHA256: &str =
-    "ba266f08038ed0b62aa2a64ef01f0d1fdd8e4b0fab099a2dd7581dfb411dda7c";
+    "9ec5bc1b711d19f33663b69c77c6ec6be5e1ed4ad54834fb303672bc044f9b03";
 
 const DUSK_IDL: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -452,6 +452,16 @@ pub fn vendored_protocol_lock() -> serde_json::Value {
     serde_json::from_str(PROTOCOL_LOCK).expect("verified protocol lock")
 }
 
+/// The vendored lock's top-level `status`, e.g. `candidate` before the
+/// post-deploy promotion and `deployed` after it. Decoding never depends on
+/// it; only the daemon's startup gate does.
+pub fn vendored_protocol_status() -> Result<String, FoundationError> {
+    vendored_protocol_lock()["status"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| FoundationError::InvalidProtocolLock("status must be a string".into()))
+}
+
 fn verify_bytes(name: &str, bytes: &[u8], expected: &str) -> Result<(), FoundationError> {
     let actual = sha256_hex(bytes);
     if actual != expected {
@@ -566,6 +576,17 @@ mod tests {
     #[test]
     fn vendored_idls_and_lock_match_snapshot_zero() {
         verify_vendored_protocol().unwrap();
+    }
+
+    #[test]
+    fn vendored_status_is_read_from_the_lock_without_gating_verification() {
+        assert_eq!(
+            vendored_protocol_status().unwrap(),
+            vendored_protocol_lock()["status"].as_str().unwrap()
+        );
+        // A candidate lock still verifies and decodes; only startup gates it.
+        verify_vendored_protocol().unwrap();
+        decoder::PinnedIdlDecoder::new("mainnet-beta").unwrap();
     }
 
     #[test]

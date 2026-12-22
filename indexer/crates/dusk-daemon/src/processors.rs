@@ -340,20 +340,44 @@ mod tests {
     }
 
     /// A synthetic current-program transport fixture derived from a real
-    /// devnet capture. The archived capture remains unchanged; only the
-    /// in-memory program identity is rebound to test streaming through the
-    /// active decoder.
+    /// devnet capture. The archived capture remains unchanged on disk. In
+    /// memory, its one event-CPI payload is replaced by the synthetic e18
+    /// re-encoding and its program identity is rebound, to test streaming
+    /// through the active decoder.
     #[test]
     fn a_streamed_current_program_swap_decodes_its_event() {
-        let source = include_str!("../fixtures/swap-executed-layout15-devnet.json");
+        use dusk_indexer_foundation::decoder::{nad_from_e18, ANCHOR_EVENT_CPI_TAG};
         let expected: serde_json::Value = serde_json::from_str(include_str!(
             "../fixtures/swap-executed-layout15-devnet.expected.json"
         ))
         .unwrap();
+        let synthetic: serde_json::Value = serde_json::from_str(include_str!(
+            "../fixtures/swap-executed-e18-synthetic.expected.json"
+        ))
+        .unwrap();
+        assert!(synthetic["synthetic"].is_string());
+        assert_eq!(synthetic["source"], "swap-executed-layout15-devnet.json");
         let original_id = expected["programId"].as_str().unwrap();
         assert_eq!(expected["protocolRevision"], "devnet-2026-11-14-main-grid");
+        let mut source: serde_json::Value = serde_json::from_str(include_str!(
+            "../fixtures/swap-executed-layout15-devnet.json"
+        ))
+        .unwrap();
+        let mut replaced = 0;
+        for set in source["meta"]["innerInstructions"].as_array_mut().unwrap() {
+            for instruction in set["instructions"].as_array_mut().unwrap() {
+                let data = bs58::decode(instruction["data"].as_str().unwrap())
+                    .into_vec()
+                    .unwrap();
+                if data.starts_with(&ANCHOR_EVENT_CPI_TAG) {
+                    instruction["data"] = synthetic["eventCpiData"].clone();
+                    replaced += 1;
+                }
+            }
+        }
+        assert_eq!(replaced, 1);
         let fixture: EncodedConfirmedTransactionWithStatusMeta =
-            serde_json::from_str(source).unwrap();
+            serde_json::from_value(source).unwrap();
         let mut streamed = TransactionMetadata {
             block_time: None,
             ..metadata_from_rpc(&fixture).unwrap()
@@ -389,7 +413,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             observed.event_names(),
-            expected["eventNames"]
+            synthetic["eventNames"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -413,14 +437,32 @@ mod tests {
         assert_eq!(record.blockhash, STREAM_BLOCKHASH);
         assert_eq!(record.slot, expected["slot"].as_u64().unwrap());
         let payload = record.decoded_payload.as_ref().unwrap();
-        for (side, field, key) in [
-            ("base", "spot_price_nad", "baseSpotPriceNad"),
-            ("quote", "spot_price_nad", "quoteSpotPriceNad"),
-            ("base", "price_ema_nad", "basePriceEmaNad"),
-            ("quote", "price_ema_nad", "quotePriceEmaNad"),
+        // The payload carries the program's exact e18 prices; floored to NAD
+        // they are the prices the archived capture recorded.
+        let floored = |e18: &serde_json::Value| -> String {
+            nad_from_e18(e18.as_str().unwrap().parse().unwrap()).to_string()
+        };
+        for (side, field, e18_key, nad_key) in [
+            ("base", "spot_price", "baseSpotPriceE18", "baseSpotPriceNad"),
+            (
+                "quote",
+                "spot_price",
+                "quoteSpotPriceE18",
+                "quoteSpotPriceNad",
+            ),
+            ("base", "price_ema", "basePriceEmaE18", "basePriceEmaNad"),
+            ("quote", "price_ema", "quotePriceEmaE18", "quotePriceEmaNad"),
         ] {
-            assert_eq!(payload[side][field], expected[key]);
+            let e18 = &payload[side][format!("{field}_e18")];
+            assert_eq!(e18, &synthetic[e18_key], "{side}.{field}");
+            assert!(payload[side].get(format!("{field}_nad")).is_none());
+            assert_eq!(floored(e18), expected[nad_key].as_str().unwrap());
         }
+        assert_eq!(payload["start_price_e18"], synthetic["startPriceE18"]);
+        assert_eq!(
+            floored(&payload["start_price_e18"]),
+            synthetic["capturedStartPriceNad"].as_str().unwrap()
+        );
         assert!(record.event_key.contains(&signature));
     }
 }

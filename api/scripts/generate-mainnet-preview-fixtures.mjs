@@ -14,6 +14,9 @@ const { IdlCoder }=require('@coral-xyz/anchor/dist/cjs/coder/borsh/idl');
 const { PublicKey }=require('@solana/web3.js');
 const { convertIdlToCamelCase }=require('@coral-xyz/anchor/dist/cjs/idl');
 const { IDL,DEFAULT_READONLY_PUBLIC_KEY }=await import('@omnipair/dusk-sdk');
+// This generator wrote the layout-19 fixtures. Later layouts re-encode them
+// with upgrade-fixtures-layout25.mjs; never relabel newer bytes as layout 19.
+assert.equal(IDL.constants.find(row=>row.name==='MARKET_LAYOUT_VERSION')?.value,'19','The active SDK is not layout 19: use api/scripts/upgrade-fixtures-layout25.mjs');
 const oldIdl=JSON.parse(readFileSync(resolve(api,'../protocol/archive/mainnet-2026-11-14/idl/dusk.json')));
 const old=JSON.parse(readFileSync(resolve(api,'src/tests/fixtures/virtual-book-layout17.json')));
 const previous=new BorshCoder(oldIdl).accounts.decode('Market',Buffer.from(old.result.value.accounts[0].data[0],'base64'));

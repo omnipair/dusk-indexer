@@ -1,10 +1,10 @@
 {
   "schemaVersion": "dusk-quote-runtime.v1",
-  "programId": "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj",
-  "programBinarySha256": "bf2153cbee2c5ada9dd943d57c6fe9d23b5c696f94b4a3cb1a984c7117b48733",
-  "payloadSha256": "bf2153cbee2c5ada9dd943d57c6fe9d23b5c696f94b4a3cb1a984c7117b48733",
-  "payloadBytes": 4058688,
-  "allocatedBinaryBytes": 4058688,
-  "sourceCommit": "aa196e3423fd5f46b00630a4f161d91f95ef7b3d",
-  "featureSetSha256": "84956b860fe38fdeb69b3d65e8e2e88352a12a40a00dd35a5253309e411626e8"
+  "programId": "Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr",
+  "programBinarySha256": "7826403645b1ac33a15696d5e8999368287c486303f6e1102e5867e23461f4f1",
+  "payloadSha256": "7826403645b1ac33a15696d5e8999368287c486303f6e1102e5867e23461f4f1",
+  "payloadBytes": 3945744,
+  "allocatedBinaryBytes": 3945744,
+  "sourceCommit": "4956e99c7f40d6d69bf63f7387b2d9098f95b962",
+  "featureSetSha256": "303afe4a49113b66ba22cfeb84252b3f47df0170bc80b51cea466af87638be1c"
 }

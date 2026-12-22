@@ -307,17 +307,17 @@ async function exitFixture(debtAssets = [1,1]) {
 
 test('same-bank TP and SL share one successful exit mark without renewing its age, but each capture reads again',async()=>{
   const f=await exitFixture();let calls=0;
-  const dependencies={exitMark:async()=>{calls++;return {slot:1010,observedAt:123,priceNad:42n};}};
+  const dependencies={exitMark:async()=>{calls++;return {slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};}};
   const first=await f.capture(dependencies);
   assert.equal(first.exit.length,2);assert.equal(calls,1);
-  assert.deepEqual(first.exit.map(row=>row.exitMark),[{slot:1010,observedAt:123,priceNad:42n},{slot:1010,observedAt:123,priceNad:42n}]);
+  assert.deepEqual(first.exit.map(row=>row.exitMark),[{slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n},{slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n}]);
   assert.notEqual(first.exit[0].exitMark,first.exit[1].exitMark);
   await f.capture(dependencies);assert.equal(calls,2);
 });
 
 test('a failed exit mark never suppresses the next order mark or hides either order',async()=>{
   const f=await exitFixture();let calls=0;
-  const result=await f.capture({exitMark:async()=>{if(++calls===1)throw Error('temporary RPC failure');return {slot:1010,observedAt:123,priceNad:42n};}});
+  const result=await f.capture({exitMark:async()=>{if(++calls===1)throw Error('temporary RPC failure');return {slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};}});
   assert.equal(calls,2);assert.equal(result.exit.length,2);
   assert.equal(result.exit[0].exitMark,null);assert.equal(result.exit[1].exitMark?.priceNad,42n);
 });
@@ -325,7 +325,7 @@ test('a failed exit mark never suppresses the next order mark or hides either or
 test('an intervening newer-bank mark invalidates an older cached exit mark',async()=>{
   const f=await exitFixture([0,1,0]);const reads:number[]=[];
   const result=await f.capture({exitMark:async(_dusk,_market,_native,_asset,_payer,minimumSlot)=>{
-    reads.push(minimumSlot);return {slot:reads.length===1?1010:1011,observedAt:123,priceNad:42n};
+    reads.push(minimumSlot);return {slot:reads.length===1?1010:1011,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};
   }});
   assert.deepEqual(reads,[1010,1010,1011]);assert.equal(result.exit.length,3);
   assert.equal(result.exit[2].exitMark?.slot,1011);assert.equal(result.slot,1011);

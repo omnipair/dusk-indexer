@@ -28,7 +28,9 @@ mod retirement;
 
 use {
     anyhow::{anyhow, Context as _, Result},
-    dusk_indexer_foundation::{decoder::PinnedIdlDecoder, verify_vendored_protocol},
+    dusk_indexer_foundation::{
+        decoder::PinnedIdlDecoder, verify_vendored_protocol, IdentityConfig,
+    },
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcTransactionConfig},
     solana_commitment_config::CommitmentConfig,
     solana_signature::Signature,
@@ -109,8 +111,24 @@ async fn main() -> Result<()> {
     // Refuse to start on artifacts that disagree with the compiled pin —
     // exactly the check the decoder performs, surfaced before any I/O.
     verify_vendored_protocol().map_err(|error| anyhow!(error.to_string()))?;
+    // A candidate lock still decodes for tests and replay, but the daemon
+    // starts only on a promoted (`deployed`) lock unless a rehearsal is
+    // explicitly requested. Checked before any RPC or database work.
+    identity::require_deployed_vendored_protocol()?;
 
     let config = Config::from_env()?;
+    // The task environment names the identity this image must serve. An image
+    // whose vendored lock pins another program, IDL or revision refuses it.
+    IdentityConfig::from_environment().map_err(|error| {
+        anyhow!("task protocol identity differs from the vendored lock: {error}")
+    })?;
+    // The entrypoint runs only these checks before it migrates the task's
+    // database, so an image that would refuse the task never changes its
+    // schema.
+    if std::env::args().any(|arg| arg == "--preflight") {
+        log::info!("protocol preflight passed");
+        return Ok(());
+    }
     let decoder = Arc::new(
         PinnedIdlDecoder::new(config.cluster.clone())
             .map_err(|error| anyhow!(error.to_string()))?,

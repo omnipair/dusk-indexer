@@ -65,6 +65,7 @@ import { PublicKey } from '@solana/web3.js';
 import { refusePartnerStreams } from '../../utils/corsOrigins';
 
 import { currentLeverageEntryMark } from '../../services/duskSelectedEntry';
+import { currentParkedPayouts } from '../../services/duskParkedPayouts';
 
 const router = Router();
 // Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
@@ -133,6 +134,13 @@ router.get('/owners/:owner/entry-order-marks/:address', asyncRoute(async (req, r
 router.get('/owners/:owner/leverage-valuations/:address', asyncRoute(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json(await currentLeverageValuation(leverageValuationSelection(req.params.owner, req.params.address)));
+}));
+
+/** Leverage payouts the outflow breaker parked, still to withdraw with
+ * `withdraw_parked_payout`: discovered from events, balances read from the accounts. */
+router.get('/owners/:owner/parked-payouts', asyncRoute(async (req, res) => {
+  const owner = displayPublicKey(req.params.owner);
+  res.set('Cache-Control', 'no-store').json(await currentParkedPayouts(owner));
 }));
 
 /** Partner terms and accruals from streamed events, with current transfer fees. */

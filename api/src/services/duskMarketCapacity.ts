@@ -284,6 +284,8 @@ export async function captureMarketCapacities(
         })
         .accountsStrict({
           market,
+          // Layout 25 reads the outflow breaker's cap from the futarchy authority.
+          futarchyAuthority,
           collateralAssetMint: new PublicKey(collateralMint),
           debtAssetMint: new PublicKey(debtMint),
         })

@@ -47,6 +47,7 @@ export function currentLeverageEntryMark(owner: string, address: string) {
           observedAt: mark.observedAt,
           expiresAt: mark.observedAt + 15_000,
           priceNad: mark.priceNad.toString(),
+          priceE18: mark.priceE18.toString(),
           reached: mark.reached,
         };
       }),

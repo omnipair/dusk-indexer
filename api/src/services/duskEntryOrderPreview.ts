@@ -22,6 +22,7 @@ import {
 
 import { readDuskOpenEvent } from './duskEntryReceipt';
 import { duskU64 } from './duskEntryReceipt';
+import { PRICE_SCALE, priceNadFromE18 } from './duskPriceScale';
 
 import type { DuskOrderRow } from './duskOrderCapture';
 import type { Dusk, LeveragePosition, Market } from '@omnipair/dusk-sdk';
@@ -34,11 +35,15 @@ type Entry = DuskOrderRow<'leverageEntryOrder'>;
 export interface DuskEntryOrderMark {
   observedAt: number;
   slot: number;
+  /** `priceE18` floored to NAD, for clients that still read NAD prices. */
   priceNad: bigint;
+  /** The execution price at 1e18, compared exactly with the order's `limit_price_e18`. */
+  priceE18: bigint;
   reached: boolean;
 }
 
-/** Native quote/base execution-price rounding, applied to an actual open receipt. */
+/** Native quote/base execution-price rounding at 1e18 (`require_leverage_entry_limit`),
+ * applied to an actual open receipt: floor when base is sold, ceil when quote is sold. */
 export function duskEntryExecutionPrice(
   debtAsset: number,
   notional: bigint,
@@ -59,13 +64,14 @@ export function duskEntryExecutionPrice(
   const quote = debtAsset === 0 ? collateral : notional;
   const numerator =
     quote *
-    1_000_000_000n *
+    PRICE_SCALE *
     10n ** BigInt(Math.max(0, baseDecimals - quoteDecimals));
   const denominator =
     base * 10n ** BigInt(Math.max(0, quoteDecimals - baseDecimals));
   const price =
     (numerator + (debtAsset === 1 ? denominator - 1n : 0n)) / denominator;
-  return duskU64(price.toString());
+  if (price >= 1n << 128n) throw new Error('Entry execution price exceeds u128');
+  return price;
 }
 
 /** Only decoded, same-bank evidence can supply an order's current price. */
@@ -192,19 +198,18 @@ export async function readDuskEntryOrderReceipt(
       BigInt(amm.launchRateLimitDurationSeconds.toString())
   )
     throw new Error('Entry delegate is restricted during this market launch');
-  const priceNad = duskEntryExecutionPrice(
+  const priceE18 = duskEntryExecutionPrice(
     order.debtAsset,
     notional,
     collateral,
     market.baseSide.assetDecimals,
     market.quoteSide.assetDecimals,
   );
+  const limit = BigInt(order.limitPriceE18.toString());
   return {
-    priceNad,
-    reached:
-      order.debtAsset === 0
-        ? priceNad >= BigInt(order.limitPriceNad.toString())
-        : priceNad <= BigInt(order.limitPriceNad.toString()),
+    priceNad: priceNadFromE18(priceE18),
+    priceE18,
+    reached: order.debtAsset === 0 ? priceE18 >= limit : priceE18 <= limit,
   };
 }
 
@@ -233,7 +238,7 @@ export async function previewDuskEntryOrder(
     marginAmount: order.marginAmount.toString(),
     multiplierBps: order.multiplierBps.toString(),
     minCollateralOut: order.minCollateralOut.toString(),
-    limitPriceNad: 0,
+    limitPriceE18: 0,
   });
   const idl = dusk.program.idl.instructions.find(
     (i) => i.name === 'openLeverage',

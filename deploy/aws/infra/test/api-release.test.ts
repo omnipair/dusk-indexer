@@ -214,7 +214,8 @@ test('the synthesized service fleet releases the API and four workers, never kee
   const registry = new RegistryStack(app, 'Registry', { env });
   const runtimeSecrets = new RuntimeSecretsStack(app, 'Secrets', { env, services: specs });
   const partnerOrigins = { 'https://www.tales.fun': 16, 'https://tales.fun': 4 };
-  const fleet = new ServicesStack(app, 'Fleet', { env, network, registry, runtimeSecrets, specs, parity, config: { ...config, partnerOrigins }, primary: true });
+  const { loadProtocolIdentity } = await import('../lib/config.js');
+  const fleet = new ServicesStack(app, 'Fleet', { env, network, registry, runtimeSecrets, specs, parity, config: { ...config, partnerOrigins }, primary: true, protocol: loadProtocolIdentity() });
   const template = app.synth().getStackByName(fleet.stackName).template;
   const parameters = Object.keys(template.Parameters).map(ParameterKey => ({ ParameterKey, ParameterValue: ParameterKey === 'apiImageDigest' ? LIVE : 'x' }));
   const plan = prepareApiRelease(template, parameters, NEXT);

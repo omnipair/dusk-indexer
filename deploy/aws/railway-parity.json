@@ -16,12 +16,7 @@
   },
   "networkOverrides": {
     "cluster": "mainnet-beta",
-    "protocolRevision": "mainnet-2026-11-14",
-    "sourceCommit": "0acc9057b53a0495571f1bbf8a18e5db0f2efd45",
-    "duskProgramId": "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj",
-    "delegateProgramId": "DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ",
-    "replayFirstSlot": 469350144,
-    "sdk": "2.27.0"
+    "protocolIdentity": "protocol/protocol.lock.json: the services stack reads revision, program IDs and IDL hash from the vendored lock and deploys only a pin whose status is deployed. The Railway capture of 2026-11-14 recorded mainnet-2026-11-14 (DuskWhsw..., replay from 469350144), now frozen under protocol/archive/."
   },
   "services": [
     {
