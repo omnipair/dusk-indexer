@@ -53,11 +53,13 @@ if (app.node.tryGetContext('services') === true || app.node.tryGetContext('servi
     const protocol = loadProtocolIdentity();
     const allowCandidate = app.node.tryGetContext('allowCandidateProtocol');
     assertDeployableProtocol(protocol, allowCandidate === true || allowCandidate === 'true');
-    const freshServices = mainServices.filter(s => !s.sourcePublicSettings.KEEPER_PROFILE);
+    // Its keepers run only with their own wallets (freshFleet.kms).
+    const freshServices = config.freshFleet.kms ? mainServices : mainServices.filter(s => !s.sourcePublicSettings.KEEPER_PROFILE);
     const freshSecrets = new RuntimeSecretsStack(app, 'DuskSecretsSingaporeV2', { ...common, env: primaryEnv, services: freshServices });
     const freshWestSecrets = new RuntimeSecretsStack(app, 'DuskSecretsOregonV2', { ...common, env: westEnv, services: indexerServices });
     const settings = { namespace: FRESH_FLEET_NAMESPACE, apiHostname: config.freshFleet.apiHostname, grpcHostname: config.freshFleet.grpcHostname,
-      certificateArn: config.freshFleet.certificateArn, browserOrigins: config.freshFleet.browserOrigins ?? ['https://v2.omnipair.fi'] };
+      certificateArn: config.freshFleet.certificateArn, browserOrigins: config.freshFleet.browserOrigins ?? ['https://v2.omnipair.fi'],
+      kms: config.freshFleet.kms, hlpRecoveryMarket: config.freshFleet.hlpRecoveryMarket };
     const freshFleet = new ServicesStack(app, 'DuskServicesSingaporeV2', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: freshSecrets,
       specs: freshServices, parity, config, primary: true, protocol, fleet: settings });
     const freshIndexer = new ServicesStack(app, 'DuskIndexerOregonV2', { ...common, env: westEnv, network: west, registry, runtimeSecrets: freshWestSecrets,
