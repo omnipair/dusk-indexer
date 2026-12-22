@@ -3,12 +3,12 @@
   "schemaVersion": 1,
   "revision": "mainnet-2026-12-22",
   "status": "candidate",
-  "generatedAt": "2026-12-22T17:20:56.307Z",
+  "generatedAt": "2026-12-22T20:45:58.334Z",
   "source": {
     "repository": "https://github.com/omnipair/dusk",
     "branch": "HEAD",
-    "gitCommit": "51dc9b26580b29257e688a9ef8cc86118bc08e4a",
-    "note": "Not deployed. Both program IDs were empty at finalized slot 484680815, recorded as the lower bound of each deploySlot. Production refuses this pin until promote replaces it."
+    "gitCommit": "4956e99c7f40d6d69bf63f7387b2d9098f95b962",
+    "note": "Not deployed. Both program IDs were empty at finalized slot 484737526, recorded as the lower bound of each deploySlot. Production refuses this pin until promote replaces it."
   },
   "cluster": {
     "name": "mainnet-beta",
@@ -20,13 +20,13 @@
       "programId": "Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr",
       "binary": {
         "path": "on-chain (mainnet-beta)",
-        "sha256": "e18f118181017c0187a920095122db40b2511e75b9160ad2d2a97d9bc415e3be"
+        "sha256": "7826403645b1ac33a15696d5e8999368287c486303f6e1102e5867e23461f4f1"
       },
       "deployment": {
         "programData": "6fwEP1YRt1S14f8zuG7aMzjQmUthhR2H7KVEY7xGT2pM",
-        "deploySlot": 484680815,
+        "deploySlot": 484737526,
         "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
-        "allocatedBinaryBytes": 4205704
+        "allocatedBinaryBytes": 3945744
       },
       "idl": {
         "path": "protocol/idl/dusk.json",
@@ -39,13 +39,13 @@
       "programId": "DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim",
       "binary": {
         "path": "on-chain (mainnet-beta)",
-        "sha256": "89bbe1e467e02dca6443ab68e2bc88725dc840c181a936166cef52d5e0e8ed62"
+        "sha256": "629de54bad3c015f92c2800921537253bf97b149f9bc0805cf921f9abfdbfccf"
       },
       "deployment": {
         "programData": "ALiy5hRkS46cfoDjjBAkQcBiEyZY1kED26ugPzWV2AcZ",
-        "deploySlot": 484680815,
+        "deploySlot": 484737526,
         "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
-        "allocatedBinaryBytes": 1309384
+        "allocatedBinaryBytes": 1211784
       },
       "idl": {
         "path": "protocol/idl/leverage_delegate.json",

@@ -2,16 +2,16 @@
   "eventRevision": "mainnet-2026-12-22",
   "programId": "Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr",
   "idlCanonicalSha256": "cf5d1d9b2e3cafa1f30b7e91e31d1828cbe4aaf537cd4accc4ddde2a97401ffd",
-  "sourceCommit": "51dc9b26580b29257e688a9ef8cc86118bc08e4a",
-  "deploySlot": 484680815,
-  "binarySha256": "e18f118181017c0187a920095122db40b2511e75b9160ad2d2a97d9bc415e3be",
-  "allocatedBinaryBytes": 4205704,
+  "sourceCommit": "4956e99c7f40d6d69bf63f7387b2d9098f95b962",
+  "deploySlot": 484737526,
+  "binarySha256": "7826403645b1ac33a15696d5e8999368287c486303f6e1102e5867e23461f4f1",
+  "allocatedBinaryBytes": 3945744,
   "leverageDelegate": {
     "programId": "DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim",
     "idlCanonicalSha256": "9ec5bc1b711d19f33663b69c77c6ec6be5e1ed4ad54834fb303672bc044f9b03",
-    "sourceCommit": "51dc9b26580b29257e688a9ef8cc86118bc08e4a",
-    "deploySlot": 484680815,
-    "binarySha256": "89bbe1e467e02dca6443ab68e2bc88725dc840c181a936166cef52d5e0e8ed62",
-    "allocatedBinaryBytes": 1309384
+    "sourceCommit": "4956e99c7f40d6d69bf63f7387b2d9098f95b962",
+    "deploySlot": 484737526,
+    "binarySha256": "629de54bad3c015f92c2800921537253bf97b149f9bc0805cf921f9abfdbfccf",
+    "allocatedBinaryBytes": 1211784
   }
 }

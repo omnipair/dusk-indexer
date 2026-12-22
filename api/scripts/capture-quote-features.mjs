@@ -31,7 +31,7 @@ function capture() {
       features.set(key, Buffer.from(account.data).readBigUInt64LE(1).toString());
   }
   features.set(STRICT_RUNTIME_FEATURE, '0');
-  return [...features].sort(([a], [b]) => a.localeCompare(b)).map(([key, slot]) => ({ address: key, slot }));
+  return [...features].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, slot]) => ({ address: key, slot }));
 }
 
 function loads(features, binary, programId) {
@@ -55,17 +55,17 @@ if (process.argv.includes('--write')) {
   console.log(`Wrote ${features.length} features (litesvm ${version}); the pinned binary loads.`);
   process.exit(0);
 }
-const same = JSON.stringify(pinned.features.map(f => [f.address, f.slot]).sort())
-  === JSON.stringify(features.map(f => [f.address, f.slot]));
+const pair = feature => `${feature.address}@${feature.slot}`;
+const pinnedPairs = new Set(pinned.features.map(pair)), capturedPairs = new Set(features.map(pair));
+const same = pinnedPairs.size === capturedPairs.size && [...capturedPairs].every(p => pinnedPairs.has(p));
 let loadError;
 try { loads(pinned.features, binary, manifest.programId); } catch (error) { loadError = error; }
 console.log(`litesvm ${version}: ${features.length} strict features; pinned ${pinned.features.length} (${pinned.source}); `
   + `match=${same}; pinned binary loads=${!loadError}`);
 if (loadError) console.error(`The pinned binary does not load under the pinned features: ${loadError.message ?? loadError}`);
 if (!same) {
-  const pinnedSet = new Set(pinned.features.map(f => f.address)), now = new Set(features.map(f => f.address));
-  console.error(`Missing from the pin: ${features.filter(f => !pinnedSet.has(f.address)).map(f => `${f.address}@${f.slot}`).join(', ') || 'none'}`);
-  console.error(`Only in the pin: ${pinned.features.filter(f => !now.has(f.address)).map(f => f.address).join(', ') || 'none'}`);
+  console.error(`Missing from the pin: ${[...capturedPairs].filter(p => !pinnedPairs.has(p)).join(', ') || 'none'}`);
+  console.error(`Only in the pin: ${[...pinnedPairs].filter(p => !capturedPairs.has(p)).join(', ') || 'none'}`);
   console.error('Run with --write on Linux or macOS to recapture.');
 }
 process.exit(same && !loadError ? 0 : 1);
