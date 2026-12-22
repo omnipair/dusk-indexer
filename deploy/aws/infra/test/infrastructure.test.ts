@@ -341,6 +341,9 @@ test('fresh fleet keepers sign only with their own wallets, each profile switche
     assert.equal(parameters[id].Default, 'shadow');
     assert.deepEqual(values.KEEPER_MODE, { Ref: id });
     assert.equal(values.DUSK_PROGRAM_ID, loadProtocolIdentity().programId);
+    // The keeper reads its lock, contracts and layouts only from its image.
+    for (const name of ['DUSK_PROTOCOL_LOCK', 'DUSK_INSTRUCTION_CONTRACT', 'DUSK_ACCOUNT_LAYOUT', 'DUSK_ACCOUNT_RESOLUTION', 'DUSK_ORDER_LAYOUT', 'KEEPER_LIQUIDATION_LOOKUP_TABLE'])
+      assert.equal(values[name], undefined, `${profile} must not set ${name}`);
     if (profile === 'sentinel') { assert.equal(values.SIGNER_KEY_ID, undefined); continue; }
     assert.equal(values.SIGNER_KEY_ID, freshKms[profile].keyArn);
     assert.equal(values.KEEPER_SIGNER_PUBLIC_KEY, freshKms[profile].publicKey);
