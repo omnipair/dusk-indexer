@@ -62,7 +62,7 @@ test('frozen deployment evidence is append-only and quote NAD columns hold u128'
   // A later capture adds only new accounts; a stored one is never rewritten.
   await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
       (cluster,program_id,idl_hash,protocol_revision,address,owner_program,account_type,wallet,market,slot,lamports,data,data_sha256)
-    VALUES ($1,$2,$3,$4,$5,$2,'BorrowPosition',NULL,$7,200,1,'\\x02',$8) ON CONFLICT DO NOTHING`, [...identity, key(306), owner, market, 'c'.repeat(64)]);
+    VALUES ($1,$2,$3,$4,$5,$2,'BorrowPosition',NULL,$6,200,1,'\\x02',$7) ON CONFLICT DO NOTHING`, [...identity, key(306), market, 'c'.repeat(64)]);
   assert.equal((await client.query(`SELECT wallet FROM dusk_ingestion.frozen_deployment_accounts WHERE address=$1`, [key(306)])).rows[0].wallet, owner);
   await client.query('SAVEPOINT mutate');
   await assert.rejects(client.query(`UPDATE dusk_ingestion.frozen_deployment_accounts SET wallet=NULL`), /immutable/);
