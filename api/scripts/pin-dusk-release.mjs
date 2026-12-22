@@ -31,6 +31,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { gunzipSync } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // The API's own dependency, so this runs with only `npm ci` in api/.
@@ -49,7 +50,27 @@ assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'Dusk che
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const save = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
-const packed = path => execFileSync('tar', ['-xOf', sdk, path]);
+// The packed SDK's files, read in-process: a `tar` subprocess reads a
+// Windows drive letter as a remote host.
+const sdkFiles = (() => {
+  const archive = gunzipSync(readFileSync(sdk)), files = new Map();
+  const text = (from, to) => archive.subarray(from, to).toString('utf8').replace(/\0.*$/s, '');
+  for (let at = 0; at + 512 <= archive.length;) {
+    const header = archive.subarray(at, at + 512);
+    if (header.every(byte => byte === 0)) break;
+    const name = [text(at + 345, at + 500), text(at, at + 100)].filter(Boolean).join('/');
+    const size = parseInt(text(at + 124, at + 136).trim() || '0', 8);
+    assert.ok(Number.isSafeInteger(size) && size >= 0, 'Invalid SDK archive entry');
+    if (['0', '\0', ''].includes(text(at + 156, at + 157) || '')) files.set(name, archive.subarray(at + 512, at + 512 + size));
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
+  return files;
+})();
+const packed = path => {
+  const bytes = sdkFiles.get(path);
+  assert.ok(bytes, `SDK archive has no ${path}`);
+  return bytes;
+};
 
 // The SDK carries the same interfaces as the bundle.
 const pkg = JSON.parse(packed('package/package.json').toString());

@@ -62,6 +62,9 @@ Then run the checks in step 4.
 
 When both programs **and** both IDL accounts are finalized:
 
+If `@omnipair/dusk-sdk@4.0.0` is published, use the registry tarball itself as `SDK_TGZ`
+(`npm pack @omnipair/dusk-sdk@4.0.0` downloads it): promote compares its npm integrity.
+
 ```sh
 DUSK_RPC_URL=<mainnet rpc> node api/scripts/pin-dusk-release.mjs promote /tmp/dusk-$SHA /tmp/bundle-$SHA $SDK_TGZ mainnet-2026-12-22
 ```

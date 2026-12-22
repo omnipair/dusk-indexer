@@ -1,14 +1,14 @@
 {
   "$schema": "./protocol/schemas/protocol-lock.schema.json",
   "schemaVersion": 1,
-  "revision": "mainnet-2026-11-19",
-  "status": "deployed",
-  "generatedAt": "2026-11-19T09:06:53.524Z",
+  "revision": "mainnet-2026-12-22",
+  "status": "candidate",
+  "generatedAt": "2026-12-22T15:39:33.122Z",
   "source": {
     "repository": "https://github.com/omnipair/dusk",
-    "branch": "main",
-    "gitCommit": "aa196e3423fd5f46b00630a4f161d91f95ef7b3d",
-    "note": "Finalized executable payloads, zero padding, both IDLs and deployer authorities match the exact tested production bundle. Historical revisions retain their own identity."
+    "branch": "HEAD",
+    "gitCommit": "e8374426a8abee27fbe6132f37053e64484444a5",
+    "note": "Not deployed. Both program IDs were empty at finalized slot 484652837, recorded as the lower bound of each deploySlot. Production refuses this pin until promote replaces it."
   },
   "cluster": {
     "name": "mainnet-beta",
@@ -17,46 +17,47 @@
   "programs": [
     {
       "name": "dusk",
-      "programId": "DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj",
+      "programId": "Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr",
       "binary": {
         "path": "on-chain (mainnet-beta)",
-        "sha256": "bf2153cbee2c5ada9dd943d57c6fe9d23b5c696f94b4a3cb1a984c7117b48733"
+        "sha256": "713f60df10c1727d3670cb1b76b50327f9506a1c1d7aa04a1ded3b26cbf7ef5e"
+      },
+      "deployment": {
+        "programData": "6fwEP1YRt1S14f8zuG7aMzjQmUthhR2H7KVEY7xGT2pM",
+        "deploySlot": 484652837,
+        "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
+        "allocatedBinaryBytes": 4205704
       },
       "idl": {
         "path": "protocol/idl/dusk.json",
-        "sha256": "bea931d63bbccb7d5b985f02dce293d4910cdef0d14b668a55eec7999ffc1485",
-        "canonicalSha256": "feaeb5ddbdec18a7b1c103fdc2e09730114c57f7c4948e5f6ce2ef50368e18a0"
-      },
-      "deployment": {
-        "programData": "58HpCNM5jydkig5bhy8BR77DJn2E3KcuD9hruj13mUqz",
-        "deploySlot": 471276209,
-        "upgradeAuthority": "EdYBBhu2PU84eNt6r8zPWkaxrxbXVAzVvAz3tR3XveRq",
-        "allocatedBinaryBytes": 4058688
+        "sha256": "33e2ed141352b5b9a8e20269922cd2fe6d69955728db472ae59833db5eba3328",
+        "canonicalSha256": "cf5d1d9b2e3cafa1f30b7e91e31d1828cbe4aaf537cd4accc4ddde2a97401ffd"
       }
     },
     {
       "name": "leverage_delegate",
-      "programId": "DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ",
+      "programId": "DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim",
       "binary": {
         "path": "on-chain (mainnet-beta)",
-        "sha256": "571e040b3feb9580a89278a2025da21bfa62e62f7fc3a441dd7a6fb499141f68"
+        "sha256": "89bbe1e467e02dca6443ab68e2bc88725dc840c181a936166cef52d5e0e8ed62"
+      },
+      "deployment": {
+        "programData": "ALiy5hRkS46cfoDjjBAkQcBiEyZY1kED26ugPzWV2AcZ",
+        "deploySlot": 484652837,
+        "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
+        "allocatedBinaryBytes": 1309384
       },
       "idl": {
         "path": "protocol/idl/leverage_delegate.json",
-        "sha256": "71646c872d8b66759bed9f45c728263a9d864d0d271fcf47ea49e3b1edcc2e2a",
-        "canonicalSha256": "ba266f08038ed0b62aa2a64ef01f0d1fdd8e4b0fab099a2dd7581dfb411dda7c"
-      },
-      "deployment": {
-        "programData": "4VHNxPfE4w6hUj2RT1jPhP6FzRjno7V1ZDn52hH1vvqT",
-        "deploySlot": 471275760,
-        "upgradeAuthority": "EdYBBhu2PU84eNt6r8zPWkaxrxbXVAzVvAz3tR3XveRq",
-        "allocatedBinaryBytes": 1289240
+        "sha256": "85c8cda7b2743c14dc887b5182165462046e95a7036d0ae9beb5654b8661ebcd",
+        "canonicalSha256": "9ec5bc1b711d19f33663b69c77c6ec6be5e1ed4ad54834fb303672bc044f9b03"
       }
     }
   ],
   "sdk": {
     "package": "@omnipair/dusk-sdk",
-    "version": "3.0.1",
-    "sha256": "70eca34c89a1e80f64c3907e5f92c3196c3dfba01a38d8e75465a7c529b63ef6"
+    "version": "4.0.0",
+    "sha256": "b2e82114bfa318d8db433745cdafb48365bd86623bd86ed47d93671ca5315536",
+    "published": false
   }
 }

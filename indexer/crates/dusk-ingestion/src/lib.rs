@@ -19,12 +19,12 @@ pub const DUSK_IDL_RAW_SHA256: &str =
     "33e2ed141352b5b9a8e20269922cd2fe6d69955728db472ae59833db5eba3328";
 pub const LEVERAGE_DELEGATE_PROGRAM_ID: &str = "DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim";
 pub const LEVERAGE_DELEGATE_IDL_RAW_SHA256: &str =
-    "06724875ab0399051e54f1ad213f495c7c1e8a927364624b9b52b22e3a043c57";
+    "85c8cda7b2743c14dc887b5182165462046e95a7036d0ae9beb5654b8661ebcd";
 
 pub const DUSK_IDL_SHA256: &str =
     "cf5d1d9b2e3cafa1f30b7e91e31d1828cbe4aaf537cd4accc4ddde2a97401ffd";
 pub const LEVERAGE_DELEGATE_IDL_SHA256: &str =
-    "c8f6ac5fc166e931c95aa1e46f5b3de1a75f7666fac8846c8cc93d34dc406d3c";
+    "9ec5bc1b711d19f33663b69c77c6ec6be5e1ed4ad54834fb303672bc044f9b03";
 
 const DUSK_IDL: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),

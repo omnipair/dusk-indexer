@@ -1,6 +1,6 @@
 # Native leverage-capacity runtime
 
-`dusk.so` contains the exact 4,058,688-byte on-chain ProgramData payload for Dusk commit `aa196e3423fd5f46b00630a4f161d91f95ef7b3d`: the tested 3,824,008-byte production ELF followed by zero allocation padding. Dusk finalized at slot 471276209; the delegate finalized at 471275760, so the complete revision starts at 471276210. The old layout-17 runtime remains immutable under its original archive.
+`dusk.so` is the 4,205,704-byte release binary of Dusk commit `e8374426a8abee27fbe6132f37053e64484444a5` (release-build run 51091065633), built for the new program ID `Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr`. The pin is a **candidate**: `api/scripts/pin-dusk-release.mjs promote` replaces it with the finalized on-chain ProgramData payload (release bytes plus any zero allocation padding) once the program is deployed. The frozen layout-19 runtime remains under `archive/mainnet-2026-11-19/`.
 
 The manifest pins both hashes; `compatible-deployment.json` pins the complete on-chain allocation. Future compatible upgrades must update these artifacts together. A mismatched runtime refuses quotes.
 

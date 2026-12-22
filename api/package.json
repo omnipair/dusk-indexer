@@ -37,7 +37,8 @@
     "test:prices-integration": "npm run build && node --test dist/tests/duskPrices.integration.js",
     "test:market-activity-integration": "npm run build && node --test dist/tests/duskMarketActivity.integration.js",
     "test:portfolio-integration": "npm run build && node --test dist/tests/duskPortfolioSnapshots.integration.js",
-    "test:deployment-integration": "npm run build && node --test dist/tests/duskDeploymentInterval.integration.js"
+    "test:deployment-integration": "npm run build && node --test dist/tests/duskDeploymentInterval.integration.js",
+    "snapshot:frozen-deployment": "npm run build && node dist/scripts/duskFrozenDeploymentSnapshot.js"
   },
   "keywords": [
     "typescript",
@@ -53,7 +54,7 @@
     "@metaplex-foundation/umi": "^1.4.1",
     "@metaplex-foundation/umi-bundle-defaults": "^1.4.1",
     "@metaplex-foundation/umi-web3js-adapters": "^1.4.1",
-    "@omnipair/dusk-sdk": "3.0.1",
+    "@omnipair/dusk-sdk": "file:vendor/dusk-sdk-4.0.0-e8374426.tgz",
     "@omnipair/dusk-sdk-layout17": "npm:@omnipair/dusk-sdk@2.27.0",
     "@omnipair/program-interface": "^0.10.0",
     "@solana/kit": "8.5.0",
