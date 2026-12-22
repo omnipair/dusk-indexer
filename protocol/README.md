@@ -4,7 +4,8 @@ The active revision is `mainnet-2026-12-22`: a **fresh deployment** under new pr
 
 - Dusk: `Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr`; delegate: `DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim`.
 - Deployer, initial upgrade and IDL authority: `CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3`.
-- `protocol.lock.json` says `"status": "candidate"` until `api/scripts/pin-dusk-release.mjs promote` reads both deployed programs and IDL accounts at finalized commitment and rewrites it as `deployed` with the real deploy slots. A candidate deploy slot is only a lower bound (both IDs were empty at that finalized slot). The daemon, the API in production, the fresh fleet's CDK services stacks and the API release tooling all refuse a candidate.
+- **Deployed** from Dusk commit `4956e99c7f40d6d69bf63f7387b2d9098f95b962` (release-build run 51158886245), SBPF v3: Dusk at slot 484738105, delegate at slot 484738645. `api/scripts/pin-dusk-release.mjs promote` verified both finalized ProgramData payloads, both IDL accounts and the upgrade authority against the release bundle. The SDK is the published `@omnipair/dusk-sdk@4.0.0`, vendored byte for byte.
+- A lock that says `"status": "candidate"` is refused by the daemon, the API in production, the fresh fleet's CDK services stacks and the API release tooling; `promote` is what makes it `deployed`.
 - Prices are `u128` at 1e18 (`*_e18`). Projections and API responses keep each `*_nad` price as the 1e18 value floored to 1e9 and add the exact value beside it.
 
 See [the launch-day checklist](../docs/mainnet-fresh-deployment-2026-12-22.md) and [the API changes](../docs/dusk-api-layout25-changes.md).

@@ -8,7 +8,8 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 export const activeProtocolRoot = resolve(__dirname, '../../../protocol');
 
@@ -50,6 +51,28 @@ export function quoteRuntimeMismatch(root = activeProtocolRoot): string | null {
     + 'pin the release dusk.so and recapture these SBF banks';
 }
 
+/** Why a captured SBF bank cannot run under `root`'s pinned runtime, or null.
+ * A bank captured on another revision, program or binary holds that
+ * deployment's accounts: replaying it under the pinned runtime proves
+ * nothing, so its tests wait for a bank captured from the pinned deployment. */
+export function bankMismatch(fixture: string, root = activeProtocolRoot): string | null {
+  const bank = JSON.parse(gunzipSync(readFileSync(fixture)).toString()) as {
+    deployment?: { programId?: string; programBinarySha256?: string }; capture?: { protocolRevision?: string }; protocolRevision?: string;
+  };
+  const lock = JSON.parse(readFileSync(resolve(root, 'protocol.lock.json'), 'utf8')) as {
+    revision: string; programs: { name: string; programId: string; binary: { sha256: string } }[];
+  };
+  const dusk = lock.programs.find(program => program.name === 'dusk');
+  const revision = bank.capture?.protocolRevision ?? bank.protocolRevision;
+  const name = basename(fixture);
+  if (revision && revision !== lock.revision) return `bank ${name} was captured under ${revision}, not ${lock.revision}; recapture it from a market of the pinned deployment`;
+  if (bank.deployment?.programId && bank.deployment.programId !== dusk?.programId)
+    return `bank ${name} was captured on program ${bank.deployment.programId}, not ${dusk?.programId}; recapture it from a market of the pinned deployment`;
+  if (bank.deployment?.programBinarySha256 && bank.deployment.programBinarySha256 !== dusk?.binary.sha256)
+    return `bank ${name} was captured on binary ${short(bank.deployment.programBinarySha256)}, not ${short(dusk?.binary.sha256)}; recapture it`;
+  return null;
+}
+
 /** LiteSVM's published native targets, as `${process.platform}-${process.arch}`. */
 function liteSvmPlatforms(): Set<string> | null {
   try {
@@ -63,9 +86,10 @@ function liteSvmPlatforms(): Set<string> | null {
   } catch { return null; }
 }
 
-/** The skip reason for an SBF test file bound to `root`'s lock, or false. */
-export function sbfSkip(root = activeProtocolRoot): string | false {
-  const mismatch = quoteRuntimeMismatch(root);
+/** The skip reason for an SBF test file bound to `root`'s lock (and, when
+ * given, replaying the captured bank `fixture`), or false. */
+export function sbfSkip(root = activeProtocolRoot, fixture?: string): string | false {
+  const mismatch = quoteRuntimeMismatch(root) ?? (fixture ? bankMismatch(fixture, root) : null);
   if (mismatch) return `SBF test skipped: ${mismatch}`;
   const platforms = liteSvmPlatforms(), platform = `${process.platform}-${process.arch}`;
   if (platforms && !platforms.has(platform))

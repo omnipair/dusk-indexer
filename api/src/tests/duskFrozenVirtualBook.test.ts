@@ -16,7 +16,7 @@ import { quoteRuntimeBytes, FrozenLeverageBank } from '../services/duskLeverageM
 import type { DuskDeploymentEnvelope } from '../services/duskDeploymentService';
 import type { VirtualBookSelection } from '../services/duskVirtualBook';
 // These tests execute the active lock's vendored runtime against captured banks.
-const skip = sbfSkip();
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/virtual-book-layout19-bank.json.gz'));
 const { quoteFrozenVirtualBook } =
   unlessSkipped(skip, (): typeof FrozenBookEngine => require('../services/duskFrozenVirtualBookEngine'));
 const { createFrozenProgramRuntime } =

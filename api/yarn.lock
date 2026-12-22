@@ -219,10 +219,10 @@
     "@solana/spl-token" "^0.4.0"
     "@solana/web3.js" "^1.95.0"
 
-"@omnipair/dusk-sdk@file:vendor/dusk-sdk-4.0.0-e8374426.tgz":
+"@omnipair/dusk-sdk@file:vendor/dusk-sdk-4.0.0.tgz":
   version "4.0.0"
-  resolved "file:vendor/dusk-sdk-4.0.0-e8374426.tgz"
-  integrity sha512-cUISZD9RPU2xJjP+Kx0kouNEPQqNBVaIR63hY0ET0GWwe7Nl4VNmOQNtxgbF9HhNCsoqKvdViEk2q12SEd6jXg==
+  resolved "file:vendor/dusk-sdk-4.0.0.tgz"
+  integrity sha512-6EWpiQ91wbZ/XP4a532BM+JlzLBqz3airofUVkfv87cXTINEL8BR/PQRqyS6Qru7wUX2o6Jena5Ysknsf80Pmw==
   dependencies:
     "@coral-xyz/anchor" ">=0.30.0"
     "@solana/spl-token" "^0.4.0"
