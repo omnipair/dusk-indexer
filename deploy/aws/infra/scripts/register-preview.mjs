@@ -48,7 +48,6 @@ export async function registerPreviews(args) {
   const before = readFileSync(configPath, 'utf8');
   const config = JSON.parse(before);
   const existing = browserOriginsFor(config);
-  if (!Array.isArray(existing) || !existing.length) throw new Error('Invalid existing browser origins');
   existing.forEach(exactOrigin);
   const verified = [];
   for (const origin of origins) {
