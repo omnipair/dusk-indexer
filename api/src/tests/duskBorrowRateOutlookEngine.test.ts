@@ -11,7 +11,7 @@ import { runFrozenRateOutlookProcess } from '../services/duskFrozenVirtualBookWo
 import { duskRawIdl } from '../services/duskMarketSimulation';
 import type { FrozenLeverageBank } from '../services/duskLeverageMaximumInput';
 // These tests execute the active lock's vendored runtime against captured banks.
-const skip = sbfSkip();
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/recenter-mainnet-omfg-bank.json.gz'));
 const { quoteBorrowRateOutlook } =
   unlessSkipped(skip, (): typeof RateOutlookEngine => require('../services/duskBorrowRateOutlookEngine'));
 

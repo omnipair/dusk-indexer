@@ -14,7 +14,7 @@ import { BN, BorshInstructionCoder } from '@coral-xyz/anchor';
 import { convertIdlToCamelCase } from '@coral-xyz/anchor/dist/cjs/idl';
 import { VersionedTransaction } from '@solana/web3.js';
 // These tests execute the active lock's vendored runtime against captured banks.
-const skip = sbfSkip();
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/leverage-mainnet-layout19-usdv.json.gz'));
 const { NativeLeverageBalanceRejection,NativeLeverageRejection,NativeLeverageInputRejection,
   quoteFrozenLeverageEntry,searchFrozenLeverageMaximum,searchFrozenLeverageSize } =
   unlessSkipped(skip, (): typeof LeverageEngine => require('../services/duskLeverageMaximumEngine'));

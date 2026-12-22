@@ -9,7 +9,7 @@ import { runFrozenRecenterProcess } from '../services/duskFrozenVirtualBookWorke
 import type { FrozenLeverageBank } from '../services/duskLeverageMaximumInput';
 import type { RecenterFundingSelection } from '../services/duskRecenterFundingEngine';
 // These tests execute the active lock's vendored runtime against captured banks.
-const skip = sbfSkip();
+const skip = sbfSkip(undefined, resolve(__dirname, '../../src/tests/fixtures/recenter-mainnet-omfg-bank.json.gz'));
 const { quoteRecenterFunding } =
   unlessSkipped(skip, (): typeof RecenterFundingEngine => require('../services/duskRecenterFundingEngine'));
 
