@@ -122,6 +122,13 @@ async fn main() -> Result<()> {
     IdentityConfig::from_environment().map_err(|error| {
         anyhow!("task protocol identity differs from the vendored lock: {error}")
     })?;
+    // The entrypoint runs only these checks before it migrates the task's
+    // database, so an image that would refuse the task never changes its
+    // schema.
+    if std::env::args().any(|arg| arg == "--preflight") {
+        log::info!("protocol preflight passed");
+        return Ok(());
+    }
     let decoder = Arc::new(
         PinnedIdlDecoder::new(config.cluster.clone())
             .map_err(|error| anyhow!(error.to_string()))?,

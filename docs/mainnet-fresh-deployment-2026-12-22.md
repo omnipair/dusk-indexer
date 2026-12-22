@@ -65,6 +65,9 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
 GRANT CONNECT, TEMPORARY, CREATE ON DATABASE dusk_mainnet_v2 TO dusk_app;
 GRANT CREATE ON SCHEMA public TO dusk_app;
 CREATE SCHEMA dusk_ingestion AUTHORIZATION dusk_app;
+-- Both fleets share max_connections=100 (the original uses about 60): cap the
+-- fresh fleet so the original always keeps headroom.
+ALTER DATABASE dusk_mainnet_v2 CONNECTION LIMIT 30;
 SQL
 ```
 
@@ -102,7 +105,7 @@ cp $SDK_TGZ api/vendor/dusk-sdk-4.0.0-${SHA:0:8}.tgz   # point api/package.json 
 | L2 | Merge #140 (admin merge; local checks already passed) | **[owner]** | L1 | 1 |
 | L3 | `Dusk native integration` on main, then `Publish reviewed AWS images` | automatic | L2 | 25 |
 | L4 | Read the api, grpc and indexer digests from the publish run summary | indexer session | L3 | 1 |
-| L5 | Create the V2 services stacks (below), review, execute | **[owner]** | L4 | 12 |
+| L5 | Diff, then create the V2 indexer stack, then the V2 services stack (below) | **[owner]** | L4, certificate `ISSUED` | 12 |
 | L6 | Indexer applies migrations 018–066 to `dusk_mainnet_v2`, replays from the deploy slot | automatic | L5 | 3 |
 | L7 | Point the two hostnames at the V2 load balancer (`OriginHostname` output) | **[owner]** DNS | L5 | 2 + TTL |
 | L8 | Verify (below) | indexer session | L6, L7 | 5 |
@@ -111,18 +114,27 @@ About 50 minutes from T0, dominated by main CI and the image build (L3): the
 images carry the promoted pin, so they can only be built after L1.
 
 ```sh
-# L5 (creates new stacks; DuskRegistry gains the SSM export entries for the new
-# Oregon consumer, which is additive). Use --no-execute to review first.
+# L5. Always --exclusively with exactly these stacks: never let cdk select
+# DuskDatabase (it re-resolves its host's latest-AMI parameter, which can
+# replace the shared database host). The diff must show only DuskRegistry's two
+# new export entries and the two new V2 stacks.
 cd deploy/aws/infra
-npx cdk deploy --profile dusk-mainnet -c services=true DuskIndexerOregonV2 DuskServicesSingaporeV2 \
+npx cdk diff --profile dusk-mainnet -c services=true DuskRegistry DuskIndexerOregonV2 DuskServicesSingaporeV2
+# L5a: indexer first; check its deployment registration and heartbeat in its logs.
+npx cdk deploy --profile dusk-mainnet --exclusively -c services=true DuskRegistry DuskIndexerOregonV2 \
   --parameters 'DuskIndexerOregonV2:indexerImageDigest=sha256:<indexer>' \
-  --parameters 'DuskIndexerOregonV2:indexerCommit=<dusk-indexer main sha>' \
+  --parameters 'DuskIndexerOregonV2:indexerCommit=<dusk-indexer main sha>'
+# L5b: then the services.
+npx cdk deploy --profile dusk-mainnet --exclusively -c services=true DuskServicesSingaporeV2 \
   --parameters 'DuskServicesSingaporeV2:apiImageDigest=sha256:<api>' \
   --parameters 'DuskServicesSingaporeV2:grpcImageDigest=sha256:<grpc>' \
   --parameters 'DuskServicesSingaporeV2:indexerCommit=<dusk-indexer main sha>'
 ```
 
-Without `allowCandidateProtocol` this synthesis itself proves the pin is `deployed`.
+Without `allowCandidateProtocol` this synthesis itself proves the pin is
+`deployed`. Each image also checks its pin against the task identity before the
+indexer migrates anything, so a digest given to the wrong stack never touches
+that stack's database.
 
 ## Verify (L8)
 
@@ -140,18 +152,21 @@ Without `allowCandidateProtocol` this synthesis itself proves the pin is `deploy
 ## Roll back
 
 The fresh fleet is additive. Remove its DNS records, then set the V2 services'
-desired count to 0 or delete the V2 services stacks. Secrets, log groups and
+desired count to 0, or turn off termination protection and delete the V2
+services stacks. Secrets, log groups and
 the `dusk_mainnet_v2` database are retained. The original fleet is never touched.
 
 ## Known gaps (follow-ups)
 
 - V2 has no CloudWatch alert wiring and no automatic API release yet; release
-  V2 images with `cdk deploy` of the V2 stacks.
+  V2 images with `cdk deploy --exclusively` of the V2 stacks, as in L5.
 - The nightly logical backup covers `dusk_mainnet` and the keeper database only;
   `dusk_mainnet_v2` is covered by the volume's AWS Backup snapshot.
 - Vercel preview origins for V2 need their own webhook registration.
-- Two API fleets share one Postgres (`max_connections=100`); #139 caps
-  connections per task.
+- Two API fleets share one Postgres (`max_connections=100`): #139 caps
+  connections per task, and `dusk_mainnet_v2` is limited to 30 connections.
+- Both fleets use the same RPC, Jupiter and Birdeye keys, so they share those
+  providers' rate limits (check the Helius plan's concurrent-stream limit).
 - Keepers for the new program join the V2 fleet with their own release; the
   original keepers stay on the frozen program and must not share signing
   wallets with new ones while both run.

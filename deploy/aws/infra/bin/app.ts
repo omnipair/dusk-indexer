@@ -62,9 +62,10 @@ if (app.node.tryGetContext('services') === true || app.node.tryGetContext('servi
       specs: freshServices, parity, config, primary: true, protocol, fleet: settings });
     const freshIndexer = new ServicesStack(app, 'DuskIndexerOregonV2', { ...common, env: westEnv, network: west, registry, runtimeSecrets: freshWestSecrets,
       specs: indexerServices, parity, config, primary: false, protocol, fleet: settings });
-    freshFleet.addStackDependency(database);
+    // No dependency on DuskDatabase: it already serves the original fleet, and
+    // a deploy that selected it would re-resolve its host's latest-AMI
+    // parameter, which can replace the shared database host.
     freshFleet.addStackDependency(peering);
-    freshIndexer.addStackDependency(database);
     freshIndexer.addStackDependency(routes);
   }
 }

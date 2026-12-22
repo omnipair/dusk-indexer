@@ -6,6 +6,9 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ -d /app/migrations ]]; then
   migration_dir=/app/migrations
   manifest=/app/dusk-migrations.txt
+  # In the image, refuse before touching the database: an image whose pin is a
+  # candidate or names another identity than the task's must not migrate it.
+  dusk-indexer-daemon --preflight
 else
   migration_dir="$script_dir/../database/migrations"
   manifest="$script_dir/../database/dusk-migrations.txt"
