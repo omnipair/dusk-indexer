@@ -37,9 +37,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // fleet that shares this PostgreSQL server.
     let max_connections = match std::env::var("DUSK_DB_POOL_MAX") {
         Ok(raw) if !raw.is_empty() => match raw.parse::<u32>() {
-            // One session is the listener's for the life of the process.
-            Ok(value) if (2..=50).contains(&value) => value,
-            _ => return Err("DUSK_DB_POOL_MAX must be an integer from 2 to 50".into()),
+            // Two sessions belong to the listeners (swaps, and the Dusk stream
+            // when DUSK_API_URL is set) for the life of the process.
+            Ok(value) if (4..=50).contains(&value) => value,
+            _ => return Err("DUSK_DB_POOL_MAX must be an integer from 4 to 50".into()),
         },
         _ => 10,
     };
