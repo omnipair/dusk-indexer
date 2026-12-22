@@ -104,6 +104,9 @@ assert.equal(old.cluster.name, 'mainnet-beta');
 const oldIds = Object.fromEntries(old.programs.map(row => [row.name, row.programId]));
 const programs = [];
 let payload, boundSlot, blockTime;
+// The current on-chain ProgramData slot per program (promote only): the
+// compatible deployment records it, while the lock keeps the deploy slot.
+const programDataSlots = new Map();
 if (mode === 'candidate') {
   // Lower bound: both programs are absent at this finalized slot, so neither
   // can have been deployed at or before it.
@@ -155,6 +158,7 @@ if (mode === 'candidate') {
     // ExtendProgram also moves the ProgramData slot without changing the code:
     // the history starts after the deployment transaction itself.
     assert.ok(deploys[0].slot <= Number(checked.deploymentSlot), `${name}: deployment transaction follows its ProgramData slot`);
+    programDataSlots.set(name, Number(checked.deploymentSlot));
     programs.push(programRow(name, row, sha(allocated), {
       deploySlot: deploys[0].slot, upgradeAuthority: authority, allocatedBinaryBytes: allocated.length,
     }));
@@ -218,7 +222,7 @@ const lock = {
 save(resolve(protocol, 'protocol.lock.json'), lock);
 const dusk = rows.find(row => row.name === 'dusk'), delegate = rows.find(row => row.name === 'leverage_delegate');
 const compatible = row => ({ programId: row.programId, idlCanonicalSha256: row.idl.canonicalSha256, sourceCommit: commit,
-  deploySlot: row.deployment.deploySlot, binarySha256: row.binary.sha256, allocatedBinaryBytes: row.deployment.allocatedBinaryBytes });
+  deploySlot: programDataSlots.get(row.name) ?? row.deployment.deploySlot, binarySha256: row.binary.sha256, allocatedBinaryBytes: row.deployment.allocatedBinaryBytes });
 save(resolve(protocol, 'compatible-deployment.json'), { eventRevision: revision, ...compatible(dusk), leverageDelegate: compatible(delegate) });
 const refs = json(resolve(protocol, 'mainnet-price-references.json'));
 save(resolve(protocol, 'mainnet-price-references.json'), { ...refs, programId: dusk.programId, idlSha256: dusk.idl.canonicalSha256,
