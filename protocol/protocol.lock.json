@@ -2,13 +2,13 @@
   "$schema": "./protocol/schemas/protocol-lock.schema.json",
   "schemaVersion": 1,
   "revision": "mainnet-2026-12-22",
-  "status": "candidate",
-  "generatedAt": "2026-12-22T20:45:58.334Z",
+  "status": "deployed",
+  "generatedAt": "2026-12-22T20:58:33.092Z",
   "source": {
     "repository": "https://github.com/omnipair/dusk",
-    "branch": "HEAD",
+    "branch": "main",
     "gitCommit": "4956e99c7f40d6d69bf63f7387b2d9098f95b962",
-    "note": "Not deployed. Both program IDs were empty at finalized slot 484737526, recorded as the lower bound of each deploySlot. Production refuses this pin until promote replaces it."
+    "note": "Finalized ProgramData payloads, both on-chain IDLs and the upgrade authority match the release bundle. Historical revisions retain their own identity."
   },
   "cluster": {
     "name": "mainnet-beta",
@@ -24,7 +24,7 @@
       },
       "deployment": {
         "programData": "6fwEP1YRt1S14f8zuG7aMzjQmUthhR2H7KVEY7xGT2pM",
-        "deploySlot": 484737526,
+        "deploySlot": 484738105,
         "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
         "allocatedBinaryBytes": 3945744
       },
@@ -43,7 +43,7 @@
       },
       "deployment": {
         "programData": "ALiy5hRkS46cfoDjjBAkQcBiEyZY1kED26ugPzWV2AcZ",
-        "deploySlot": 484737526,
+        "deploySlot": 484738645,
         "upgradeAuthority": "CXuYCbo2g8W2X4bcwmq687u2euqGAzVAQXMdg9YS3Zw3",
         "allocatedBinaryBytes": 1211784
       },
@@ -57,7 +57,7 @@
   "sdk": {
     "package": "@omnipair/dusk-sdk",
     "version": "4.0.0",
-    "sha256": "b2e82114bfa318d8db433745cdafb48365bd86623bd86ed47d93671ca5315536",
-    "published": false
+    "sha256": "04ae7f45c0f46b35097b510badfe043d7418d83d2e2d60c882ad2efb87d90e60",
+    "published": true
   }
 }
