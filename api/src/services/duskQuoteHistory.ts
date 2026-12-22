@@ -255,6 +255,13 @@ type QuoteHistory = Awaited<ReturnType<typeof readQuoteHistory>>;
 const historyCache = new QuoteCache<QuoteHistory>(32,15_000);
 const revisions = new QuoteCache<string>(128,15_000);
 export function clearQuoteHistoryCache() { revisions.clear(); historyCache.clear(); verifiedSources.clear(); }
+// A refused request (400, or 429 while analytics are busy) says nothing about
+// the cached history; clearing on it would empty the cache exactly under load.
+export function quoteHistoryFailureClearsCache(error: unknown): boolean {
+  const status = Number((error as { status?: unknown; statusCode?: unknown } | null)?.status
+    ?? (error as { statusCode?: unknown } | null)?.statusCode);
+  return !(Number.isInteger(status) && status >= 400 && status < 500);
+}
 
 export interface QuoteHistoryRefresh { afterRevision: string; afterUntil: string }
 export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHistoryQuery,refresh?: QuoteHistoryRefresh,useCache=false) {

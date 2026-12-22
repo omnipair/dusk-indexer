@@ -4,7 +4,9 @@ import { timedClientQuery } from '../utils/dbQuery';
 
 // Reserve pool space for listeners, status and ordinary API traffic. A slow
 // history read must not queue an unlimited number of database transactions.
-const maxConcurrent = 8;
+// At most half the pool (8 with the default 20), so a smaller pool set with
+// DUSK_DB_POOL_MAX still leaves room for everything else.
+const maxConcurrent = Math.max(1, Math.min(8, Math.floor((pool.options.max ?? 20) / 2)));
 let active = 0;
 
 export async function analyticsRead<T>(read: (client: PoolClient) => Promise<T>): Promise<T> {

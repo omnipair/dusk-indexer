@@ -32,3 +32,22 @@ test('matching windows share a pool checkout but failures, other markets and dep
   await assert.rejects(listYieldRates(options),/test checkout failed/);
   assert.equal(connect.mock.callCount(),5);
 });
+
+test('a task may lower its pool size, never raise it past 50 or to garbage', async () => {
+  const { poolSize } = await import('../config/database');
+  assert.equal(poolSize('DUSK_DB_POOL_MAX', 20, {} as NodeJS.ProcessEnv), 20);
+  assert.equal(poolSize('DUSK_DB_POOL_MAX', 20, { DUSK_DB_POOL_MAX: '6' } as NodeJS.ProcessEnv), 6);
+  assert.equal(poolSize('DUSK_DB_POOL_MAX', 20, { DUSK_DB_POOL_MAX: '' } as NodeJS.ProcessEnv), 20);
+  for (const value of ['51', '-1', '4.5', 'ten', '100'])
+    assert.throws(() => poolSize('DUSK_DB_POOL_MAX', 20, { DUSK_DB_POOL_MAX: value } as NodeJS.ProcessEnv), /from 0 to 50/);
+});
+
+test('only an unexpected quote-history failure clears its cache', async () => {
+  const { quoteHistoryFailureClearsCache } = await import('../services/duskQuoteHistory');
+  assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('busy'), { status: 429 })), false);
+  assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('bad side'), { status: 400 })), false);
+  assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('bad'), { statusCode: 404 })), false);
+  assert.equal(quoteHistoryFailureClearsCache(new Error('connection reset')), true);
+  assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('db'), { status: 503 })), true);
+  assert.equal(quoteHistoryFailureClearsCache(undefined), true);
+});
