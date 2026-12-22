@@ -70,18 +70,19 @@ function shareSupply(market: Record<string,unknown>): bigint {
   if (base !== unsigned(nativeFields(sideOf(market,'quote').shares).srlp_supply,U64)) throw new Error('Inconsistent srLP share ledgers');
   return base;
 }
-/** PreviewMarket accrues the market in memory and returns it, but its market
- * account is read-only: the simulated account keeps the stored borrow index.
- * Reserves and the share ledger must match the preview exactly; the preview's
- * index may only be ahead of the stored one (accrual never moves it back). */
+/** PreviewMarket updates the market in memory (interest, AMM time state) and
+ * returns that, but its market account is read-only: the simulated account is
+ * the stored state of the same bank, not the updated one, so reserves, shares
+ * and the borrow index may all differ from the preview. Both come from one
+ * simulation. What still holds: the stored share ledgers agree, and accrual
+ * never moves the borrow index back. Debt is valued at the preview's index. */
 export function assertPortfolioPreviewState(market: Record<string,unknown>,preview: Record<string,unknown>): void {
   shareSupply(market);
   for (const side of ['base','quote'] as const) {
-    const raw = sideOf(market,side),observed = nativeFields(preview[side]),reserves = nativeFields(raw.reserves);
-    for (const name of ['live_reserve','cash_reserve'] as const)
-      if (unsigned(reserves[name],name === 'live_reserve' ? U128 : U64) !== unsigned(observed[name],name === 'live_reserve' ? U128 : U64)) throw new Error('Simulated portfolio reserves differ from the preview');
-    if (unsigned(nativeFields(raw.shares).srlp_supply,U64) !== unsigned(observed.srlp_supply,U64) || previewIndex(preview,side) < indexOf(market,side))
-      throw new Error('Simulated portfolio shares/index differ from the preview');
+    const observed = nativeFields(preview[side]);
+    unsigned(observed.live_reserve,U128); unsigned(observed.cash_reserve,U64); unsigned(observed.srlp_supply,U64);
+    if (previewIndex(preview,side) < indexOf(market,side))
+      throw new Error('Simulated portfolio borrow index is behind the stored market');
   }
 }
 /** The borrow index the preview accrued to its slot: what debt is worth now. */
