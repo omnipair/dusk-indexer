@@ -104,7 +104,8 @@ async function fixture(oracle?: boolean) {
     healthBps: new BN(7700),
     maxCfBps: 6000,
     liquidationCfBps: 7000,
-    liquidationReferencePriceNad: new BN(1_000_000_000),
+    // Layout 25 stores the price at 1e18; the sub-NAD remainder floors away at NAD.
+    liquidationReferencePriceE18: new BN('1000000000123456789'),
     liquidationHealthBps: new BN(9100),
     isLiquidatable: liquidatable,
     maxRepayAmount: new BN(liquidatable ? 91 : 0),
@@ -171,7 +172,8 @@ test('a borrow valuation reads accrued debt, liquidation terms and distress from
   assert.equal(valuation.unixTimestamp, '1790000000');
   assert.deepEqual(valuation.quote, {
     fixedDebt: '91', collateralAmount: '500', collateralValueNad: '700', healthBps: '7700', maxCfBps: 6000,
-    liquidationCfBps: 7000, liquidationReferencePriceNad: '1000000000', liquidationHealthBps: '9100',
+    liquidationCfBps: 7000, liquidationReferencePriceNad: '1000000000', liquidationReferencePriceE18: '1000000000123456789',
+    liquidationHealthBps: '9100',
     isLiquidatable: true, maxRepayAmount: '91',
     liquidationHealth: { collateralValue: '700', debt: '91', maintenanceBps: 700 },
     liquidationRates: { buyerDiscountBps: 500, emergencyRewardBps: 30 },

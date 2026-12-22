@@ -1,0 +1,225 @@
+/**
+ * The frozen mainnet deployment (revision mainnet-2026-11-19).
+ *
+ * Its upgrade authority key is lost, so its two programs can never change
+ * again. Dusk moved to new program IDs; this database indexes only the new
+ * deployment. Owners of the frozen deployment's markets and positions still
+ * exit through the frozen programs, so the API keeps them visible read-only:
+ *
+ * - once, after the cutover, `captureFrozenDeploymentSnapshot` stores every
+ *   account both frozen programs own, at finalized commitment, under the
+ *   frozen deployment's own identity (never the live one);
+ * - reads list those accounts by wallet and overlay each one's current state
+ *   from RPC, so an exit shows as soon as it lands (a closed account reads as
+ *   closed; nothing is inferred from the snapshot).
+ *
+ * Accounts decode only with the archived IDLs of that deployment
+ * (`protocol/archive/mainnet-2026-11-19`), whose lock is checked byte for
+ * byte. Nothing here signs, builds or sends a transaction: the web app exits
+ * through the frozen programs with the matching SDK (`@omnipair/dusk-sdk@3.0.1`).
+ */
+import { BorshAccountsCoder, type Idl } from '@coral-xyz/anchor';
+import { Connection, PublicKey } from '@solana/web3.js';
+import type { Pool, PoolClient } from 'pg';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { canonicalJson, loadProtocolAt, sha256, type DuskPinnedProtocol } from '../config/duskProtocol';
+
+export const FROZEN_DEPLOYMENT_REVISION = 'mainnet-2026-11-19';
+/** SHA-256 of the archived lock: the frozen identity cannot be swapped by editing files. */
+export const FROZEN_DEPLOYMENT_LOCK_SHA256 = '60e0402dae0f58741717cf34e5af8316f76ae5b4db48b5143e24c26c680c3dca';
+const MAX_SNAPSHOT_ACCOUNTS = 5_000;
+const MAX_OWNER_ACCOUNTS = 100;
+
+export interface FrozenDeployment {
+  pin: DuskPinnedProtocol;
+  coders: Map<string, { idl: Idl; coder: BorshAccountsCoder }>;
+}
+
+function protocolRoot(): string {
+  return process.env.DUSK_PROTOCOL_DIR?.trim() || resolve(__dirname, '../../../protocol');
+}
+
+let cached: FrozenDeployment | undefined;
+/** The archived identity and its decoders, verified against the pinned lock hash. */
+export function frozenDeployment(root = protocolRoot()): FrozenDeployment {
+  if (cached && root === protocolRoot()) return cached;
+  const archive = resolve(root, 'archive', FROZEN_DEPLOYMENT_REVISION);
+  if (sha256(readFileSync(resolve(archive, 'protocol.lock.json'))) !== FROZEN_DEPLOYMENT_LOCK_SHA256)
+    throw new Error('Frozen deployment lock differs from its pinned hash');
+  const pin = loadProtocolAt(archive);
+  if (pin.revision !== FROZEN_DEPLOYMENT_REVISION || pin.cluster !== 'mainnet-beta') throw new Error('Frozen deployment identity differs');
+  const coders = new Map<string, { idl: Idl; coder: BorshAccountsCoder }>();
+  for (const [program, file] of [[pin.dusk.programId, 'dusk.json'], [pin.leverageDelegate.programId, 'leverage_delegate.json']] as const) {
+    const idl = JSON.parse(readFileSync(resolve(archive, 'idl', file), 'utf8')) as Idl;
+    if (idl.address !== program) throw new Error('Frozen deployment IDL names another program');
+    coders.set(program, { idl, coder: new BorshAccountsCoder(idl) });
+  }
+  const loaded = { pin, coders };
+  if (root === protocolRoot()) cached = loaded;
+  return loaded;
+}
+
+export function frozenIdentity(pin: DuskPinnedProtocol) {
+  return [pin.cluster, pin.dusk.programId, pin.dusk.idlCanonicalSha256, pin.revision] as const;
+}
+
+/** BN, PublicKey and byte arrays as JSON: decimal strings and base58. */
+export function jsonable(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (value instanceof PublicKey) return value.toBase58();
+  if (typeof value === 'bigint') return value.toString();
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString('base64');
+  if (Array.isArray(value)) return value.map(jsonable);
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown> & { toString?: (radix?: number) => string };
+    if (typeof (value as { toArrayLike?: unknown }).toArrayLike === 'function') return record.toString!(10);
+    return Object.fromEntries(Object.entries(record).map(([key, inner]) => [key, jsonable(inner)]));
+  }
+  return value;
+}
+
+export interface FrozenAccount {
+  address: string; ownerProgram: string; accountType: string;
+  wallet: string | null; market: string | null; decoded: unknown;
+}
+
+/** Names and decodes one frozen account by its Anchor discriminator. Unknown kinds keep their bytes only. */
+export function decodeFrozenAccount(frozen: FrozenDeployment, address: string, ownerProgram: string, data: Buffer): FrozenAccount {
+  const entry = frozen.coders.get(ownerProgram);
+  if (!entry) throw new Error('Account is not owned by a frozen program');
+  const kind = (entry.idl.accounts ?? []).find(account => Buffer.from(account.discriminator).equals(data.subarray(0, 8)));
+  if (!kind) return { address, ownerProgram, accountType: 'Unknown', wallet: null, market: null, decoded: null };
+  const decoded = entry.coder.decode(kind.name, data) as Record<string, unknown>;
+  const key = (name: string) => decoded[name] instanceof PublicKey && !(decoded[name] as PublicKey).equals(PublicKey.default)
+    ? (decoded[name] as PublicKey).toBase58() : null;
+  // The wallet an account belongs to: its owner; a partner's authority; a revenue account's recipient.
+  const wallet = key('owner') ?? (kind.name === 'ReferralPartner' ? key('authority') : null)
+    ?? (kind.name === 'OperatorRevenueAccount' ? key('recipient') : null);
+  return { address, ownerProgram, accountType: kind.name, wallet, market: kind.name === 'Market' ? address : key('market'), decoded: jsonable(decoded) };
+}
+
+type ProgramAccounts = Pick<Connection, 'getProgramAccounts' | 'getGenesisHash'>;
+type AccountRead = Pick<Connection, 'getMultipleAccountsInfoAndContext'>;
+
+/**
+ * Stores every account both frozen programs own, once. A second run with the
+ * same identity stores nothing: the first snapshot is immutable evidence, and
+ * reads overlay current state anyway.
+ */
+export async function captureFrozenDeploymentSnapshot(db: Pool, rpc: ProgramAccounts, frozen = frozenDeployment()) {
+  const { pin } = frozen;
+  if (await rpc.getGenesisHash() !== pin.genesisHash) throw new Error('RPC is not mainnet-beta');
+  const existing = await db.query<{ content_sha256: string; account_count: number; first_slot: string; through_slot: string }>(
+    `SELECT content_sha256,account_count,first_slot::text,through_slot::text FROM dusk_ingestion.frozen_deployment_snapshots
+     WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4`, [...frozenIdentity(pin)]);
+  if (existing.rows[0]) return { stored: false, ...existing.rows[0] };
+  const rows: (FrozenAccount & { slot: number; lamports: number; data: Buffer })[] = [];
+  const slots: number[] = [];
+  for (const program of [pin.dusk.programId, pin.leverageDelegate.programId]) {
+    const read = await rpc.getProgramAccounts(new PublicKey(program), { commitment: 'finalized', withContext: true, encoding: 'base64' }) as unknown as
+      { context: { slot: number }; value: { pubkey: PublicKey; account: { owner: PublicKey; lamports: number; data: Buffer } }[] };
+    slots.push(read.context.slot);
+    for (const { pubkey, account } of read.value) {
+      if (!account.owner.equals(new PublicKey(program))) throw new Error('getProgramAccounts returned a foreign account');
+      rows.push({ ...decodeFrozenAccount(frozen, pubkey.toBase58(), program, account.data),
+        slot: read.context.slot, lamports: account.lamports, data: account.data });
+    }
+  }
+  if (rows.length > MAX_SNAPSHOT_ACCOUNTS) throw new Error('Frozen deployment has more accounts than one snapshot holds');
+  rows.sort((a, b) => a.address.localeCompare(b.address));
+  if (new Set(rows.map(row => row.address)).size !== rows.length) throw new Error('Duplicate frozen account');
+  const content = sha256(canonicalJson(rows.map(row => [row.address, row.ownerProgram, row.slot, row.lamports, sha256(row.data)])));
+  const [firstSlot, throughSlot] = [Math.min(...slots), Math.max(...slots)];
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_snapshots
+        (cluster,program_id,idl_hash,protocol_revision,delegate_program_id,first_slot,through_slot,account_count,content_sha256)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [...frozenIdentity(pin), pin.leverageDelegate.programId, firstSlot, throughSlot, rows.length, content]);
+    for (const row of rows)
+      await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
+          (cluster,program_id,idl_hash,protocol_revision,address,owner_program,account_type,wallet,market,slot,lamports,data,data_sha256)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [...frozenIdentity(pin), row.address, row.ownerProgram, row.accountType, row.wallet, row.market, row.slot,
+          String(row.lamports), row.data, sha256(row.data)]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+  return { stored: true, content_sha256: content, account_count: rows.length, first_slot: String(firstSlot), through_slot: String(throughSlot) };
+}
+
+type StoredAccount = { address: string; owner_program: string; account_type: string; wallet: string | null; market: string | null;
+  slot: string; data: Buffer };
+
+/** Current state of snapshot accounts, read in one RPC context. */
+async function overlay(frozen: FrozenDeployment, rows: StoredAccount[], rpc: AccountRead) {
+  if (!rows.length) return { slot: null as number | null, accounts: [] };
+  const read = await rpc.getMultipleAccountsInfoAndContext(rows.map(row => new PublicKey(row.address)), { commitment: 'confirmed' });
+  if (read.value.length !== rows.length) throw new Error('Frozen account read is incomplete');
+  return {
+    slot: read.context.slot,
+    accounts: rows.map((row, index) => {
+      const live = read.value[index];
+      // Closed, or reassigned away from the frozen program: nothing left to exit.
+      const open = live !== null && live.owner.toBase58() === row.owner_program && live.data.length > 0;
+      return {
+        address: row.address, accountType: row.account_type, wallet: row.wallet, market: row.market,
+        snapshot: { slot: Number(row.slot), data: row.data.toString('base64'),
+          decoded: decodeFrozenAccount(frozen, row.address, row.owner_program, row.data).decoded },
+        live: open
+          ? { closed: false, data: live!.data.toString('base64'), decoded: decodeFrozenAccount(frozen, row.address, row.owner_program, live!.data).decoded }
+          : { closed: true, data: null, decoded: null },
+      };
+    }),
+  };
+}
+
+async function snapshotHeader(db: Pool | PoolClient, frozen: FrozenDeployment) {
+  const header = await db.query<{ first_slot: string; through_slot: string; account_count: number; content_sha256: string; captured_at: Date }>(
+    `SELECT first_slot::text,through_slot::text,account_count,content_sha256,captured_at FROM dusk_ingestion.frozen_deployment_snapshots
+     WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4`, [...frozenIdentity(frozen.pin)]);
+  const row = header.rows[0];
+  if (!row) throw Object.assign(new Error('The frozen deployment snapshot has not been captured yet'), { status: 503 });
+  return {
+    firstSlot: Number(row.first_slot), throughSlot: Number(row.through_slot), accountCount: row.account_count,
+    contentSha256: row.content_sha256, capturedAt: row.captured_at.toISOString(),
+  };
+}
+
+function identityPayload(pin: DuskPinnedProtocol) {
+  return {
+    status: 'frozen' as const, cluster: pin.cluster, protocolRevision: pin.revision,
+    programId: pin.dusk.programId, idlSha256: pin.dusk.idlCanonicalSha256,
+    leverageDelegateProgramId: pin.leverageDelegate.programId, leverageDelegateIdlSha256: pin.leverageDelegate.idlCanonicalSha256,
+    sdk: '@omnipair/dusk-sdk@3.0.1',
+  };
+}
+
+/** The frozen deployment's markets, at their current state. */
+export async function readFrozenDeployment(db: Pool | PoolClient, rpc: AccountRead, frozen = frozenDeployment()) {
+  const snapshot = await snapshotHeader(db, frozen);
+  const rows = await db.query<StoredAccount>(`SELECT address,owner_program,account_type,wallet,market,slot::text,data
+      FROM dusk_ingestion.frozen_deployment_accounts
+      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND account_type='Market' ORDER BY address`,
+    [...frozenIdentity(frozen.pin)]);
+  const live = await overlay(frozen, rows.rows, rpc);
+  return { schemaVersion: 'dusk-frozen-deployment.v1', deployment: identityPayload(frozen.pin), snapshot, sourceSlot: live.slot, markets: live.accounts };
+}
+
+/** Every frozen account of one wallet, at its current state, with the markets they belong to. */
+export async function readFrozenOwner(owner: string, db: Pool | PoolClient, rpc: AccountRead, frozen = frozenDeployment()) {
+  const wallet = new PublicKey(owner).toBase58();
+  const snapshot = await snapshotHeader(db, frozen);
+  const rows = await db.query<StoredAccount>(`SELECT address,owner_program,account_type,wallet,market,slot::text,data
+      FROM dusk_ingestion.frozen_deployment_accounts
+      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND wallet=$5 ORDER BY account_type,address LIMIT $6`,
+    [...frozenIdentity(frozen.pin), wallet, MAX_OWNER_ACCOUNTS + 1]);
+  if (rows.rows.length > MAX_OWNER_ACCOUNTS) throw Object.assign(new Error('Too many frozen accounts for one read'), { status: 503 });
+  const live = await overlay(frozen, rows.rows, rpc);
+  return { schemaVersion: 'dusk-frozen-owner.v1', deployment: identityPayload(frozen.pin), snapshot, owner: wallet,
+    sourceSlot: live.slot, accounts: live.accounts };
+}

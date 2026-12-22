@@ -4,7 +4,7 @@ import { AccountLayout, AccountState, TOKEN_2022_PROGRAM_ID } from '@solana/spl-
 import { loadPinnedProtocol } from '../config/duskProtocol';
 import { duskRawIdl } from '../services/duskMarketSimulation';
 import { PortfolioCaptureSource } from '../services/duskPortfolioSnapshots';
-import { checkpointFixture, encodeFixtureAccount, encodeFixtureType, fixtureKey } from './duskYieldCheckpointFixtures';
+import { checkpointFixture, encodeFixtureAccount, encodeFixtureType, fixtureKey, fixturePrice } from './duskYieldCheckpointFixtures';
 import { priceFixture } from './duskPriceFixtures';
 
 export function portfolioFixture(options: { slot?: number; lpOwner?: string; lpAmount?: bigint; closed?: boolean; previewUnavailable?: boolean; references?: boolean } = {}) {
@@ -18,7 +18,7 @@ export function portfolioFixture(options: { slot?: number; lpOwner?: string; lpA
     const raw = market[`${side}_side`] as any,reserve = new BN(side === 'base' ? '100000000000' : '250000000');
     raw.reserves.live_reserve = reserve; raw.reserves.cash_reserve = reserve; raw.shares.srlp_supply = new BN(1000);
     Object.assign(preview[side],{ live_reserve: reserve,cash_reserve: reserve,srlp_supply: new BN(1000),
-      borrow_index_nad: debt[`${side}_borrow_index_nad`],spot_price_nad: new BN(side === 'base' ? '2500000000' : '400000000') });
+      borrow_index_nad: debt[`${side}_borrow_index_nad`],...fixturePrice('PreviewSide','spot_price',side === 'base' ? 2_500_000_000n : 400_000_000n) });
   }
   const positionId = fixtureKey(172),[position,bump] = PublicKey.findProgramAddressSync([Buffer.from('borrow_position_v2'),new PublicKey(marketAddress).toBuffer(),
     new PublicKey(owner).toBuffer(),positionId.toBuffer()],new PublicKey(pin.dusk.programId));

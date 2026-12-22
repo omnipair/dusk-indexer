@@ -40,6 +40,16 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
     let contributed = amount(position.marginRaw), withdrawn = 0n;
     let lastSlot = -1, states: {collateral:bigint;shares:bigint}[] = [];
     for (const row of rows) {
+      // A payout the outflow breaker parked reaches the owner later; count it
+      // when it is paid. It changes no collateral or debt.
+      if (row.eventName === 'ParkedPayoutWithdrawn') {
+        const p = row.payload;
+        if (!Number.isSafeInteger(row.slot) || p.market!==position.market || p.owner!==owner || row.slot>sourceSlot
+          || p.debt_asset_mint!==initial.debt_asset_mint) return unavailable();
+        withdrawn += amount(p.received);
+        if (withdrawn>U128) return unavailable();
+        continue;
+      }
       const p = row.payload, settlement = row.eventName === 'FlashLiquidationSettled' || row.eventName === 'EmergencyLiquidationSettled';
       const state = settlement ? fields(p.position_state) : p;
       if (!Number.isSafeInteger(row.slot) || p.market!==position.market || (settlement ? state.owner : p.owner)!==owner
@@ -82,7 +92,8 @@ export async function readLeverageCashFlows(owner: string, positions: LeverageCa
       WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
         AND payload->>'position'=ANY($5::text[]) AND slot BETWEEN $6 AND $7
         AND event_name IN ('LeveragePositionOpened','LeveragePositionUpdated','LeveragePositionClosed',
-          'LeveragePositionLiquidated','DebtFreePositionClosed','FlashLiquidationSettled','EmergencyLiquidationSettled')
+          'LeveragePositionLiquidated','DebtFreePositionClosed','FlashLiquidationSettled','EmergencyLiquidationSettled',
+          'ParkedPayoutWithdrawn')
       LIMIT 10001`,[pin.cluster,pin.dusk.programId,pin.dusk.idlCanonicalSha256,pin.revision,
       positions.map(p=>p.address),Math.min(...positions.map(p=>p.openedSlot)),sourceSlot]);
     const events = rows.rows.length>10000 || new Set(rows.rows.map(row=>row.event_key)).size!==rows.rows.length

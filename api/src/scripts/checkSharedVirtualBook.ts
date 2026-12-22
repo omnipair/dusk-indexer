@@ -117,7 +117,7 @@ async function main() {
         assetOutMint: mint,
       });
       assert.equal(
-        Number(quote.startPriceNad.toString()) / 1e9,
+        Number(quote.startPriceE18.toString()) / 1e18,
         sample.data.book.mid,
         'Market changed during comparison',
       );

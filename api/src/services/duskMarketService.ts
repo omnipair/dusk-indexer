@@ -35,6 +35,7 @@ import { CapacityDependencies, captureMarketCapacities, MarketCapacities } from 
 import { withHlpRates } from './duskHlpRates';
 import { indexedPortfolioDebt } from './duskPortfolioMath';
 import { parsePriceReferences, projectMarketPrices } from './duskPriceMath';
+import { priceE18String, priceNadField } from './duskPriceScale';
 import { withProviderDisplayPrices } from './duskDisplayPrices';
 import { leverageCollateralAddress, snapshotCollateralAmount, snapshotTokenMetadata, tokenMetadataAddress } from './duskMarketExtras';
 
@@ -73,6 +74,60 @@ function creditedLpInterest(fees: unknown): string {
   const operator = BigInt(stringValue(field(ledger, 'operatorClaimable', 'operator_claimable')));
   if (operator > credited) throw new Error('Operator interest exceeds credited interest');
   return (credited - operator).toString();
+}
+
+/**
+ * The market's outflow circuit breaker (layout 25), as stored. Null for an
+ * account without one. Each side has two meters, [cash, custody]: `levelNad`
+ * is today's metered outflow and `floorNad` the slow-moving balance floor the
+ * daily cap (`capBps` of it) applies to. Borrows, claims and leverage payouts
+ * share the payout lane, half the cap. Exact room needs the program's own
+ * `preview_outflow`; these are the stored inputs, not that answer.
+ */
+function outflowBreakerProjection(marketAccount: unknown) {
+  const outflow = field<Record<string, unknown> | undefined>(marketAccount, 'outflow');
+  if (!outflow || typeof outflow !== 'object') return null;
+  const sides = field<unknown[]>(outflow, 'sides') ?? [];
+  const side = (index: number) => {
+    const value = sides[index];
+    const meters = (field<unknown[]>(value, 'meters') ?? []).map((meter) => ({
+      levelNad: stringValue(field(meter, 'levelNad', 'level_nad')),
+      floorNad: stringValue(field(meter, 'floorNad', 'floor_nad')),
+      floorInitSlot: stringValue(field(meter, 'floorInitSlot', 'floor_init_slot')),
+    }));
+    return {
+      cash: meters[0] ?? null,
+      custody: meters[1] ?? null,
+      observed: (field<unknown[]>(value, 'observed') ?? []).map(stringValue),
+      leverageVault: stringValue(field(value, 'leverageVault', 'leverage_vault')),
+      operatorCap: stringValue(field(value, 'operatorCap', 'operator_cap')),
+    };
+  };
+  return {
+    schemaVersion: 'dusk-outflow-breaker.v1',
+    withdrawalsPaused: field(outflow, 'withdrawalsPaused', 'withdrawals_paused') === true,
+    capBps: numberValue(field(outflow, 'capBps', 'cap_bps')),
+    lastSlot: stringValue(field(outflow, 'lastSlot', 'last_slot')),
+    base: side(0),
+    quote: side(1),
+  };
+}
+
+/** Curve-depth inputs the risk engine and depth refill use (NAD-scaled depth). */
+function depthProjection(marketAccount: unknown) {
+  const risk = field(marketAccount, 'risk'), amm = field(marketAccount, 'amm');
+  const optional = (source: unknown, camel: string, snake: string) => {
+    const value = field(source, camel, snake);
+    return value === undefined || value === null ? null : stringValue(value);
+  };
+  return {
+    observedCurveDepthNad: optional(risk, 'observedCurveDepthNad', 'observed_curve_depth_nad'),
+    curveDepthEmaNad: optional(risk, 'curveDepthEmaNad', 'curve_depth_ema_nad'),
+    admissionCurveDepthNad: optional(risk, 'admissionCurveDepthNad', 'admission_curve_depth_nad'),
+    curveDepthPerShareNad: optional(amm, 'curveDepthPerShareNad', 'curve_depth_per_share_nad'),
+    bucketPriceAnchor: field(amm, 'bucketPriceAnchor', 'bucket_price_anchor') === undefined
+      ? null : field(amm, 'bucketPriceAnchor', 'bucket_price_anchor') === true,
+  };
 }
 
 /** Anchor hands back BN, bigint, number or string depending on the width. */
@@ -206,9 +261,10 @@ export function marketConfigPayload(marketAccount: unknown): Record<string, unkn
         'global_health_contribution_cap_bps',
       ),
     ),
-    borrowMarketHealthFloorBps: numberValue(
-      field(config, 'borrowMarketHealthFloorBps', 'borrow_market_health_floor_bps'),
-    ),
+    // Removed in layout 25 (borrows have no market-health floor any more).
+    // Kept for the response shape: null on current markets.
+    borrowMarketHealthFloorBps: field(config, 'borrowMarketHealthFloorBps', 'borrow_market_health_floor_bps') === undefined
+      ? null : numberValue(field(config, 'borrowMarketHealthFloorBps', 'borrow_market_health_floor_bps')),
     startTime: stringValue(field(config, 'startTime', 'start_time')),
     amm: {
       peakAmplificationNad: stringValue(
@@ -518,6 +574,9 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
   const health = field(preview,'health');
   const healthValue = (camel: string,snake: string) => preview === null ? null : stringValue(field(health,camel,snake));
   const previewValue = (side: 'base' | 'quote',camel: string,snake: string) => preview === null ? null : stringValue(field(field(preview,side),camel,snake));
+  // Previews carry prices at 1e18 since layout 25 (`*_e18`); `*Nad` keeps its meaning, floored.
+  const previewPriceNad = (side: 'base' | 'quote',camel: string,snake: string) => preview === null ? null : priceNadField(field(preview,side),camel,snake);
+  const previewPriceE18 = (side: 'base' | 'quote',camel: string,snake: string) => preview === null ? null : priceE18String(field(preview,side),camel,snake);
   const config = marketConfigPayload(marketAccount);
   const addresses = associatedAddresses(market,marketAccount,snapshot);
   const pin = loadPinnedProtocol();
@@ -611,6 +670,8 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
     ).toString('hex'),
     version: numberValue(field(marketAccount, 'version'), 1),
     reduceOnly: Boolean(field(marketAccount, 'reduceOnly', 'reduce_only') ?? false),
+    outflowBreaker: outflowBreakerProjection(marketAccount),
+    depth: depthProjection(marketAccount),
     createdTxSig: null,
     createdSlot: null,
     createdAt: null,
@@ -626,6 +687,9 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
       quoteLiveReserve: stringValue(field(quoteReserves, 'liveReserve', 'live_reserve')),
       baseCashReserve: stringValue(field(baseReserves, 'cashReserve', 'cash_reserve')),
       quoteCashReserve: stringValue(field(quoteReserves, 'cashReserve', 'cash_reserve')),
+      // Payouts the outflow breaker parked in positions, owed from this side (raw atoms).
+      baseParkedPayoutLiability: stringValue(field(baseReserves, 'parkedPayoutLiability', 'parked_payout_liability')),
+      quoteParkedPayoutLiability: stringValue(field(quoteReserves, 'parkedPayoutLiability', 'parked_payout_liability')),
       baseSideSrlpSupply: stringValue(
         field(field(baseSide, 'shares'), 'srlpSupply', 'srlp_supply'),
       ),
@@ -739,10 +803,14 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
       quoteBorrowAprNad: previewValue('quote','borrowAprNad','borrow_apr_nad'),
       baseUtilizationBps: previewValue('base','utilizationBps','utilization_bps'),
       quoteUtilizationBps: previewValue('quote','utilizationBps','utilization_bps'),
-      basePriceEmaNad: previewValue('base','priceEmaNad','price_ema_nad'),
-      quotePriceEmaNad: previewValue('quote','priceEmaNad','price_ema_nad'),
-      baseSpotPriceNad: previewValue('base','spotPriceNad','spot_price_nad'),
-      quoteSpotPriceNad: previewValue('quote','spotPriceNad','spot_price_nad'),
+      basePriceEmaNad: previewPriceNad('base','priceEma','price_ema'),
+      quotePriceEmaNad: previewPriceNad('quote','priceEma','price_ema'),
+      baseSpotPriceNad: previewPriceNad('base','spotPrice','spot_price'),
+      quoteSpotPriceNad: previewPriceNad('quote','spotPrice','spot_price'),
+      basePriceEmaE18: previewPriceE18('base','priceEma','price_ema'),
+      quotePriceEmaE18: previewPriceE18('quote','priceEma','price_ema'),
+      baseSpotPriceE18: previewPriceE18('base','spotPrice','spot_price'),
+      quoteSpotPriceE18: previewPriceE18('quote','spotPrice','spot_price'),
       baseTotalDebt: previewValue('base','totalDebt','total_debt'),
       quoteTotalDebt: previewValue('quote','totalDebt','total_debt'),
       baseIsolatedDebt: previewValue('base','isolatedDebt','isolated_debt'),
@@ -753,8 +821,10 @@ export function projectMarketSnapshot(snapshot: LiveMarketSimulationSnapshot, re
       // values collateral at the lower of the two price EMAs; the conservative
       // depth is the debt-token depth of the pessimistic pool copy (in NAD),
       // and the daily borrow limit is a governed share of it (raw atoms).
-      baseDirectionalPriceEmaNad: previewValue('base','directionalPriceEmaNad','directional_price_ema_nad'),
-      quoteDirectionalPriceEmaNad: previewValue('quote','directionalPriceEmaNad','directional_price_ema_nad'),
+      baseDirectionalPriceEmaNad: previewPriceNad('base','directionalPriceEma','directional_price_ema'),
+      quoteDirectionalPriceEmaNad: previewPriceNad('quote','directionalPriceEma','directional_price_ema'),
+      baseDirectionalPriceEmaE18: previewPriceE18('base','directionalPriceEma','directional_price_ema'),
+      quoteDirectionalPriceEmaE18: previewPriceE18('quote','directionalPriceEma','directional_price_ema'),
       baseConservativeDepthNad: previewValue('base','conservativeDepthNad','conservative_depth_nad'),
       quoteConservativeDepthNad: previewValue('quote','conservativeDepthNad','conservative_depth_nad'),
       baseDailyBorrowLimit: previewValue('base','dailyBorrowLimit','daily_borrow_limit'),

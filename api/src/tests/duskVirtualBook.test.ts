@@ -19,7 +19,7 @@ import { DuskVirtualBookSnapshot, readDuskVirtualBook } from '../services/virtua
 import {
   type Dusk,
 } from '@omnipair/dusk-sdk';
-import fixture from './fixtures/virtual-book-layout19.json';
+import fixture from './fixtures/virtual-book-layout25.json';
 import { pinnedDuskIdl } from '../services/duskProtocolSchema';
 const brokenInvariant=pinnedDuskIdl().errors!.find(row=>row.name==='BrokenInvariant')!.code;
 const invariantOverflow=pinnedDuskIdl().errors!.find(row=>row.name==='InvariantOverflow')!.code;
@@ -111,7 +111,7 @@ test('backend decodes the saved native batch with exact cumulative sizes and pro
     account: decoded.market,
     groupingBps: 10,
     firstQuoteSlot: decoded.slot,
-    mid: Number(decoded.quotes[0].preview.startPriceNad.toString()) / 1e9,
+    mid: Number(decoded.quotes[0].preview.startPriceE18.toString()) / 1e18,
     quotes: { bids: decoded.quotes, asks: [] },
   })!;
   assert.equal(book.bids.length, 4);

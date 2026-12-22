@@ -1,4 +1,5 @@
 import { riskCoverageSignalNad, type Market } from '@omnipair/dusk-sdk';
+import { PRICE_SCALE, priceE18Field } from './duskPriceScale';
 
 interface InterestLedger {
   credited: { toString(): string }; protocolUnpaid: { toString(): string };
@@ -33,11 +34,13 @@ export function projectBorrowController(input: unknown, sourceSlot: number) {
   const market = camel(input) as Market & Record<'baseSide' | 'quoteSide', { fees: { ledger: InterestLedger } }>;
   const nad = 1_000_000_000n;
   const n = (value: { toString(): string }) => BigInt(value.toString());
-  const mark = n(market.amm.priceEmaNad) || n(market.risk.basePriceEmaNad) || n(market.amm.launchReferencePriceNad);
+  // Prices are at 1e18 since layout 25; an earlier layout's NAD price is scaled up.
+  const mark = (priceE18Field(market.amm,'priceEma','price_ema') || priceE18Field(market.risk,'basePriceEma','base_price_ema')
+    || priceE18Field(market.amm,'launchReferencePrice','launch_reference_price')) ?? 0n;
   if (mark <= 0n) return null;
   const sides = [market.baseSide,market.quoteSide];
   const normalize = (raw: bigint,index: number) => raw * nad / (10n ** BigInt(sides[index].assetDecimals));
-  const value = (raw: bigint,index: number) => index === 0 ? normalize(raw,index)*mark/nad : normalize(raw,index);
+  const value = (raw: bigint,index: number) => index === 0 ? normalize(raw,index)*mark/PRICE_SCALE : normalize(raw,index);
   const debt = market.debt;
   const inputs = sides.map((side,index) => {
     const borrowIndex = n(index === 0 ? debt.baseBorrowIndexNad : debt.quoteBorrowIndexNad);
@@ -75,15 +78,18 @@ export function unsigned(value: unknown, max = U128_MAX): bigint {
   return result;
 }
 
-/** Committed growth only: deferred market/vault updates are not invented. */
-export function settleRecordedGrowth(input: { balance: unknown; index: unknown; checkpoint: unknown; remainder: unknown; accrued: unknown }) {
+/** Committed growth only: deferred market/vault updates are not invented.
+ * `max` is the stored amount's width: swap fees are u64; accrued interest
+ * (`YieldAccount.accrued_interest_amount`) is u128 since layout 25. */
+export function settleRecordedGrowth(input: { balance: unknown; index: unknown; checkpoint: unknown; remainder: unknown; accrued: unknown },
+  max: bigint = U64_MAX) {
   const balance = unsigned(input.balance, U64_MAX), index = unsigned(input.index);
   const checkpoint = unsigned(input.checkpoint), remainder = unsigned(input.remainder, U64_MAX);
-  const accrued = unsigned(input.accrued, U64_MAX);
+  const accrued = unsigned(input.accrued, max);
   if (index < checkpoint) throw new Error('Yield growth regressed behind its checkpoint');
   const scaled = balance * (index-checkpoint) + remainder;
   const amount = accrued + scaled / Q64;
-  if (amount > U64_MAX) throw new Error('Yield amount overflow');
+  if (amount > max) throw new Error('Yield amount overflow');
   return { amount: amount.toString(), remainder: (scaled % Q64).toString() };
 }
 
@@ -166,8 +172,8 @@ export function projectLiveYield(market: LiveYieldMarket, account: LiveYieldAcco
   const swapFeeAmount = BigInt(settleRecordedGrowth({ balance, index: swap, checkpoint: account.swapFeeCheckpointQ64,
     remainder: account.swapFeeRemainderQ64, accrued: account.accruedSwapFeeAmount }).amount);
   const interestAmount = BigInt(settleRecordedGrowth({ balance, index: interest, checkpoint: account.interestCheckpointQ64,
-    remainder: account.interestRemainderQ64, accrued: account.accruedInterestAmount }).amount);
-  return { side: side as 'base' | 'quote', swapFeeAmount, interestAmount, totalAmount: unsigned(swapFeeAmount + interestAmount, U64_MAX) };
+    remainder: account.interestRemainderQ64, accrued: account.accruedInterestAmount }, U128_MAX).amount);
+  return { side: side as 'base' | 'quote', swapFeeAmount, interestAmount, totalAmount: unsigned(swapFeeAmount + interestAmount, U128_MAX) };
 }
 
 /** The interest a harvest pays now: credited interest is paid from the asset's

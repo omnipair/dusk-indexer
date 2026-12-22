@@ -17,15 +17,17 @@ function stranded() {
   const market = new BorshCoder(convertIdlToCamelCase(duskRawIdl())).accounts.decode<Market>('market',Buffer.from(raw.data,'base64'));
   const amm = market.amm;
   amm.initialized = true;
-  amm.centerPriceNad = n(136654049);
-  amm.priceEmaNad = n(91171309);
-  amm.lastTradePriceNad = n(89271834);
+  // Prices are at 1e18 since layout 25.
+  amm.centerPriceE18 = n('136654049000000000');
+  amm.priceEmaE18 = n('91171309000000000');
+  amm.lastTradePriceE18 = n('89271834000000000');
   amm.lastAdjustmentSlot = n(475348439);
   amm.retainDynamicSurcharge = true;
   Object.assign(amm.concentratedCurveCache,{ tailLiquidity: n('129834886066185'),concentratedLiquidity: n('7738044857780397'),
-    outerLowerSqrtPriceNad: n(356538981),coreLowerSqrtPriceNad: n(365131515),
-    coreUpperSqrtPriceNad: n(374259802),outerUpperSqrtPriceNad: n(383279404) });
-  Object.assign(amm.deferredControllerTarget,{ kind: 2,centerPriceNad: n(131884453),saturated: true });
+    // The coordinate is isqrt(price_e18 * 1e18): the NAD coordinate times 1e9.
+    outerLowerSqrtPriceE18: n('356538981000000000'),coreLowerSqrtPriceE18: n('365131515000000000'),
+    coreUpperSqrtPriceE18: n('374259802000000000'),outerUpperSqrtPriceE18: n('383279404000000000') });
+  Object.assign(amm.deferredControllerTarget,{ kind: 2,centerPriceE18: n('131884453000000000'),saturated: true });
   market.baseSide.reserves.protectedRecenterReserve = n(186);
   market.quoteSide.reserves.protectedRecenterReserve = n(248593);
   return market;
@@ -39,15 +41,20 @@ test('places the band, center, target and pending step from the account',() => {
     centerPriceNad: '136654049',
     centerTargetPriceNad: '91171309',
     lastTradePriceNad: '89271834',
+    centerPriceE18: '136654049000000000',
+    centerTargetPriceE18: '91171309000000000',
+    lastTradePriceE18: '89271834000000000',
     lastRecenterSlot: 475348439,
     lastRecenterAt: null,
-    // sqrt² / 1e9, as the curve uses them
+    // sqrt² / 1e18, as the curve uses them, and that floored to NAD
     band: { coreLowerPriceNad: '133321023',coreUpperPriceNad: '140070399',
       outerLowerPriceNad: '127120044',outerUpperPriceNad: '146903101',
+      coreLowerPriceE18: '133321023246195225',coreUpperPriceE18: '140070399393079204',
+      outerLowerPriceE18: '127120044972518361',outerUpperPriceE18: '146903101530595216',
       tailLiquidity: '129834886066185',concentratedLiquidity: '7738044857780397' },
     recenterReserve: { baseRaw: '186',quoteRaw: '248593' },
     retainingSurcharge: true,
-    nextStep: { centerPriceNad: '131884453',saturated: true },
+    nextStep: { centerPriceNad: '131884453',centerPriceE18: '131884453000000000',saturated: true },
     funding: null,
   });
 });
@@ -76,8 +83,8 @@ test('places nothing before the curve is built',() => {
   empty.amm.initialized = false;
   assert.equal(projectConcentratedCurve(empty,1),null);
   const unbuilt = stranded();
-  Object.assign(unbuilt.amm.concentratedCurveCache,{ outerLowerSqrtPriceNad: n(0),coreLowerSqrtPriceNad: n(0),
-    coreUpperSqrtPriceNad: n(0),outerUpperSqrtPriceNad: n(0) });
+  Object.assign(unbuilt.amm.concentratedCurveCache,{ outerLowerSqrtPriceE18: n(0),coreLowerSqrtPriceE18: n(0),
+    coreUpperSqrtPriceE18: n(0),outerUpperSqrtPriceE18: n(0) });
   assert.equal(projectConcentratedCurve(unbuilt,1),null);
 });
 
@@ -110,14 +117,14 @@ test('attaches the program search for the same center, refreshing at most once a
     oraclePolicy: null,concentratedCurve: curve };
   const deployment = async () => ({ programId: 'program' }) as never;
   const funding = { asset: 'quote' as const,nextStepRaw: '3973840',walkSteps: 26,walkRaw: '35209021',
-    walkEndCenterPriceNad: '91181179',complete: true };
+    walkEndCenterPriceNad: '91181179',walkEndCenterPriceE18: '91181179000000000',complete: true };
   const calls: unknown[][] = [];
   let resolve!: () => void;
   const settled = new Promise<void>((done) => { resolve = done; });
   const capture = async (...args: unknown[]) => {
     calls.push(args);
     queueMicrotask(resolve);
-    return { market: payload.marketAddress,slot: 477449120,centerPriceNad: '136654049',funding };
+    return { market: payload.marketAddress,slot: 477449120,centerPriceNad: '136654049',centerPriceE18: '136654049000000000',funding };
   };
   let clock = 1_000_000;
   const now = () => clock;
@@ -130,7 +137,7 @@ test('attaches the program search for the same center, refreshing at most once a
   assert.deepEqual((attached.concentratedCurve as typeof curve).funding,{ ...funding,sourceSlot: 477449120 });
   assert.equal(calls.length,1);
   // Another center: that search answers a different step.
-  const moved = { ...payload,concentratedCurve: { ...curve,centerPriceNad: '131884453' } };
+  const moved = { ...payload,concentratedCurve: { ...curve,centerPriceNad: '131884453',centerPriceE18: '131884453000000000' } };
   assert.equal((withRecenterFunding(moved,deployment,capture,now).concentratedCurve as typeof curve).funding,null);
   clock += 60_000;
   withRecenterFunding(payload,deployment,capture,now);
@@ -148,7 +155,8 @@ test('a failed search leaves funding unknown and waits a minute to retry; a mark
   await new Promise((done) => setImmediate(done));
   assert.equal((withRecenterFunding(payload,async () => ({}) as never,failing,() => clock).concentratedCurve as typeof curve).funding,null);
   assert.equal(calls,1);
-  const settled = { ...payload,marketAddress: 'settled',concentratedCurve: { ...curve,nextStep: null,centerTargetPriceNad: curve.centerPriceNad } };
+  const settled = { ...payload,marketAddress: 'settled',concentratedCurve: { ...curve,nextStep: null,
+    centerTargetPriceNad: curve.centerPriceNad,centerTargetPriceE18: curve.centerPriceE18 } };
   withRecenterFunding(settled,async () => ({}) as never,failing,() => clock);
   await new Promise((done) => setImmediate(done));
   assert.equal(calls,1);

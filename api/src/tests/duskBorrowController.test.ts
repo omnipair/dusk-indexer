@@ -12,7 +12,8 @@ const ledger = (market: Market, side: 'baseSide'|'quoteSide') => (market[side].f
 function fixture() {
   const raw = portfolioFixture().source.groups[0].marketAccount;
   const market = new BorshCoder(convertIdlToCamelCase(duskRawIdl())).accounts.decode<Market>('market',Buffer.from(raw.data,'base64'));
-  market.amm.priceEmaNad=n(1_000_000_000);
+  // One quote per base: prices are at 1e18 since layout 25.
+  market.amm.priceEmaE18=n('1000000000000000000');
   market.baseSide.assetDecimals=market.quoteSide.assetDecimals=6;
   market.baseSide.reserves.cashReserve=n(80_000000);market.quoteSide.reserves.cashReserve=n(150_000000);
   market.baseSide.reserves.liveReserve=n(100_000000);market.quoteSide.reserves.liveReserve=n(200_000000);
@@ -62,6 +63,6 @@ test('claims beyond backing floor principal at zero, a recorded deficit restores
 });
 test('an unpriced unlaunched market has no controller valuation',()=>{
   const market=fixture();
-  market.amm.priceEmaNad=market.risk.basePriceEmaNad=market.amm.launchReferencePriceNad=n(0);
+  market.amm.priceEmaE18=market.risk.basePriceEmaE18=market.amm.launchReferencePriceE18=n(0);
   assert.equal(projectBorrowController(market,2),null);
 });

@@ -40,6 +40,16 @@ function zeroDefinition(definition: IdlTypeDef): Record<string, unknown> {
   if (definition.type.kind === 'enum') return { [definition.type.variants[0].name]: {} };
   throw new Error('Unsupported fixture definition');
 }
+/** One stored price of `typeName`, given at NAD (1e9). Layout 25 stores
+ * `<name>_e18 = nad * 1e9`; an earlier pinned layout (a candidate or archived
+ * test pin) stores `<name>_nad` unchanged. */
+export function fixturePrice(typeName: string, name: string, nad: bigint): Record<string, BN> {
+  const definition = idl.types!.find((type) => type.name === typeName)!.type;
+  const fields = definition.kind === 'struct' ? (definition.fields ?? []).map((field) => typeof field === 'object' && 'name' in field ? field.name : '') : [];
+  if (fields.includes(`${name}_e18`)) return { [`${name}_e18`]: new BN((nad * 1_000_000_000n).toString()) };
+  if (fields.includes(`${name}_nad`)) return { [`${name}_nad`]: new BN(nad.toString()) };
+  throw new Error(`${typeName} stores no ${name} price`);
+}
 export function encodeFixtureType(name: string, changes: Record<string,unknown> = {}): Buffer {
   const definition = idl.types!.find((type) => type.name === name)!;
   const value = { ...zeroDefinition(definition),...changes };

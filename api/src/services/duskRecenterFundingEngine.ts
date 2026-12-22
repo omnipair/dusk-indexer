@@ -6,11 +6,11 @@ import { Clock, FailedTransactionMetadata } from 'litesvm';
 import { createFrozenProgramRuntime } from './duskFrozenProgramRuntime';
 import { FrozenLeverageBank, quoteRuntimeBytes } from './duskLeverageMaximumInput';
 import { duskRawIdl } from './duskMarketSimulation';
-import { recenterFieldOffsets, searchRecenterFunding, RecenterFunding, RecenterRun } from './duskRecenterFunding';
+import { readCenterPriceE18, recenterFieldOffsets, searchRecenterFunding, RecenterFunding, RecenterRun } from './duskRecenterFunding';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 
 export interface RecenterFundingSelection { market: string; baseMint: string; quoteMint: string; oracleAccounts: string[]; payer: string }
-export interface FrozenRecenterFunding { market: string; slot: number; centerPriceNad: string; funding: RecenterFunding | null }
+export interface FrozenRecenterFunding { market: string; slot: number; centerPriceNad: string; centerPriceE18: string; funding: RecenterFunding | null }
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -66,5 +66,6 @@ export function quoteRecenterFunding(bank: FrozenLeverageBank, selection: Recent
     return post ? Buffer.from(post.data) : null;
   };
   const funding = searchRecenterFunding(market, bank.slot, offsets, run, { steps: limits.steps, deadline: Date.now() + limits.budgetMs });
-  return { market: selection.market, slot: bank.slot, centerPriceNad: market.readBigUInt64LE(offsets.centerPriceNad).toString(), funding };
+  const center = readCenterPriceE18(market, offsets);
+  return { market: selection.market, slot: bank.slot, centerPriceNad: (center / 1_000_000_000n).toString(), centerPriceE18: center.toString(), funding };
 }

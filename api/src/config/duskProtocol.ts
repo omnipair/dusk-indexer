@@ -251,6 +251,28 @@ export function loadProtocolAt(root: string): DuskPinnedProtocol {
   return pin;
 }
 
+/** The lock's release status: `deployed` once both programs were verified on
+ * chain by `api/scripts/pin-dusk-release.mjs promote`; `candidate` for a
+ * release pinned before its programs exist. */
+export function protocolLockStatus(root: string = protocolDir()): string {
+  const lock = JSON.parse(readFileSync(resolve(root, 'protocol.lock.json'), 'utf8')) as { status?: unknown };
+  return typeof lock.status === 'string' ? lock.status : 'unknown';
+}
+
+/**
+ * Production never serves a pin whose programs are not verified on chain: a
+ * merged candidate must not point anything at a program that does not exist.
+ * `DUSK_ALLOW_CANDIDATE_PROTOCOL=1` admits one for a deliberate rehearsal
+ * outside production; it is never set by the deployment.
+ */
+export function assertServableProtocol(env: NodeJS.ProcessEnv = process.env, root: string = protocolDir()): void {
+  const status = protocolLockStatus(root);
+  if (status === 'deployed' || env.NODE_ENV !== 'production' || env.DUSK_ALLOW_CANDIDATE_PROTOCOL === '1') return;
+  const revision = (JSON.parse(readFileSync(resolve(root, 'protocol.lock.json'), 'utf8')) as { revision?: unknown }).revision;
+  throw new Error(`Protocol pin ${String(revision)} is ${status}: its programs are not verified on chain. `
+    + 'Promote it with api/scripts/pin-dusk-release.mjs promote before serving production.');
+}
+
 export interface DuskApiConfig {
   readonly network: string;
   readonly rpcUrl: string;
@@ -260,6 +282,7 @@ export interface DuskApiConfig {
 }
 
 export function duskApiConfig(): DuskApiConfig {
+  assertServableProtocol();
   const pinned = loadPinnedProtocol();
   const network = process.env.DUSK_CLUSTER?.trim() || pinned.cluster;
   if (network !== pinned.cluster) throw new Error('DUSK_CLUSTER differs from the protocol lock');

@@ -15,6 +15,7 @@ import type { Dusk, LeverageDelegateProgram } from '@omnipair/dusk-sdk';
 
 import pool from '../config/database';
 import { loadPinnedProtocol } from '../config/duskProtocol';
+import { priceNadFromE18 } from './duskPriceScale';
 import { assertDuskOrderIdentity } from './duskOrderCapture';
 import { boundedDuskRpcRead, createLeverageDelegateProgram } from './virtualBook/native';
 
@@ -31,7 +32,10 @@ export interface BookEntryOrder {
   debtAsset: 0 | 1;
   marginAmount: string;
   multiplierBps: string;
+  /** `limitPriceE18` floored to NAD. */
   limitPriceNad: string;
+  /** The order limit at 1e18, as the delegate stores and checks it. */
+  limitPriceE18: string;
   expiryUnixTimestamp: string;
 }
 
@@ -130,7 +134,8 @@ export async function captureMarketEntryOrders(
         debtAsset: account.debtAsset as 0 | 1,
         marginAmount: account.marginAmount.toString(),
         multiplierBps: account.multiplierBps.toString(),
-        limitPriceNad: account.limitPriceNad.toString(),
+        limitPriceNad: priceNadFromE18(BigInt(account.limitPriceE18.toString())).toString(),
+        limitPriceE18: account.limitPriceE18.toString(),
         expiryUnixTimestamp: account.expiryUnixTimestamp.toString(),
       });
     }

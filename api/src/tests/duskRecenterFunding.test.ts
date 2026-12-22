@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { BorshCoder } from '@coral-xyz/anchor';
 import { portfolioFixture } from './duskPortfolioFixtures';
 import { duskRawIdl } from '../services/duskMarketSimulation';
-import { recenterFieldOffsets, searchRecenterFunding, RecenterFieldOffsets, RecenterRun } from '../services/duskRecenterFunding';
+import { readCenterPriceE18, recenterFieldOffsets, searchRecenterFunding, RecenterFieldOffsets, RecenterRun } from '../services/duskRecenterFunding';
 
 /** A stand-in market: center, quote reserve, base reserve, last move slot. */
-const OFFSETS: RecenterFieldOffsets = { centerPriceNad: 0, reserve: { quote: 8, base: 16 } };
+const OFFSETS: RecenterFieldOffsets = { centerPrice: { offset: 0, scale: 'nad' }, reserve: { quote: 8, base: 16 } };
 function market(center: bigint, quote: bigint, base = 0n, lastMove = 0n) {
   const bytes = Buffer.alloc(32);
   bytes.writeBigUInt64LE(center, 0);
@@ -82,7 +82,8 @@ test('reads the center and both reserves where the pinned layout puts them', () 
   const bytes = Buffer.from(raw.data, 'base64');
   const decoded = new BorshCoder(duskRawIdl()).accounts.decode('Market', bytes);
   const offsets = recenterFieldOffsets(duskRawIdl());
-  assert.equal(bytes.readBigUInt64LE(offsets.centerPriceNad).toString(), decoded.amm.center_price_nad.toString());
+  assert.equal(offsets.centerPrice.scale, 'e18');
+  assert.equal(readCenterPriceE18(bytes, offsets).toString(), decoded.amm.center_price_e18.toString());
   for (const side of ['base', 'quote'] as const) {
     const patched = Buffer.from(bytes);
     patched.writeBigUInt64LE(123_456_789n, offsets.reserve[side]);

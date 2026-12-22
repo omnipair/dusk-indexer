@@ -23,7 +23,7 @@ test('absence cannot use a lagging catalog, mixed identity, nonfinalized or mism
     s=>{delete s.emptyCatalog;},s=>{s.schemaVersion='dusk-portfolio-capture.v3';},s=>{s.catalog.basis='streamed-events.v1';},
     s=>{s.emptyCatalog!.evidence.markets=[fixtureKey(234).toBase58()];},s=>{s.emptyCatalog!.evidence.protocolRevision+='-other';},
     s=>{s.emptyCatalog!.evidence.idlHash='a'.repeat(64);},s=>{s.emptyCatalog!.evidence.genesisHash=fixtureKey(234).toBase58();},
-    s=>{(s.emptyCatalog!.evidence as any).commitment='confirmed';},s=>{s.emptyCatalog!.evidence.deployments[0].binarySha256='0'.repeat(64);},
+    s=>{(s.emptyCatalog!.evidence as any).commitment='confirmed';},s=>{const row=s.emptyCatalog!.evidence.deployments[0];row.binarySha256=(parseInt(row.binarySha256[0],16)^1).toString(16)+row.binarySha256.slice(1);},
     s=>{s.emptyCatalog!.evidence.marketDiscriminator[0]^=1;},s=>{s.catalog.sourceFloor--;},s=>{s.catalog.throughSlot--;},
     s=>{s.emptyCatalog!.observationId='0';},s=>{s.deploymentIdentitySha256='0'.repeat(64);},
     s=>{s.emptyCatalog!.evidence.blockTime='invalid';},s=>{s.catalog.streamTime='2026-09-01T00:00:00Z';},

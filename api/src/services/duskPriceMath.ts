@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { canonicalJson, DuskPinnedProtocol, loadPinnedProtocol, sha256 } from '../config/duskProtocol';
 import { unsigned } from './duskYieldAccounting';
+import { PRICE_SCALE, priceE18Field, priceNadFromE18 } from './duskPriceScale';
 
 /** `usdStablecoin` marks a mint whose dollar value is its peg, not a demo
  * figure: a swap against it is valued from that leg. */
@@ -84,9 +85,8 @@ export function projectMarketPrices(input: {
   const bound = priceMarketBindings(input.pin.dusk.programId,input.marketAddress,input.market);
   if (!Number.isSafeInteger(input.slot) || input.slot<0 || unsigned(preview.slot,(1n<<64n)-1n) !== BigInt(input.slot))
     throw new Error('Price preview does not belong to the observed bank');
-  return projectSpotPrices({ pin: input.pin,bound,blockTime: input.blockTime,references: input.references,spotPrices: {
-    base: unsigned(fields(preview.base).spot_price_nad,(1n<<64n)-1n).toString(),
-    quote: unsigned(fields(preview.quote).spot_price_nad,(1n<<64n)-1n).toString(),
+  return projectSpotPrices({ pin: input.pin,bound,blockTime: input.blockTime,references: input.references,spotPricesE18: {
+    base: spotPriceE18(preview.base),quote: spotPriceE18(preview.quote),
   } });
 }
 
@@ -113,7 +113,7 @@ export function createdMarketBindings(value: unknown) {
  * own dated reference applies; nothing is derived from its counterasset. */
 export function projectReferencePrices(input: { pin: DuskPinnedProtocol; market: unknown; blockTime: string; references: unknown }) {
   return projectSpotPrices({ pin: input.pin,bound: createdMarketBindings(input.market),blockTime: input.blockTime,
-    references: input.references,spotPrices: { base: '0',quote: '0' } });
+    references: input.references,spotPricesE18: { base: 0n,quote: 0n } });
 }
 
 /** USD prices from a canonical post-swap snapshot and the dated references. */
@@ -123,17 +123,25 @@ export function projectObservedPrices(input: {
 }) {
   const observation = fields(input.observation);
   return projectSpotPrices({ pin: input.pin,bound: observedMarketBindings(observation,input.created),
-    blockTime: input.blockTime,references: input.references,spotPrices: {
-      base: unsigned(fields(observation.base).spot_price_nad,(1n<<64n)-1n).toString(),
-      quote: unsigned(fields(observation.quote).spot_price_nad,(1n<<64n)-1n).toString(),
+    blockTime: input.blockTime,references: input.references,spotPricesE18: {
+      base: spotPriceE18(observation.base),quote: spotPriceE18(observation.quote),
     } });
 }
 
+/** A side's program spot quote at 1e18 (`spot_price_e18`; an earlier layout's
+ * `spot_price_nad` scaled up). Absent reads as zero: unavailable. */
+function spotPriceE18(side: unknown): bigint {
+  return priceE18Field(fields(side),'spotPrice','spot_price') ?? 0n;
+}
+
 function projectSpotPrices(input: {
-  pin: DuskPinnedProtocol; bound: ReturnType<typeof priceMarketBindings>; spotPrices: { base: string; quote: string };
+  pin: DuskPinnedProtocol; bound: ReturnType<typeof priceMarketBindings>; spotPricesE18: { base: bigint; quote: bigint };
   blockTime: string; references: unknown;
 }) {
-  const references = parsePriceReferences(input.references,input.pin),{ bound,spotPrices } = input;
+  const references = parsePriceReferences(input.references,input.pin),{ bound,spotPricesE18 } = input;
+  // NAD keeps the stored projection columns' meaning; prices derive from the exact quote.
+  const spotPrices = { base: priceNadFromE18(spotPricesE18.base).toString(),quote: priceNadFromE18(spotPricesE18.quote).toString() };
+  const exactSpotPrices = { base: spotPricesE18.base.toString(),quote: spotPricesE18.quote.toString() };
   const time = Date.parse(input.blockTime);
   if (!Number.isFinite(time)) throw new Error('Invalid price source block time');
   const referenceHash = sha256(canonicalJson(references));
@@ -148,14 +156,14 @@ function projectSpotPrices(input: {
     const own = byMint.get(mint),other = byMint.get(otherMint);
     if (!own && !other) continue;
     // The program's curve-aware quote already normalizes token decimals.
-    const spotPriceNad = BigInt(spotPrices[side]);
-    if (!own && spotPriceNad === 0n) continue;
+    const spotPriceE18 = spotPricesE18[side];
+    if (!own && spotPriceE18 === 0n) continue;
     const reference = own ?? other!;
     prices.push({ mint,decimals: side === 'base' ? bound.baseDecimals : bound.quoteDecimals,
-      priceUsd: own ? own.priceUsd : multiplyPriceRatio(reference.priceUsd,spotPriceNad,1_000_000_000n),
+      priceUsd: own ? own.priceUsd : multiplyPriceRatio(reference.priceUsd,spotPriceE18,PRICE_SCALE),
       quality: own ? 'configured-reference' as const : 'derived-reference' as const,
-      reference,spotPriceNad: own ? null : spotPriceNad.toString() });
+      reference,spotPriceNad: own ? null : spotPrices[side],spotPriceE18: own ? null : exactSpotPrices[side] });
   }
   const stablecoins = [bound.baseMint,bound.quoteMint].filter((mint) => byMint.get(mint)?.usdStablecoin);
-  return { prices,referenceHash,bound,spotPrices,stablecoins };
+  return { prices,referenceHash,bound,spotPrices,spotPricesE18: exactSpotPrices,stablecoins };
 }

@@ -81,7 +81,8 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
     ({ captureId: value.id,sourceHash: value.hash,price: nadPrice(value.price),time: new Date(value.time).toISOString(),sourceSlot: value.slot });
   const selection = await client.query(`WITH selected AS MATERIALIZED (
     SELECT observation_id,slot,time AS block_time,payload_hash,
-      (payload->$6::text->>'spot_price_nad')::numeric AS price,(payload->$6::text->>'price_ema_nad')::numeric AS oracle,
+      COALESCE(div((payload->$6::text->>'spot_price_e18')::numeric,1000000000),(payload->$6::text->>'spot_price_nad')::numeric) AS price,
+      COALESCE(div((payload->$6::text->>'price_ema_e18')::numeric,1000000000),(payload->$6::text->>'price_ema_nad')::numeric) AS oracle,
       payload->'base'->>'asset_mint' AS base_mint,payload->'quote'->>'asset_mint' AS quote_mint,
       (payload->'base'->>'asset_decimals')::int AS base_decimals,(payload->'quote'->>'asset_decimals')::int AS quote_decimals
     FROM dusk_ingestion.streamed_market_snapshots
@@ -111,9 +112,10 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
       (array_agg(spot ORDER BY price,block_time,slot))[1] AS low
     FROM witnesses GROUP BY 1
   ), candles AS (
-    -- The snapshot payload omits start_price_nad. Read it from the open's own
-    -- observation, one primary-key lookup per bucket.
-    SELECT buckets.*,(SELECT o.decoded_payload->>'start_price_nad' FROM dusk_ingestion.event_observations o
+    -- The snapshot payload omits the start price. Read it from the open's own
+    -- observation, one primary-key lookup per bucket (1e18 since layout 25, at NAD floored).
+    SELECT buckets.*,(SELECT COALESCE(div((o.decoded_payload->>'start_price_e18')::numeric,1000000000)::text,
+        o.decoded_payload->>'start_price_nad') FROM dusk_ingestion.event_observations o
         WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_nad
     FROM buckets
   ) SELECT row_to_json(coverage) AS coverage,row_to_json(counts) AS counts,

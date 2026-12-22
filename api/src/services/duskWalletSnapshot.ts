@@ -73,9 +73,9 @@ function encodeOrders(orders: Awaited<ReturnType<typeof readDuskOrders>>, kind: 
       unixTimestamp: row.unixTimestamp.toString(),
       slot: row.slot,
       ...(row.retiredHlp ? { retiredHlp: row.retiredHlp } : {}),
-      exitMark: row.exitMark ? { ...row.exitMark, priceNad: row.exitMark.priceNad.toString() } : null,
+      exitMark: row.exitMark ? { ...row.exitMark, priceNad: row.exitMark.priceNad.toString(), priceE18: row.exitMark.priceE18.toString() } : null,
       entryMark: row.entryMark
-        ? { ...row.entryMark, priceNad: row.entryMark.priceNad.toString() }
+        ? { ...row.entryMark, priceNad: row.entryMark.priceNad.toString(), priceE18: row.entryMark.priceE18.toString() }
         : null,
       trigger: row.trigger
         ? {
