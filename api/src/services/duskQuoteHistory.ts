@@ -258,6 +258,9 @@ export function clearQuoteHistoryCache() { revisions.clear(); historyCache.clear
 // A refused request (400, or 429 while analytics are busy) says nothing about
 // the cached history; clearing on it would empty the cache exactly under load.
 export function quoteHistoryFailureClearsCache(error: unknown): boolean {
+  // A statement timeout or a full pool is load, not a sign of stale data.
+  if ((error as { code?: unknown } | null)?.code === '57014') return false;
+  if (error instanceof Error && /timeout exceeded when trying to connect/i.test(error.message)) return false;
   const status = Number((error as { status?: unknown; statusCode?: unknown } | null)?.status
     ?? (error as { statusCode?: unknown } | null)?.statusCode);
   return !(Number.isInteger(status) && status >= 400 && status < 500);

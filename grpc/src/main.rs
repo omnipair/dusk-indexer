@@ -37,8 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // fleet that shares this PostgreSQL server.
     let max_connections = match std::env::var("DUSK_DB_POOL_MAX") {
         Ok(raw) if !raw.is_empty() => match raw.parse::<u32>() {
-            Ok(value) if (1..=50).contains(&value) => value,
-            _ => return Err("DUSK_DB_POOL_MAX must be an integer from 1 to 50".into()),
+            // One session is the listener's for the life of the process.
+            Ok(value) if (2..=50).contains(&value) => value,
+            _ => return Err("DUSK_DB_POOL_MAX must be an integer from 2 to 50".into()),
         },
         _ => 10,
     };

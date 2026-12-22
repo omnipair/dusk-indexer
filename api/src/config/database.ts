@@ -15,8 +15,11 @@ export function poolSize(name: string, fallback: number, env: NodeJS.ProcessEnv 
   if (!/^\d{1,2}$/.test(raw) || Number(raw) > 50) throw new Error(`${name} must be an integer from 0 to 50`);
   return Number(raw);
 }
+// Listeners hold sessions for the life of the process (the API three, a
+// worker one), so a pool needs at least that many plus two for queries.
+export const LISTENER_SESSIONS = worker ? 1 : 3;
 const max = poolSize('DUSK_DB_POOL_MAX', worker ? 4 : 20);
-if (max < 1) throw new Error('DUSK_DB_POOL_MAX must be at least 1');
+if (max < LISTENER_SESSIONS + 2) throw new Error(`DUSK_DB_POOL_MAX must be at least ${LISTENER_SESSIONS + 2}`);
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   max,

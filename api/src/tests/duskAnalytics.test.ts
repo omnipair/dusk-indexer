@@ -50,4 +50,6 @@ test('only an unexpected quote-history failure clears its cache', async () => {
   assert.equal(quoteHistoryFailureClearsCache(new Error('connection reset')), true);
   assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('db'), { status: 503 })), true);
   assert.equal(quoteHistoryFailureClearsCache(undefined), true);
+  assert.equal(quoteHistoryFailureClearsCache(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })), false);
+  assert.equal(quoteHistoryFailureClearsCache(new Error('timeout exceeded when trying to connect')), false);
 });

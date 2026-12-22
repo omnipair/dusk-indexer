@@ -1,12 +1,12 @@
 import type { PoolClient } from 'pg';
-import pool from '../config/database';
+import pool, { LISTENER_SESSIONS } from '../config/database';
 import { timedClientQuery } from '../utils/dbQuery';
 
 // Reserve pool space for listeners, status and ordinary API traffic. A slow
 // history read must not queue an unlimited number of database transactions.
-// At most half the pool (8 with the default 20), so a smaller pool set with
-// DUSK_DB_POOL_MAX still leaves room for everything else.
-const maxConcurrent = Math.max(1, Math.min(8, Math.floor((pool.options.max ?? 20) / 2)));
+// At most half of what the listeners leave (8 with the default 20), so a
+// smaller pool set with DUSK_DB_POOL_MAX still leaves room for the rest.
+const maxConcurrent = Math.max(1, Math.min(8, Math.floor(((pool.options.max ?? 20) - LISTENER_SESSIONS) / 2)));
 let active = 0;
 
 export async function analyticsRead<T>(read: (client: PoolClient) => Promise<T>): Promise<T> {
