@@ -96,13 +96,17 @@ export class ServicesStack extends Stack {
     readonly fleet?: FleetSettings;
   }) {
     super(scope, id, props);
-    const fleet: Required<FleetSettings> = {
+    const fleet: Required<Omit<FleetSettings, 'kms' | 'hlpRecoveryMarket'>> = {
       namespace: props.fleet?.namespace ?? 'dusk-mainnet.internal',
       apiHostname: props.fleet?.apiHostname ?? 'api.dusk.omnipair.fi',
       grpcHostname: props.fleet?.grpcHostname ?? 'grpc.dusk.omnipair.fi',
       certificateArn: props.fleet?.certificateArn ?? props.config.apiCertificateArn,
       browserOrigins: props.fleet?.browserOrigins ?? props.config.browserOrigins ?? ['https://beta.omnipair.fi'],
     };
+    // A fleet beside the original signs only with its own keeper wallets and
+    // names only its own hLP market, never the original fleet's.
+    const keeperKms = props.fleet ? props.fleet.kms ?? {} : props.config.kms;
+    const hlpMarket = props.fleet ? props.fleet.hlpRecoveryMarket : props.config.hlpRecoveryMarket;
     const cluster = new ecs.Cluster(this, 'Cluster', {
       vpc: props.network.vpc,
       // Standard ECS CPU/memory metrics are sufficient for launch sizing;
@@ -158,11 +162,17 @@ export class ServicesStack extends Stack {
     for (const kind of new Set(props.specs.map(imageKind)))
       digests[kind] = new CfnParameter(this, `${kind}ImageDigest`, { type: 'String', allowedPattern: '^sha256:[0-9a-f]{64}$', description: 'Reviewed, CI-tested immutable image digest' });
     const indexerCommit = new CfnParameter(this, 'indexerCommit', { type: 'String', allowedPattern: '^[0-9a-f]{40}$' });
-    const keeperMode = props.specs.some(spec => spec.sourcePublicSettings.KEEPER_PROFILE)
-      ? new CfnParameter(this, 'KeeperMode', {
-        type: 'String', default: 'shadow', allowedValues: ['shadow', 'live'],
-        description: 'Explicit operator activation after execution, journal and signer checks; sentinel remains monitoring-only',
-      }) : undefined;
+    // The original fleet switches all keepers with one KeeperMode. A fleet
+    // beside it switches each profile on its own (KeeperModeLending, ...).
+    const keeperModes: Record<string, CfnParameter> = {};
+    const modeParameter = (id: string) => new CfnParameter(this, id, {
+      type: 'String', default: 'shadow', allowedValues: ['shadow', 'live'],
+      description: 'Explicit operator activation after execution, journal and signer checks; sentinel remains monitoring-only',
+    });
+    for (const profile of props.specs.map(spec => spec.sourcePublicSettings.KEEPER_PROFILE).filter(Boolean))
+      keeperModes[profile] = props.fleet
+        ? modeParameter(`KeeperMode${profile.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('')}`)
+        : keeperModes[Object.keys(keeperModes)[0]] ?? modeParameter('KeeperMode');
     const services: Record<string, ecs.BaseService> = {};
     for (const spec of props.specs) {
       const limits = props.parity.sizing.services[spec.name];
@@ -173,7 +183,7 @@ export class ServicesStack extends Stack {
         assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com', { conditions: { StringEquals: { 'aws:SourceAccount': props.config.account } } }),
       });
       if (profile && profile !== 'sentinel') {
-        const identity = props.config.kms[profile];
+        const identity = keeperKms[profile];
         if (!identity) throw new Error(`Missing KMS identity for ${profile}`);
         taskRole.addToPolicy(new iam.PolicyStatement({ actions: ['kms:GetPublicKey'], resources: [identity.keyArn] }));
         taskRole.addToPolicy(new iam.PolicyStatement({
@@ -210,12 +220,12 @@ export class ServicesStack extends Stack {
       };
       if (profile) {
         Object.assign(environment, keeperExecutionEnvironment(profile));
-        environment.KEEPER_MODE = keeperMode!.valueAsString;
-        if (profile === 'hlp-recovery' && props.config.hlpRecoveryMarket)
-          environment.KEEPER_HLP_MARKET = props.config.hlpRecoveryMarket;
+        environment.KEEPER_MODE = keeperModes[profile].valueAsString;
+        if (profile === 'hlp-recovery' && hlpMarket)
+          environment.KEEPER_HLP_MARKET = hlpMarket;
         environment.PORT = '8080';
         if (profile !== 'sentinel') {
-          const identity = props.config.kms[profile];
+          const identity = keeperKms[profile];
           Object.assign(environment, { AWS_REGION: 'us-east-1', SIGNER_PROVIDER: 'aws-kms', SIGNER_KEY_ID: identity.keyArn, KEEPER_SIGNER_PUBLIC_KEY: identity.publicKey, KEEPER_SHADOW_PUBLIC_KEY: identity.publicKey });
         }
       } else if (kind === 'api') {

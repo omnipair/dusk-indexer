@@ -1,7 +1,8 @@
 // Seeds the fresh fleet's runtime secrets (DuskSecretsSingaporeV2,
 // DuskSecretsOregonV2) from the original fleet's, for every service the fresh
-// fleet runs (no keepers). Each value is copied unchanged except DATABASE_URL,
-// which names the fresh database instead of the original one. The original
+// fleet runs (keepers only once freshFleet.kms names their own wallets). Each
+// value is copied unchanged except DATABASE_URL, which names the fresh
+// database (the fresh keeper journal for a keeper) instead of the original. The original
 // secrets are only read. No value is printed, logged or written to disk.
 //
 //   npm run seed:fresh-fleet -- --profile dusk-mainnet            # plan
@@ -9,7 +10,7 @@
 import { parseArgs } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { awsClient, stackOutputs } from './aws-cli.mjs';
-import { FRESH_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.ts';
+import { FRESH_DATABASE, FRESH_KEEPER_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.ts';
 
 const { values } = parseArgs({ options: {
   profile: { type: 'string', default: 'dusk-mainnet' },
@@ -21,9 +22,9 @@ const { values } = parseArgs({ options: {
   try {
     const config = JSON.parse(readFileSync(values.config, 'utf8'));
     const parity = JSON.parse(readFileSync(new URL('../../railway-parity.json', import.meta.url), 'utf8'));
-    const services = parity.services.filter(s => s.name !== 'timescaledb' && !s.sourcePublicSettings.KEEPER_PROFILE);
+    const services = parity.services.filter(s => s.name !== 'timescaledb' && (config.freshFleet?.kms || !s.sourcePublicSettings.KEEPER_PROFILE));
     if (!values.execute) {
-      console.log(`Plan: copy ${services.length} runtime secrets (${services.map(s => s.name).join(', ')}) from the original fleet to the fresh fleet, with DATABASE_URL naming ${FRESH_DATABASE}. Use --execute to write.`);
+      console.log(`Plan: copy ${services.length} runtime secrets (${services.map(s => s.name).join(', ')}) from the original fleet to the fresh fleet, with DATABASE_URL naming ${FRESH_DATABASE} (keepers: ${FRESH_KEEPER_DATABASE}). Use --execute to write.`);
       process.exit(0);
     }
     const aws = awsClient(values.profile);
@@ -39,7 +40,7 @@ const { values } = parseArgs({ options: {
       const [original, fresh] = stacks[region].map(outputs => outputs[output]);
       if (!original || !fresh || original === fresh) throw new Error('Runtime secret output is missing');
       const value = await aws(region, 'secretsmanager', 'get-secret-value', { SecretId: original });
-      await aws(region, 'secretsmanager', 'put-secret-value', { SecretId: fresh, SecretString: freshRuntimeSecret(value.SecretString) });
+      await aws(region, 'secretsmanager', 'put-secret-value', { SecretId: fresh, SecretString: freshRuntimeSecret(value.SecretString, Boolean(service.sourcePublicSettings.KEEPER_PROFILE)) });
       console.log(`Configured ${service.name} for the fresh fleet; values omitted`);
     }
   } catch {
