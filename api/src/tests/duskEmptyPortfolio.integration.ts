@@ -128,3 +128,22 @@ test('batched zero income retains an independently hashed checkpoint for every o
       assert.equal(row.content_hash,sha256(canonicalJson([id,row.owner,row.source_hash,row.income])));}
   } finally {client.query=original;}
 }));
+
+test('catalog ranges cannot match a capture from a different revision and still detect archived conflicts',()=>transaction(async client=>{
+  const archived={...pin,revision:pin.revision+'-catalog',dusk:{...pin.dusk,idlCanonicalSha256:'7'.repeat(64)}};
+  const previous=portfolioRevisionIdentity(archived);
+  await client.query('INSERT INTO dusk_ingestion.protocol_identities(cluster,program_id,idl_hash,protocol_revision) VALUES($1,$2,$3,$4)',previous);
+  const evidence=emptyPortfolioFixture().emptyCatalog!.evidence;
+  const capture=await storePortfolioCapture(client,portfolioFixture({slot:evidence.slot}).source);
+  await client.query(`INSERT INTO dusk_ingestion.portfolio_market_catalog_observations
+    (cluster,program_id,idl_hash,protocol_revision,slot,blockhash,observed_at,source,content_hash)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[...previous,evidence.slot,evidence.blockhash,evidence.observedAt,
+      JSON.stringify(evidence),sha256(canonicalJson([previous,evidence]))]);
+  await assertMarketCatalogConsistency(client,[pin,archived]);
+  await client.query(`INSERT INTO dusk_ingestion.portfolio_capture_observations
+    (cluster,program_id,idl_hash,protocol_revision,source_min_slot,source_max_slot,capture_time,observed_at,deployment_identity_sha256,source,content_hash)
+    SELECT $1,$2,$3,$4,source_min_slot,source_max_slot,capture_time,observed_at,deployment_identity_sha256,source,content_hash
+    FROM dusk_ingestion.portfolio_capture_observations WHERE capture_id=$5`,[...previous,capture]);
+  await assertMarketCatalogConsistency(client,[pin]);
+  await assert.rejects(assertMarketCatalogConsistency(client,[pin,archived]),/contradictory finalized/);
+}));

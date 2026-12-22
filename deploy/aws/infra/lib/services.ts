@@ -12,7 +12,7 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as discovery from 'aws-cdk-lib/aws-servicediscovery';
 import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
-import type { FleetSettings, ParitySpec, ProtocolIdentity, ReleaseConfig, ServiceSpec } from './config.js';
+import { browserOriginsFor, type FleetSettings, type ParitySpec, type ProtocolIdentity, type ReleaseConfig, type ServiceSpec } from './config.js';
 import type { NetworkStack } from './network.js';
 
 export class RegistryStack extends Stack {
@@ -79,6 +79,12 @@ export class RuntimeSecretsStack extends Stack {
   }
 }
 
+/** DUSK_DB_POOL_MAX of a fleet beside the original (see ServicesStack). */
+export const FRESH_FLEET_POOLS: Readonly<Record<string, string>> = {
+  'dusk-api': '6', 'dusk-grpc': '4',
+  'dusk-market-activity': '3', 'dusk-portfolio-snapshots': '3', 'dusk-prices': '3', 'dusk-yield-claims': '3',
+};
+
 export class ServicesStack extends Stack {
   readonly services: Readonly<Record<string, ecs.BaseService>>;
   constructor(scope: Construct, id: string, props: StackProps & {
@@ -101,7 +107,8 @@ export class ServicesStack extends Stack {
       apiHostname: props.fleet?.apiHostname ?? 'api.dusk.omnipair.fi',
       grpcHostname: props.fleet?.grpcHostname ?? 'grpc.dusk.omnipair.fi',
       certificateArn: props.fleet?.certificateArn ?? props.config.apiCertificateArn,
-      browserOrigins: props.fleet?.browserOrigins ?? props.config.browserOrigins ?? ['https://beta.omnipair.fi'],
+      // The original fleet keeps main's allowlist; a fleet beside it names its own.
+      browserOrigins: props.fleet?.browserOrigins ?? browserOriginsFor(props.config),
     };
     // A fleet beside the original signs only with its own keeper wallets and
     // names only its own hLP market, never the original fleet's.
@@ -235,6 +242,11 @@ export class ServicesStack extends Stack {
         if (partners.length)
           environment.DUSK_PARTNER_ORIGINS = partners.map(([origin, sockets]) => `${origin}=${sockets}`).join(',');
       }
+      // A fleet beside the original shares its PostgreSQL server, and its
+      // database admits 30 sessions: API 6, each worker 3, gRPC 4 and the
+      // indexer's 5 come to 27, leaving the indexer's migration session.
+      const freshPool = props.fleet ? FRESH_FLEET_POOLS[spec.name] : undefined;
+      if (freshPool) Object.assign(environment, { DUSK_DB_POOL_MAX: freshPool }, spec.name === 'dusk-api' ? { DUSK_DB_POOL_MIN: '1' } : {});
       if (kind === 'grpc') {
         environment.GRPC_PORT = '50051'; environment.PORT = '50051';
         environment.ALLOWED_ORIGINS = fleet.browserOrigins.join(',');
@@ -324,7 +336,10 @@ export class ServicesStack extends Stack {
       const apiTarget = listener.addTargets('Api', {
         priority: 10, conditions: [elb.ListenerCondition.hostHeaders([fleet.apiHostname])],
         port: 3000, protocol: elb.ApplicationProtocol.HTTP,
-        targets: [services['dusk-api']], healthCheck: { path: '/api/dusk/v1/status', healthyHttpCodes: '200', interval: Duration.seconds(30) },
+        // Every image of a fleet beside the original serves /healthz, which
+        // does not depend on the shared database; the original fleet's older
+        // images serve only the status route.
+        targets: [services['dusk-api']], healthCheck: { path: props.fleet ? '/healthz' : '/api/dusk/v1/status', healthyHttpCodes: '200', interval: Duration.seconds(30) },
         deregistrationDelay: Duration.seconds(60),
       });
       const grpcWebTarget = listener.addTargets('GrpcWeb', {

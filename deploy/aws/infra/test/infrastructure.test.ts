@@ -8,7 +8,7 @@ import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
 import { FRESH_DATABASE, FRESH_KEEPER_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.js';
-import { assertDeployableProtocol, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { assertDeployableProtocol, browserOriginsFor, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8')) as ReleaseConfig;
 const context = JSON.parse(readFileSync(new URL('../cdk.context.json', import.meta.url), 'utf8'));
@@ -32,6 +32,7 @@ test('service parity, immutable images, network boundaries and isolated signer p
   const mainSecrets = new RuntimeSecretsStack(app, 'Secrets', { ...common, env: primaryEnv, services: mainSpecs });
   const westSecrets = new RuntimeSecretsStack(app, 'WestSecrets', { ...common, env: westEnv, services: westSpecs });
   const browserOrigins = ['https://beta.omnipair.fi', 'https://dusk-webapp-git-feat-test-omnipair.vercel.app'];
+  const expectedOrigins = [...browserOrigins, 'https://v2.omnipair.fi'].join(',');
   const hlpRecoveryMarket = 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795';
   const partnerOrigins = { 'https://partner.example': 16 };
   const protocol = loadProtocolIdentity();
@@ -54,8 +55,8 @@ test('service parity, immutable images, network boundaries and isolated signer p
     if (container.Name === 'dusk-hlp-recovery') assert.equal(market?.Value,hlpRecoveryMarket);
     else assert.equal(market,undefined,'hLP market selection must not leak to another profile');
   }
-  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, browserOrigins.join(','));
-  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, browserOrigins.join(','));
+  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, expectedOrigins);
+  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, expectedOrigins);
   assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'DUSK_PARTNER_ORIGINS').Value, 'https://partner.example=16');
   for (const task of fleetTasks) {
     const environment = task.Properties.ContainerDefinitions[0].Environment as any[];
@@ -97,7 +98,11 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.ok(!fleetSerialized.includes('"Privileged":true'));
   const webTargets = Object.entries(fleetTemplate.findResources('AWS::ElasticLoadBalancingV2::TargetGroup')) as [string, any][];
   const apiTarget = webTargets.find(([, resource]) => resource.Properties.Port === 3000);
+  // Every live image serves the status route; /healthz exists only in images
+  // built from this change, so the probe moves in a later change.
   assert.equal(apiTarget?.[1].Properties.HealthCheckPath, '/api/dusk/v1/status');
+  const apiApp = readFileSync(new URL('../../../../api/src/app.ts', import.meta.url), 'utf8');
+  assert.match(apiApp, /app\.get\('\/healthz'/);
   const apiRoutes = readFileSync(new URL('../../../../api/src/routes/v1/duskRoutes.ts', import.meta.url), 'utf8');
   assert.match(apiRoutes, /router\.get\(\s*'\/status'/, 'ALB probe must be a registered readiness route');
   const webTarget = webTargets.find(([, resource]) => resource.Properties.Port === 50051 && resource.Properties.ProtocolVersion === 'HTTP1');
@@ -199,6 +204,15 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.deepEqual(subjects.sort(), ['repo:omnipair@205608207/dusk-indexer@1335315149:ref:refs/heads/main', 'repo:omnipair@205608207/dusk-keepers@1335315268:ref:refs/heads/main']);
 });
 
+test('include V2 exactly once by default and when reusing an existing release list', () => {
+  const v2 = 'https://v2.omnipair.fi';
+  assert.deepEqual(browserOriginsFor({}), ['https://beta.omnipair.fi', v2]);
+  const browserOrigins = [v2, 'https://preview.omnipair.fi'];
+  assert.deepEqual(browserOriginsFor({ browserOrigins }), browserOrigins);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: [] }), /Invalid existing browser origins/);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: ['https://beta.omnipair.fi'], partnerOrigins: { [v2]: 16 } }), /Partner origins/);
+});
+
 test('configuration rejects shared wallets, extra signers and mismatched geography', () => {
   const copy = () => structuredClone(config) as any;
   const shared = copy(); shared.kms.leverage = shared.kms.lending;
@@ -211,7 +225,7 @@ test('configuration rejects shared wallets, extra signers and mismatched geograp
     const invalid = copy(); invalid.browserOrigins = [origin];
     assert.throws(() => validateConfig(invalid), /exact HTTPS/);
   }
-  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi']) {
+  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi', 'https://v2.omnipair.fi']) {
     const invalid = copy(); invalid.partnerOrigins = { [origin]: 16 };
     assert.throws(() => validateConfig(invalid), /Partner origins/);
   }
@@ -275,6 +289,12 @@ test('the fresh fleet runs beside the original one: own namespace, hostnames, ce
   assert.ok(environments.every(e => e.DUSK_PROGRAM_ID === loadProtocolIdentity().programId));
   assert.equal(environments.find(e => e.ALLOWED_ORIGINS)!.DUSK_API_URL, 'http://api.dusk-v2.internal:3000');
   assert.equal(environments.find(e => e.CORS_ORIGIN)!.CORS_ORIGIN, 'https://v2.omnipair.fi');
+  // Its pools fit the 30 sessions of dusk_mainnet_v2 beside the indexer's 5 and its migration session.
+  const pools = environments.map(e => Number(e.DUSK_DB_POOL_MAX ?? 0));
+  assert.equal(environments.filter(e => e.DUSK_DB_POOL_MAX).length, 6);
+  assert.ok(pools.reduce((a, b) => a + b, 0) + 5 + 1 <= 30);
+  const probes = (Object.values(template.findResources('AWS::ElasticLoadBalancingV2::TargetGroup')) as any[]).filter(t => t.Properties.Port === 3000);
+  assert.deepEqual(probes.map(t => t.Properties.HealthCheckPath), ['/healthz']);
 });
 
 test('the original fleet keeps the frozen identity it was released with', () => {

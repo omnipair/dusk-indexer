@@ -1,5 +1,12 @@
 import { readFileSync } from 'node:fs';
 
+export function browserOriginsFor(config: Pick<ReleaseConfig, 'browserOrigins'>): readonly string[] {
+  const configured = config.browserOrigins ?? ['https://beta.omnipair.fi'];
+  if (!Array.isArray(configured) || !configured.length) throw new Error('Invalid existing browser origins');
+  // Older release files include beta and verified previews but predate the V2 domain.
+  return [...new Set([...configured, 'https://v2.omnipair.fi'])];
+}
+
 export interface KmsIdentity {
   readonly keyArn: string;
   readonly publicKey: string;
@@ -123,15 +130,16 @@ export function validateConfig(config: ReleaseConfig): void {
     throw new Error('Compute regions must match the captured Railway locations');
   if (!config.apiCertificateArn.startsWith(`arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/`))
     throw new Error('API certificate must belong to the primary region and account');
-  if (config.browserOrigins && (!config.browserOrigins.length || config.browserOrigins.some(origin => {
+  const browserOrigins = browserOriginsFor(config);
+  if (browserOrigins.some(origin => {
     try { const url = new URL(origin); return url.protocol !== 'https:' || url.origin !== origin || url.hostname.includes('*'); }
     catch { return true; }
-  }))) throw new Error('Browser origins must be exact HTTPS origins');
+  })) throw new Error('Browser origins must be exact HTTPS origins');
   for (const [origin, sockets] of Object.entries(config.partnerOrigins ?? {})) {
     let exact = false;
     try { const url = new URL(origin); exact = url.protocol === 'https:' && url.origin === origin && !url.hostname.includes('*'); }
     catch { exact = false; }
-    if (!exact || (config.browserOrigins ?? ['https://beta.omnipair.fi']).includes(origin))
+    if (!exact || browserOrigins.includes(origin))
       throw new Error('Partner origins must be exact HTTPS origins outside browserOrigins');
     if (!Number.isSafeInteger(sockets) || sockets < 1 || sockets > 32)
       throw new Error('Partner socket budgets must be whole numbers from 1 to 32');
