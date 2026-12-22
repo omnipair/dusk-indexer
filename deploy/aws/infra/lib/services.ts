@@ -12,7 +12,7 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as discovery from 'aws-cdk-lib/aws-servicediscovery';
 import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
-import type { ParitySpec, ReleaseConfig, ServiceSpec } from './config.js';
+import type { ParitySpec, ProtocolIdentity, ReleaseConfig, ServiceSpec } from './config.js';
 import type { NetworkStack } from './network.js';
 
 export class RegistryStack extends Stack {
@@ -89,6 +89,7 @@ export class ServicesStack extends Stack {
     readonly parity: ParitySpec;
     readonly config: ReleaseConfig;
     readonly primary: boolean;
+    readonly protocol: ProtocolIdentity;
   }) {
     super(scope, id, props);
     const cluster = new ecs.Cluster(this, 'Cluster', {
@@ -188,10 +189,11 @@ export class ServicesStack extends Stack {
           ? ['JUPITER_API_KEY', 'BIRDEYE_API_KEY'] : [])];
       const environment: Record<string, string> = {
         ...spec.sourcePublicSettings,
-        NODE_ENV: 'production', DUSK_CLUSTER: 'mainnet-beta',
-        DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19',
-        DUSK_PROGRAM_ID: 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj',
-        DUSK_IDL_HASH: 'feaeb5ddbdec18a7b1c103fdc2e09730114c57f7c4948e5f6ce2ef50368e18a0',
+        // The identity of the vendored lock; each image refuses any other.
+        NODE_ENV: 'production', DUSK_CLUSTER: props.protocol.cluster,
+        DUSK_PROTOCOL_REVISION: props.protocol.revision,
+        DUSK_PROGRAM_ID: props.protocol.programId,
+        DUSK_IDL_HASH: props.protocol.idlHash,
         DUSK_DEVNET_MOCK_ORACLE_ENABLED: 'false',
         DUSK_BUILD_REVISION: indexerCommit.valueAsString,
       };

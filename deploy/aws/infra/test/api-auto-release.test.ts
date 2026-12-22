@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  RELEASE_ALARM_NAMES, alarmProblems, assertReadyToExecute, classifyChangedFiles, decideApiAutoDeploy, prepareApiRelease,
+  RELEASE_ALARM_NAMES, alarmProblems, assertReadyToExecute, classifyChangedFiles, decideApiAutoDeploy, prepareApiRelease, protocolReleaseProblem,
   publishedCommit, renderAutoDeployMarkdown, rolloutProblems,
 } from '../lib/api-release.js';
 
@@ -54,7 +54,7 @@ test('every path Dockerfile.dusk-api copies is classified, so a new image input 
   const sources = dockerfile.split('\n').filter(line => /^\s*COPY\s/.test(line) && !/--from=/.test(line))
     .flatMap(line => line.trim().split(/\s+/).slice(1).filter(token => !token.startsWith('--')).slice(0, -1));
   assert.deepEqual(sources.sort(), ['api/package-lock.json', 'api/package-lock.json', 'api/package.json', 'api/package.json',
-    'api/public', 'api/src', 'api/tsconfig.json', 'protocol'].sort(), 'update API_IMAGE_FILES with any new COPY source');
+    'api/public', 'api/src', 'api/tsconfig.json', 'api/vendor', 'api/vendor', 'protocol'].sort(), 'update API_IMAGE_FILES with any new COPY source');
   for (const source of sources) {
     const sample = /\.[a-z]+$/.test(source) ? source : `${source}/sample.ts`;
     const { api, held } = classifyChangedFiles([sample]);
@@ -130,4 +130,18 @@ test('the automatic release summary says why it held and what a human must relea
   assert.match(released, /Automatic API release: released/);
   const failed = renderAutoDeployMarkdown({ decision: decide(['api/src/index.ts']), outcome: 'rolled back', steps: [], problems: ['smoke failed'] });
   assert.match(failed, /\*\*Problems:\*\*\n- smoke failed/);
+});
+
+test('an image whose protocol pin is not verified on chain is held, and only a deployed pin passes', () => {
+  const lock = (status?: string) => JSON.stringify({ revision: 'mainnet-2026-12-22', ...(status ? { status } : {}) });
+  assert.equal(protocolReleaseProblem(lock('deployed')), null);
+  for (const text of [lock('candidate'), lock(), '{', null])
+    assert.ok(protocolReleaseProblem(text), `must hold ${text}`);
+  assert.match(protocolReleaseProblem(lock('candidate'))!, /mainnet-2026-12-22 with status candidate/);
+  const held = decideApiAutoDeploy({ liveCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), relation: 'descendant',
+    files: ['api/src/app.ts'], protocolProblem: protocolReleaseProblem(lock('candidate')) });
+  assert.equal(held.action, 'hold');
+  assert.match(held.reason, /not verified on chain/);
+  assert.equal(decideApiAutoDeploy({ liveCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), relation: 'descendant',
+    files: ['api/src/app.ts'], protocolProblem: null }).action, 'deploy');
 });

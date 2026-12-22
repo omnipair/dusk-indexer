@@ -38,6 +38,48 @@ export interface ParitySpec {
 
 export const SIGNING_PROFILES = ['lending', 'leverage', 'hlp-recovery', 'auction-arbitrage', 'lifecycle'] as const;
 
+/** The protocol identity every service runs: read from the vendored lock, so
+ * the stack and the images built from the same commit can never disagree. */
+export interface ProtocolIdentity {
+  readonly status: string;
+  readonly revision: string;
+  readonly cluster: string;
+  readonly programId: string;
+  readonly idlHash: string;
+  readonly delegateProgramId: string;
+}
+
+export function loadProtocolIdentity(path: URL = new URL('../../../../protocol/protocol.lock.json', import.meta.url)): ProtocolIdentity {
+  const lock = JSON.parse(readFileSync(path, 'utf8')) as {
+    status?: unknown; revision?: unknown; cluster?: { name?: unknown };
+    programs?: { name?: unknown; programId?: unknown; idl?: { canonicalSha256?: unknown } }[];
+  };
+  const program = (name: string) => lock.programs?.find(row => row.name === name);
+  const dusk = program('dusk'), delegate = program('leverage_delegate');
+  const identity = {
+    status: String(lock.status ?? 'unknown'), revision: String(lock.revision ?? ''), cluster: String(lock.cluster?.name ?? ''),
+    programId: String(dusk?.programId ?? ''), idlHash: String(dusk?.idl?.canonicalSha256 ?? ''), delegateProgramId: String(delegate?.programId ?? ''),
+  };
+  if (identity.cluster !== 'mainnet-beta' || !/^mainnet-\d{4}-\d{2}-\d{2}$/.test(identity.revision)
+    || ![identity.programId, identity.delegateProgramId].every(id => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(id))
+    || !/^[0-9a-f]{64}$/.test(identity.idlHash))
+    throw new Error('protocol/protocol.lock.json does not pin a mainnet Dusk release');
+  return identity;
+}
+
+/**
+ * The services stack deploys only a release whose programs were verified on
+ * chain (`status: deployed`, written by api/scripts/pin-dusk-release.mjs
+ * promote). A candidate pin synthesizes only with the explicit context
+ * `allowCandidateProtocol=true`, which CI uses to test the template and which a
+ * production deploy never passes.
+ */
+export function assertDeployableProtocol(identity: ProtocolIdentity, allowCandidate: boolean): void {
+  if (identity.status === 'deployed' || allowCandidate) return;
+  throw new Error(`Protocol pin ${identity.revision} is ${identity.status}; its programs are not verified on chain. `
+    + 'Promote it before deploying services (or pass -c allowCandidateProtocol=true to synthesize only).');
+}
+
 export function loadParity(): ParitySpec {
   return JSON.parse(readFileSync(new URL('../../railway-parity.json', import.meta.url), 'utf8')) as ParitySpec;
 }

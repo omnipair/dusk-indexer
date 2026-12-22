@@ -1,6 +1,6 @@
 import { App, Tags } from 'aws-cdk-lib';
 import { readFileSync } from 'node:fs';
-import { loadParity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { assertDeployableProtocol, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
@@ -34,8 +34,11 @@ new ReleaseAccessStack(app, 'DuskReleaseAccessSingapore', { ...common, env: prim
 // Foundation creation and secret/image preparation precede task creation.
 // Runtime custody and protocol checks remain enforced by the keeper binary.
 if (app.node.tryGetContext('services') === true || app.node.tryGetContext('services') === 'true') {
-  const fleet = new ServicesStack(app, 'DuskServicesSingapore', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainServices, parity, config, primary: true });
-  const indexer = new ServicesStack(app, 'DuskIndexerOregon', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: indexerServices, parity, config, primary: false });
+  const protocol = loadProtocolIdentity();
+  const allowCandidate = app.node.tryGetContext('allowCandidateProtocol');
+  assertDeployableProtocol(protocol, allowCandidate === true || allowCandidate === 'true');
+  const fleet = new ServicesStack(app, 'DuskServicesSingapore', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainServices, parity, config, primary: true, protocol });
+  const indexer = new ServicesStack(app, 'DuskIndexerOregon', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: indexerServices, parity, config, primary: false, protocol });
   fleet.addStackDependency(database);
   fleet.addStackDependency(peering);
   indexer.addStackDependency(database);

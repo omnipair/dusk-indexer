@@ -7,7 +7,7 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
-import { loadParity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { assertDeployableProtocol, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8')) as ReleaseConfig;
 const context = JSON.parse(readFileSync(new URL('../cdk.context.json', import.meta.url), 'utf8'));
@@ -33,8 +33,9 @@ test('service parity, immutable images, network boundaries and isolated signer p
   const browserOrigins = ['https://beta.omnipair.fi', 'https://dusk-webapp-git-feat-test-omnipair.vercel.app'];
   const hlpRecoveryMarket = 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795';
   const partnerOrigins = { 'https://partner.example': 16 };
-  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true });
-  const indexer = new ServicesStack(app, 'Indexer', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: westSpecs, parity, config, primary: false });
+  const protocol = loadProtocolIdentity();
+  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true, protocol });
+  const indexer = new ServicesStack(app, 'Indexer', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: westSpecs, parity, config, primary: false, protocol });
   app.synth();
   const fleetTemplate = Template.fromStack(fleet);
   const indexerTemplate = Template.fromStack(indexer);
@@ -113,6 +114,10 @@ test('service parity, immutable images, network boundaries and isolated signer p
       const container = task.Properties.ContainerDefinitions[0];
       assert.equal(container.Image['Fn::Join'][0], '@');
       assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_CLUSTER').Value, 'mainnet-beta');
+      // Every task runs exactly the vendored lock's identity, never a literal.
+      for (const [name, value] of [['DUSK_PROTOCOL_REVISION', protocol.revision], ['DUSK_PROGRAM_ID', protocol.programId], ['DUSK_IDL_HASH', protocol.idlHash]])
+        assert.equal(container.Environment.find((e: any) => e.Name === name).Value, value);
+      assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_ALLOW_CANDIDATE_PROTOCOL'), undefined, 'production never admits a candidate pin');
       assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_DEVNET_MOCK_ORACLE_ENABLED').Value, 'false');
       const profile = container.Environment.find((e: any) => e.Name === 'KEEPER_PROFILE');
       if (profile) {
@@ -236,4 +241,13 @@ test('approved budget and notification destinations stay separate from source ma
   Template.fromStack(stack).resourceCountIs('AWS::Budgets::Budget', 0);
   const policy = JSON.parse(readFileSync(new URL('../bootstrap-execution-policy.json', import.meta.url), 'utf8'));
   assert.ok(policy.Statement.some((s: any) => s.Effect === 'Deny' && s.Action.includes('kms:Sign') && s.Action.includes('kms:ScheduleKeyDeletion')));
+});
+
+test('services deploy only a release verified on chain; a candidate synthesizes only on request', () => {
+  const protocol = loadProtocolIdentity();
+  assert.ok(['candidate', 'deployed'].includes(protocol.status));
+  assert.doesNotThrow(() => assertDeployableProtocol({ ...protocol, status: 'deployed' }, false));
+  assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, false), /is candidate; its programs are not verified on chain/);
+  assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'unknown' }, false), /not verified/);
+  assert.doesNotThrow(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, true));
 });

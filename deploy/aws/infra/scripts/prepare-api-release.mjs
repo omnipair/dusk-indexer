@@ -21,7 +21,7 @@ import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   COMMIT_PATTERN, DIGEST_PATTERN, RELEASE_ALARM_NAMES, alarmProblems, assertReadyToExecute, decideApiAutoDeploy,
-  prepareApiRelease, publishedCommit, renderApiReleaseMarkdown, renderAutoDeployMarkdown, rolloutProblems, selectApiImage,
+  prepareApiRelease, protocolReleaseProblem, publishedCommit, renderApiReleaseMarkdown, renderAutoDeployMarkdown, rolloutProblems, selectApiImage,
   summarizeChangeSet, validateApiChangeSet,
 } from '../lib/api-release.ts';
 
@@ -110,6 +110,12 @@ const details = values['api-digest'] ? describeImage(values['api-digest'])
   : aws('ecr', 'describe-images', '--repository-name', repository, '--filter', 'tagStatus=TAGGED').imageDetails;
 const image = selectApiImage(details ?? [], values['api-digest'] ? { digest: values['api-digest'] } : { commit: values.commit });
 if (auto && image.commit !== values.commit) throw Error(`API image ${image.digest} was built from ${image.commit}, not ${values.commit}`);
+// An image whose protocol pin is not verified on chain is never released, by
+// hand or automatically: it would point production at programs that may not exist.
+const lockAtImage = spawnSync('git', ['-C', resolve(values['repo-dir'] ?? '.'), 'show', `${image.commit}:protocol/protocol.lock.json`],
+  { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+const protocolProblem = protocolReleaseProblem(lockAtImage.status === 0 ? lockAtImage.stdout : null);
+if (protocolProblem && !auto) throw Error(protocolProblem);
 
 const summary = { stack: STACK, image: { repository, ...image }, executed: false };
 let plan;
@@ -152,6 +158,7 @@ if (auto) {
   const relation = liveCommit ? relationOf(liveCommit, image.commit) : null;
   const decision = decideApiAutoDeploy({
     liveCommit, targetCommit: image.commit, relation, files: relation === 'descendant' ? changedFiles(liveCommit, image.commit) : [],
+    protocolProblem,
   });
   summary.autoDeploy = { decision, steps: [], problems: [] };
   output('action', decision.action);
