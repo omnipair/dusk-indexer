@@ -151,6 +151,11 @@ test('the preview may accrue the borrow index past the stored account, never beh
   const behind = fixture();
   nativeFields(behind.preview.quote).borrow_index_nad = 1_099_999_999n;
   assert.throws(() => assertPortfolioPreviewState(behind.market,behind.preview),/index/);
+  // Reserves and the srLP supply the update moves are not refused.
+  const moved = fixture();
+  nativeFields(moved.preview.base).live_reserve = 101n*1_000_000_000n;
+  nativeFields(moved.preview.quote).srlp_supply = 1_000_001n;
+  assert.doesNotThrow(() => assertPortfolioPreviewState(moved.market,moved.preview));
 });
 
 test('wide virtual reserves stay exact while physical cash keeps its u64 bound',() => {
@@ -158,8 +163,9 @@ test('wide virtual reserves stay exact while physical cash keeps its u64 bound',
   nativeFields(nativeFields(f.market.base_side).reserves).live_reserve=wide;
   nativeFields(f.preview.base).live_reserve=wide;
   assert.doesNotThrow(() => assertPortfolioPreviewState(f.market,f.preview));
+  // The preview is the updated state of the same bank; its reserves may move.
   nativeFields(f.preview.base).live_reserve=wide+1n;
-  assert.throws(() => assertPortfolioPreviewState(f.market,f.preview),/reserves differ/);
+  assert.doesNotThrow(() => assertPortfolioPreviewState(f.market,f.preview));
   nativeFields(f.preview.base).live_reserve=wide;
   nativeFields(nativeFields(f.market.base_side).reserves).cash_reserve=wide;
   nativeFields(f.preview.base).cash_reserve=wide;
