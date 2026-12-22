@@ -1,3 +1,4 @@
+import { assertServableProtocol } from '../config/duskProtocol';
 import { runDevnetMockPublisher } from '../services/duskMockOraclePublisher';
 import pool from '../config/database';
 import { coalescedDrain, drainOnEvents } from '../services/duskEventDrain';
@@ -6,6 +7,8 @@ import { portfolioPriceRepairWake } from '../services/duskPortfolioPriceRepairWo
 import { isFatalPortfolioError } from '../services/duskPortfolioWorker';
 
 async function main() {
+  // Never project from or for a protocol pin whose programs are not verified on chain.
+  assertServableProtocol();
   if (!process.env.DATABASE_URL?.trim()) throw new Error('DATABASE_URL is required');
   // Program prices come from post-swap snapshots at read time. This worker
   // records provider quotes for market assets on events and while idle.

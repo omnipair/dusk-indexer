@@ -128,6 +128,18 @@ if (mode === 'candidate') {
     const authority = new PublicKey(read.data.subarray(13, 45)).toBase58();
     if (name === 'dusk') payload = allocated;
     const checked = before.programs.find(entry => entry.name === name);
+    // ProgramData records the LAST deploy. History starts at the first one, so
+    // an upgrade after it would silently drop earlier events: refuse instead.
+    // Only deploys, upgrades and authority changes name ProgramData.
+    let oldest = null;
+    for (let page = await rpc.getSignaturesForAddress(programData, { limit: 1000 }, 'finalized'); page.length;) {
+      oldest = page.filter(entry => entry.err === null).at(-1) ?? oldest;
+      if (page.length < 1000) break;
+      page = await rpc.getSignaturesForAddress(programData, { limit: 1000, before: page.at(-1).signature }, 'finalized');
+    }
+    assert.ok(oldest, `${name}: no finalized deployment transaction for its ProgramData`);
+    assert.equal(oldest.slot, Number(checked.deploymentSlot),
+      `${name} was upgraded after its first deployment at slot ${oldest.slot}; pin that deployment and record the upgrade in compatible-deployment.json`);
     programs.push(programRow(name, row, sha(allocated), {
       deploySlot: Number(checked.deploymentSlot), upgradeAuthority: authority, allocatedBinaryBytes: allocated.length,
     }));

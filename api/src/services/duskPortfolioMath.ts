@@ -175,6 +175,12 @@ export function projectPortfolioComponent(input: PortfolioPriceSource & {
     const debtSide = unsigned(state.debt_asset,1n) === 0n ? 'base' : 'quote';
     add(debtSide === 'base' ? 'quote' : 'base',unsigned(state.collateral_amount,U64),'asset');
     if (preview) add(debtSide,unsigned(indexedPortfolioDebt(state.debt_shares,indexOf(market,debtSide)),U64),'debt');
+    // A payout the outflow breaker parked is owed to the owner in the debt
+    // token until withdrawn; a fully closed position may hold only that.
+    if (state.parked_payout !== undefined && state.parked_payout !== null) {
+      const parked = unsigned(state.parked_payout,U64);
+      if (parked > 0n) add(debtSide,parked,'asset');
+    }
     // margin_amount and open_notional are cost-basis fields, not extra assets.
   } else {
     const holding = unsigned(state.amount,U64),mint = nativeKey(state.mint);

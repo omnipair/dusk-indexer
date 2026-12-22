@@ -58,6 +58,11 @@ fields were added, not renamed, except where marked **breaking**.
 - Leverage cash flows (PnL) count `ParkedPayoutWithdrawn.received` as paid to
   the owner. A parked balance not yet withdrawn is not in `withdrawnRaw`; add
   the position's `parked_payout` to its equity when showing PnL.
+- Leverage valuations add `parkedPayoutRaw`: what a close leaves parked
+  (including any parked earlier). The owner's close value is
+  `netOutputRaw + parkedPayoutRaw`. A close the breaker parks no longer fails.
+- Portfolio snapshots value a position's parked payout as an asset in the debt
+  token, and keep a fully closed position while it still holds one.
 - **Frozen deployment (read-only)**:
   - `GET /api/dusk/v1/frozen-deployment` → `dusk-frozen-deployment.v1`: identity
     (old IDs, `sdk: @omnipair/dusk-sdk@3.0.1`), snapshot header, and the frozen
@@ -65,11 +70,20 @@ fields were added, not renamed, except where marked **breaking**.
   - `GET /api/dusk/v1/frozen-deployment/owners/:owner` → every frozen account of
     the wallet (positions, orders, delegations, yield and exit accounts), each
     with decoded `snapshot` and `live` state. `live.closed=true` once exited.
+    Each account names the `layout` it decoded with (19, or 17 for an account
+    still in the older layout); an account whose size fits neither is named
+    but not decoded. Later captures add accounts created since
+    (`snapshot.captures`, `snapshot.throughSlot`).
   - 503 until the one-time snapshot is captured (runbook step 5.6). Build exits
     with SDK 3.0.1 against the old program IDs; LP holders read their LP token
     balances for the frozen markets' mints.
 
 ## Not covered yet
+
+- The open-position views ignore `RepaidLeveragePartlyWithdrawn` (a partial
+  withdrawal of repaid leverage collateral); the account read stays exact.
+- `OperatorRevenueAccount` has the same size under layouts 17 and 19, so a
+  frozen one still in layout 17 would decode with layout 19's fields.
 
 - `/history/events` does not list `ParkedPayoutWithdrawn`, `OutflowCapUpdated`
   or `RepaidLeveragePartlyWithdrawn`.

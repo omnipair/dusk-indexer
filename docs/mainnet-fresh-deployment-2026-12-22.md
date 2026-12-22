@@ -71,7 +71,8 @@ DUSK_RPC_URL=<mainnet rpc> node api/scripts/pin-dusk-release.mjs promote /tmp/du
 
 It reads both programs, their ProgramData and IDL accounts at finalized
 commitment, requires the release bundle's exact bytes and IDLs and the
-deployer (or later Ledger) authority, and writes `status: deployed`, the real
+deployer (or later Ledger) authority, refuses a program upgraded after its
+first deployment (history would start too late), and writes `status: deployed`, the real
 deploy slots, the on-chain payload as the quote runtime, the Rust constants and
 the price references. If the SDK is not on npm yet it refuses unless
 `DUSK_ALLOW_UNPUBLISHED_SDK=1`; then the vendored tarball stays. Once 4.0.0 is
@@ -120,8 +121,14 @@ from the new deploy slot, which is a few minutes of chain.
 
    Each refuses unless AWS's computed scope is only the non-keeper task
    definitions and their services. Keepers keep their image and the frozen
-   identity: they move with dusk-keepers#35. Review `cutover-plan.json`
-   (`from`/`to`) and `reviewed-change-set.json`.
+   identity: they move with dusk-keepers#35 (their reads of `indexerCommit`
+   are pinned to the deployed value). The preparer requires every image the
+   services run, checks each digest was published for `--commit`, and that
+   commit's lock is this deployed pin; a change set AWS scopes wider is
+   deleted. Review `cutover-plan.json` (`from`/`to`) and `reviewed-change-set.json`.
+   The API and the daemon also refuse a task identity that differs from their
+   own lock, and an API-only release of an image pinning another identity is
+   refused: this cutover is the only way to move identities.
 
 2. **Final backup of the frozen database** (SSM session on the database host):
 
@@ -170,8 +177,10 @@ from the new deploy slot, which is a few minutes of chain.
      --overrides '{"containerOverrides":[{"name":"dusk-api","command":["node","dist/scripts/duskFrozenDeploymentSnapshot.js"]}]}'
    ```
 
-   It stores every account both frozen programs own at finalized commitment. A
-   second run stores nothing.
+   It stores every account both frozen programs own at finalized commitment.
+   Run it again (for example daily for the first weeks): the frozen programs
+   stay live, and each run adds only accounts created since. Stored rows never
+   change.
 
 ## 6. Verify
 

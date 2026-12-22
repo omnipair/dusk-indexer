@@ -26,21 +26,27 @@ export function quoteHistorySelection(query: QuoteHistoryQuery) {
   return { market: query.market,side: query.side,since: new Date(since).toISOString(),until: new Date(until).toISOString(),
     resolutionSeconds: query.resolutionSeconds };
 }
+/** A positive NAD price as a decimal string. NAD prices are 1e18 prices
+ * floored, so a quote-side price can exceed u64: up to u128. */
 export function nadPrice(value: string): string {
-  if (!/^(0|[1-9]\d{0,19})$/.test(value) || BigInt(value)>(1n<<64n)-1n || BigInt(value)===0n)
+  if (!/^(0|[1-9]\d{0,38})$/.test(value) || BigInt(value)>(1n<<128n)-1n || BigInt(value)===0n)
     throw new Error('Invalid positive program quote');
   const n = BigInt(value);
   return `${n/1_000_000_000n}.${(n%1_000_000_000n).toString().padStart(9,'0')}`.replace(/0+$/,'').replace(/\.$/,'');
 }
-/** A swap's pre-trade price on `side`, in NAD. `SwapExecuted.start_price_nad`
- * is the base price the swap was quoted at; the program's quote-side price is
- * floor(1e18 / base price). An absent or zero price is unavailable. */
-export function sideStartPriceNad(baseStartNad: string | null, side: 'base' | 'quote'): string | null {
-  if (baseStartNad === null) return null;
-  if (!/^(0|[1-9]\d{0,19})$/.test(baseStartNad) || BigInt(baseStartNad)>(1n<<64n)-1n)
+/** A swap's pre-trade price on `side`, in NAD, from `SwapExecuted.start_price_e18`
+ * (an earlier layout's `start_price_nad` arrives scaled to 1e18): the base
+ * price the swap was quoted at. The quote side is its reciprocal at 1e18
+ * (`PriceMath::invert`, never below one unit), floored to NAD only after
+ * inverting. An absent or zero price is unavailable. */
+export function sideStartPriceNad(baseStartE18: string | null, side: 'base' | 'quote'): string | null {
+  if (baseStartE18 === null) return null;
+  if (!/^(0|[1-9]\d{0,38})$/.test(baseStartE18) || BigInt(baseStartE18)>(1n<<128n)-1n)
     throw new Error('Invalid program start price');
-  const base = BigInt(baseStartNad);
-  const price = base === 0n ? 0n : side === 'base' ? base : 1_000_000_000_000_000_000n/base;
+  const base = BigInt(baseStartE18);
+  if (base === 0n) return null;
+  const inverted = 10n**36n/base;
+  const price = (side === 'base' ? base : inverted > 0n ? inverted : 1n)/1_000_000_000n;
   return price === 0n ? null : price.toString();
 }
 type QuoteProjection = {
@@ -114,9 +120,9 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
   ), candles AS (
     -- The snapshot payload omits the start price. Read it from the open's own
     -- observation, one primary-key lookup per bucket (1e18 since layout 25, at NAD floored).
-    SELECT buckets.*,(SELECT COALESCE(div((o.decoded_payload->>'start_price_e18')::numeric,1000000000)::text,
-        o.decoded_payload->>'start_price_nad') FROM dusk_ingestion.event_observations o
-        WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_nad
+    SELECT buckets.*,(SELECT COALESCE(o.decoded_payload->>'start_price_e18',
+        ((o.decoded_payload->>'start_price_nad')::numeric*1000000000)::text) FROM dusk_ingestion.event_observations o
+        WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_e18
     FROM buckets
   ) SELECT row_to_json(coverage) AS coverage,row_to_json(counts) AS counts,
       COALESCE((SELECT json_agg(candles ORDER BY time) FROM candles),'[]'::json) AS buckets
@@ -126,9 +132,9 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
   const { coverage,counts,buckets } = selection.rows[0];
   if (coverage.bindings>1) throw new Error('FINALIZED_INVARIANT: market quote bindings changed');
   const candles = (buckets as { time: string; samples: string; first_slot: string; last_slot: string; open: never; high: never;
-    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_nad: string | null }[]).map(row => {
+    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_e18: string | null }[]).map(row => {
     // openStart describes the same capture as open, at the swap's pre-trade price.
-    const open = witness(row.open),start = sideStartPriceNad(row.open_start_nad,query.side);
+    const open = witness(row.open),start = sideStartPriceNad(row.open_start_e18,query.side);
     return { time: Number(row.time),samples: row.samples,firstSourceSlot: row.first_slot,lastSourceSlot: row.last_slot,
       open,openStart: start === null ? null : { ...open,price: nadPrice(start) },
       high: witness(row.high),low: witness(row.low),close: witness(row.close),

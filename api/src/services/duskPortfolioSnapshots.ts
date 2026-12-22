@@ -84,6 +84,13 @@ export async function readPortfolioCatalog(client: PoolClient,allowEmpty=false,r
     UNION ALL SELECT position,market,owner,'leverage',last_slot::text,NULL,idl_hash,protocol_revision
       FROM dusk_ingestion.streamed_leverage_positions WHERE ${programFilter} AND open
         AND position IS NOT NULL AND owner IS NOT NULL AND market IS NOT NULL
+    -- A closed position still holding a parked payout keeps its account and value.
+    UNION ALL SELECT p.position,p.market,p.owner,'leverage',p.last_slot::text,NULL,p.idl_hash,p.protocol_revision
+      FROM dusk_ingestion.streamed_parked_payouts p WHERE p.cluster=$1 AND p.program_id=$2 AND p.idl_hash=$3 AND p.protocol_revision=$4
+        AND p.position IS NOT NULL AND p.owner IS NOT NULL AND p.market IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM dusk_ingestion.streamed_leverage_positions l WHERE l.cluster=p.cluster
+          AND l.program_id=p.program_id AND l.idl_hash=p.idl_hash AND l.protocol_revision=p.protocol_revision
+          AND l.position=p.position AND l.open)
     UNION ALL SELECT NULL,market,owner,kind,last_slot::text,lp_mint,idl_hash,protocol_revision
       FROM dusk_ingestion.streamed_lp_balances WHERE ${programFilter} AND amount>0
         AND lp_mint IS NOT NULL AND owner IS NOT NULL AND market IS NOT NULL`,active);

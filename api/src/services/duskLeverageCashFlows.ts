@@ -44,6 +44,9 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
       // when it is paid. It changes no collateral or debt.
       if (row.eventName === 'ParkedPayoutWithdrawn') {
         const p = row.payload;
+        // A withdrawal that closed the account ended an earlier life of this
+        // address: the open position being valued cannot have closed.
+        if (p.closed === true) continue;
         if (!Number.isSafeInteger(row.slot) || p.market!==position.market || p.owner!==owner || row.slot>sourceSlot
           || p.debt_asset_mint!==initial.debt_asset_mint) return unavailable();
         withdrawn += amount(p.received);

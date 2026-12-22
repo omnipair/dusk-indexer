@@ -79,10 +79,21 @@ export async function currentParkedPayouts(owner: string, deps: { db?: Pool | Po
   const db = deps.db ?? pool;
   const stream = await readStreamCursor(db as PoolClient);
   const streamSlot = Number(stream?.throughSlot ?? 0);
-  const rows = await db.query<Candidate>(`SELECT position,market,debt_asset_mint,last_event,last_slot::text
-      FROM dusk_ingestion.streamed_parked_payouts
-      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND owner=$5
-      ORDER BY last_slot DESC,position LIMIT $6`,
+  // The view's selection, with the owner filter applied before the per-position
+  // latest event (a position's owner never changes), so one owner reads only
+  // its own park and withdraw events.
+  const rows = await db.query<Candidate>(`SELECT position,market,debt_asset_mint,last_event,last_slot::text FROM (
+      SELECT DISTINCT ON (payload->>'position') payload->>'position' AS position,payload->>'market' AS market,
+        payload->>'debt_asset_mint' AS debt_asset_mint,event_name AS last_event,slot AS last_slot,
+        CASE WHEN event_name='ParkedPayoutWithdrawn' THEN (payload->>'remaining')::numeric END AS last_remaining,
+        CASE WHEN event_name='ParkedPayoutWithdrawn' THEN (payload->>'closed')::boolean ELSE false END AS last_closed
+      FROM dusk_ingestion.streamed_events
+      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND payload->>'owner'=$5
+        AND ((event_name IN ('LeveragePositionClosed','LeveragePositionUpdated') AND COALESCE((payload->>'parked')::numeric,0)>0)
+          OR event_name='ParkedPayoutWithdrawn')
+      ORDER BY payload->>'position',slot DESC,observation_id DESC) latest
+    WHERE NOT last_closed AND COALESCE(last_remaining,1)>0
+    ORDER BY last_slot DESC,position LIMIT $6`,
     [pin.cluster, pin.dusk.programId, pin.dusk.idlCanonicalSha256, pin.revision, key, MAX_PARKED_POSITIONS + 1]);
   if (rows.rows.length > MAX_PARKED_POSITIONS) throw Object.assign(new Error('Too many parked positions to read at once'), { status: 503 });
   if (!rows.rows.length) return { schemaVersion: 'dusk-parked-payouts.v1', owner: key, sourceSlot: streamSlot, streamSlot, positions: [] };

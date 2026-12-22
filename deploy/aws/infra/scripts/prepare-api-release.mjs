@@ -114,7 +114,10 @@ if (auto && image.commit !== values.commit) throw Error(`API image ${image.diges
 // hand or automatically: it would point production at programs that may not exist.
 const lockAtImage = spawnSync('git', ['-C', resolve(values['repo-dir'] ?? '.'), 'show', `${image.commit}:protocol/protocol.lock.json`],
   { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-const protocolProblem = protocolReleaseProblem(lockAtImage.status === 0 ? lockAtImage.stdout : null);
+const liveApiEnvironment = Object.fromEntries((Object.values(live.Resources)
+  .filter(r => r.Type === 'AWS::ECS::TaskDefinition').flatMap(r => r.Properties?.ContainerDefinitions ?? [])
+  .find(c => c.Name === 'dusk-api')?.Environment ?? []).map(e => [e.Name, e.Value]));
+const protocolProblem = protocolReleaseProblem(lockAtImage.status === 0 ? lockAtImage.stdout : null, liveApiEnvironment);
 if (protocolProblem && !auto) throw Error(protocolProblem);
 
 const summary = { stack: STACK, image: { repository, ...image }, executed: false };

@@ -39,12 +39,13 @@ if (!values.commit) throw Error('--commit (the promoted main commit the images w
 const identity = loadProtocolIdentity();
 const directory = resolve(values['output-dir']);
 mkdirSync(directory, { recursive: true, mode: 0o700 });
-const aws = (...args) => {
-  const r = spawnSync('aws', [...args, '--profile', values.profile, '--region', region, '--no-cli-pager', '--output', 'json'],
+const awsIn = (where, ...args) => {
+  const r = spawnSync('aws', [...args, '--profile', values.profile, '--region', where, '--no-cli-pager', '--output', 'json'],
     { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
   if (r.status !== 0) throw Error(r.stderr || 'AWS request failed');
   return JSON.parse(r.stdout || '{}');
 };
+const aws = (...args) => awsIn(region, ...args);
 const save = (name, value) => { const path = join(directory, name); writeFileSync(path, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 }); return path; };
 if (aws('sts', 'get-caller-identity').Account !== '009853298730') throw Error('Unexpected AWS account');
 const stack = aws('cloudformation', 'describe-stacks', '--stack-name', values.stack).Stacks[0];
@@ -53,13 +54,34 @@ const original = aws('cloudformation', 'get-template', '--stack-name', stack.Sta
 const source = typeof original === 'string' ? JSON.parse(original) : original;
 save('template-before.json', source);
 save('stack-before.json', stack);
+// The images must carry exactly this pin: the commit they were built from
+// pins the same deployed identity as this checkout, and each digest was
+// published by the main image workflow for that commit (<commit>-<run>-<attempt>).
+const lockAtCommit = spawnSync('git', ['show', `${values.commit}:protocol/protocol.lock.json`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+if (lockAtCommit.status !== 0) throw Error(`Cannot read protocol/protocol.lock.json at ${values.commit}; fetch it first`);
+const pinned = JSON.parse(lockAtCommit.stdout);
+const pinnedDusk = pinned.programs?.find(p => p.name === 'dusk');
+if (pinned.status !== 'deployed' || pinned.revision !== identity.revision || pinnedDusk?.programId !== identity.programId
+  || pinnedDusk?.idl?.canonicalSha256 !== identity.idlHash)
+  throw Error(`The images' commit ${values.commit} does not pin this deployed protocol`);
+const registry = awsIn('ap-southeast-1', 'cloudformation', 'describe-stacks', '--stack-name', 'DuskRegistry').Stacks[0];
+const repositoryOf = kind => /\/([a-z0-9._/-]+)$/.exec(registry.Outputs.find(o => o.OutputKey === `${kind}Repository`)?.OutputValue ?? '')?.[1];
+for (const [kind, digest] of [['api', values['api-digest']], ['grpc', values['grpc-digest']], ['indexer', values['indexer-digest']]]) {
+  if (!digest) continue;
+  const repository = repositoryOf(kind);
+  if (!repository) throw Error(`DuskRegistry has no ${kind}Repository output`);
+  const detail = awsIn('ap-southeast-1', 'ecr', 'describe-images', '--repository-name', repository, '--image-ids', `imageDigest=${digest}`).imageDetails?.[0];
+  if (!detail?.imageTags?.some(tag => tag.startsWith(`${values.commit}-`)))
+    throw Error(`${kind} image ${digest} was not published for ${values.commit}`);
+}
 const plan = prepareProtocolCutover(source, stack.Parameters, identity, {
   api: values['api-digest'], grpc: values['grpc-digest'], indexer: values['indexer-digest'], commit: values.commit,
 });
 const file = save('cutover-template.json', plan.template);
 const parameterFile = save('cutover-parameters.json', plan.parameters);
-const result = { stack: stack.StackName, region, protocol: identity, from: plan.from, to: plan.to, tasks: plan.tasks,
-  services: plan.services, keepersUnchanged: plan.keepers, pinnedHostImages: plan.pinnedHostImages, executed: false };
+const result = { stack: stack.StackName, region, protocol: identity, commit: values.commit, from: plan.from, to: plan.to, tasks: plan.tasks,
+  services: plan.services, keepersUnchanged: plan.keepers, pinnedHostImages: plan.pinnedHostImages,
+  pinnedParameterReaders: plan.pinnedParameterReaders, executed: false };
 if (values['create-change-set']) {
   const digest = createHash('sha256').update(JSON.stringify(plan.template)).digest('hex');
   const toolkit = aws('cloudformation', 'describe-stacks', '--stack-name', 'CDKToolkit').Stacks[0];
@@ -79,7 +101,15 @@ if (values['create-change-set']) {
   aws('cloudformation', 'wait', 'change-set-create-complete', '--change-set-name', change.Id);
   const review = aws('cloudformation', 'describe-change-set', '--change-set-name', change.Id, '--include-property-values');
   save('reviewed-change-set.json', review);
-  result.changed = validateCutoverChangeSet(plan.resources, review);
+  try {
+    result.changed = validateCutoverChangeSet(plan.resources, review);
+  } catch (error) {
+    // Never leave a refused change set available for execution.
+    aws('cloudformation', 'delete-change-set', '--change-set-name', change.Id);
+    result.deleted = true;
+    save('cutover-plan.json', result);
+    throw error;
+  }
   result.reviewed = true;
 }
 save('cutover-plan.json', result);

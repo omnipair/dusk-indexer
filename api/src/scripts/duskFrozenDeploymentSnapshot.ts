@@ -1,12 +1,13 @@
 /**
  * One-time, read-only capture of the frozen deployment (mainnet-2026-11-19):
  * every account its two programs own, at finalized commitment, stored in this
- * database under that deployment's own identity. Run once after the cutover:
+ * database under that deployment's own identity. Run after the cutover, and
+ * again whenever owners may have created accounts since (each run adds only
+ * accounts not stored yet; stored rows never change):
  *
  *   DATABASE_URL=... DUSK_FROZEN_RPC_URL=<mainnet RPC> npm run snapshot:frozen-deployment
  *
- * A second run stores nothing and prints the stored snapshot. No key is
- * loaded; nothing is signed, simulated or sent.
+ * No key is loaded; nothing is signed, simulated or sent.
  */
 import { Connection } from '@solana/web3.js';
 import pool from '../config/database';

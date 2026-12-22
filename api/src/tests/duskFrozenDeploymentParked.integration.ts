@@ -54,11 +54,16 @@ test('the owner read takes balances from the accounts, never the events', () => 
 test('frozen deployment evidence is append-only and quote NAD columns hold u128', () => transaction(async client => {
   const identity = ['mainnet-beta', 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj', 'f'.repeat(64), 'mainnet-2026-11-19'];
   await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_snapshots
-      (cluster,program_id,idl_hash,protocol_revision,delegate_program_id,first_slot,through_slot,account_count,content_sha256)
-    VALUES ($1,$2,$3,$4,'DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ',100,101,1,$5)`, [...identity, 'a'.repeat(64)]);
+      (cluster,program_id,idl_hash,protocol_revision,delegate_program_id,first_slot,through_slot,account_count,new_accounts,content_sha256)
+    VALUES ($1,$2,$3,$4,'DeLegABhDLREbDpwwcsbkHvDS5MwqKPAw1CJKoooUXFQ',100,101,1,1,$5)`, [...identity, 'a'.repeat(64)]);
   await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
       (cluster,program_id,idl_hash,protocol_revision,address,owner_program,account_type,wallet,market,slot,lamports,data,data_sha256)
     VALUES ($1,$2,$3,$4,$5,$2,'BorrowPosition',$6,$7,100,1,'\\x01',$8)`, [...identity, key(306), owner, market, 'b'.repeat(64)]);
+  // A later capture adds only new accounts; a stored one is never rewritten.
+  await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
+      (cluster,program_id,idl_hash,protocol_revision,address,owner_program,account_type,wallet,market,slot,lamports,data,data_sha256)
+    VALUES ($1,$2,$3,$4,$5,$2,'BorrowPosition',NULL,$7,200,1,'\\x02',$8) ON CONFLICT DO NOTHING`, [...identity, key(306), owner, market, 'c'.repeat(64)]);
+  assert.equal((await client.query(`SELECT wallet FROM dusk_ingestion.frozen_deployment_accounts WHERE address=$1`, [key(306)])).rows[0].wallet, owner);
   await client.query('SAVEPOINT mutate');
   await assert.rejects(client.query(`UPDATE dusk_ingestion.frozen_deployment_accounts SET wallet=NULL`), /immutable/);
   await client.query('ROLLBACK TO SAVEPOINT mutate');

@@ -249,9 +249,18 @@ export async function captureLeverageValuation(
       lamports: value.lamports,
     };
   };
+  // Since layout 25 a full close keeps the account while the outflow breaker
+  // parks part of the payout (`parked_payout`), withdrawn later by the owner.
+  // It must then hold nothing else: no collateral and no debt.
   const remaining = accountAt(0);
-  if (remaining && remaining.lamports > 0)
-    throw new Error('Valuation simulation did not close the position');
+  let parkedPayout = 0n;
+  if (remaining && remaining.lamports > 0) {
+    const after = dusk.program.coder.accounts.decode<LeveragePosition>('leveragePosition', assertProgramAccount(remaining).data);
+    parkedPayout = BigInt((after as unknown as { parkedPayout: { toString(): string } }).parkedPayout.toString());
+    if (!after.owner.equals(position.owner) || !after.market.equals(position.market)
+      || BigInt(after.collateralAmount.toString()) !== 0n || BigInt(after.debtShares.toString()) !== 0n || parkedPayout <= 0n)
+      throw new Error('Valuation simulation did not close the position');
+  }
   const received = accountAt(1);
   if (!received || !received.owner.equals(mintInfo.owner))
     throw new Error('Valuation receipt missing');
@@ -305,7 +314,12 @@ export async function captureLeverageValuation(
     verificationSlot: unchanged.context.slot,
     observedAt,
     expiresAt: observedAt + 15_000,
+    /** Paid to the owner by the close now. */
     netOutputRaw: token.amount.toString(),
+    /** Left parked in the position after the close (including any parked
+     * earlier), withdrawn with `withdraw_parked_payout`. The owner's close
+     * value is `netOutputRaw + parkedPayoutRaw` (before the withdrawal's transfer fee). */
+    parkedPayoutRaw: parkedPayout.toString(),
     grossCloseoutRaw: receipt.grossCloseoutRaw.toString(),
     triggerCloseoutPriceNad:
       receipt.triggerCloseoutPriceNad?.toString() ?? null,

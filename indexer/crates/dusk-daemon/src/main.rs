@@ -28,7 +28,9 @@ mod retirement;
 
 use {
     anyhow::{anyhow, Context as _, Result},
-    dusk_indexer_foundation::{decoder::PinnedIdlDecoder, verify_vendored_protocol},
+    dusk_indexer_foundation::{
+        decoder::PinnedIdlDecoder, verify_vendored_protocol, IdentityConfig,
+    },
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcTransactionConfig},
     solana_commitment_config::CommitmentConfig,
     solana_signature::Signature,
@@ -115,6 +117,11 @@ async fn main() -> Result<()> {
     identity::require_deployed_vendored_protocol()?;
 
     let config = Config::from_env()?;
+    // The task environment names the identity this image must serve. An image
+    // whose vendored lock pins another program, IDL or revision refuses it.
+    IdentityConfig::from_environment().map_err(|error| {
+        anyhow!("task protocol identity differs from the vendored lock: {error}")
+    })?;
     let decoder = Arc::new(
         PinnedIdlDecoder::new(config.cluster.clone())
             .map_err(|error| anyhow!(error.to_string()))?,

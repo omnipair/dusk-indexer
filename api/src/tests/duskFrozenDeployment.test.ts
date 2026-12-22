@@ -51,7 +51,7 @@ test('an edited archive lock is refused', () => {
 
 test('frozen accounts decode with the archived IDL and name their wallet and market', async () => {
   const frozen = frozenDeployment(protocol), program = frozen.pin.dusk.programId;
-  const idl = frozen.coders.get(program)!.idl;
+  const idl = frozen.coders.get(program)![0].idl;
   const owner = PublicKey.unique(), market = PublicKey.unique();
   const data = await encoded(idl, 'BorrowPosition', { owner, market, base_collateral: new BN('123456789') });
   const account = decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), program, data);
@@ -66,6 +66,25 @@ test('frozen accounts decode with the archived IDL and name their wallet and mar
   // Unknown bytes keep no decode, and a foreign owner is refused.
   assert.equal(decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), program, Buffer.alloc(16)).accountType, 'Unknown');
   assert.throws(() => decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), loadPinnedProtocol().dusk.programId, data), /not owned by a frozen program/);
+});
+
+test('a frozen account decodes only with the layout its exact size fits', async () => {
+  const frozen = frozenDeployment(protocol), program = frozen.pin.dusk.programId;
+  const [current, older] = frozen.coders.get(program)!;
+  assert.deepEqual([current.layout, older.layout], [19, 17]);
+  const owner = PublicKey.unique();
+  // Accounts are allocated at their full size; a None option encodes shorter.
+  const allocated = (layout: typeof current, bytes: Buffer) => Buffer.concat([bytes, Buffer.alloc(layout.coder.size('YieldAccount') - bytes.length)]);
+  // A layout-17 yield account (500 bytes) under the same name as layout 19's (275).
+  const old = allocated(older, await encoded(older.idl, 'YieldAccount', { owner, market: PublicKey.unique() }));
+  const decodedOld = decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), program, old);
+  assert.equal(decodedOld.layout, 17);
+  assert.equal(decodedOld.wallet, owner.toBase58());
+  const now = allocated(current, await encoded(current.idl, 'YieldAccount', { owner, market: PublicKey.unique() }));
+  assert.equal(decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), program, now).layout, 19);
+  // A size no frozen layout has is named but never decoded.
+  const odd = decodeFrozenAccount(frozen, PublicKey.unique().toBase58(), program, Buffer.concat([now, Buffer.alloc(3)]));
+  assert.deepEqual([odd.accountType, odd.layout, odd.decoded, odd.wallet], ['YieldAccount', null, null, null]);
 });
 
 test('decoded values serialize as decimal strings and base58', () => {

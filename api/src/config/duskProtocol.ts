@@ -266,9 +266,21 @@ export function protocolLockStatus(root: string = protocolDir()): string {
  * outside production; it is never set by the deployment.
  */
 export function assertServableProtocol(env: NodeJS.ProcessEnv = process.env, root: string = protocolDir()): void {
+  const lock = JSON.parse(readFileSync(resolve(root, 'protocol.lock.json'), 'utf8')) as {
+    revision?: unknown; programs?: { name?: unknown; programId?: unknown; idl?: { canonicalSha256?: unknown } }[];
+  };
+  // The task environment names the identity it expects this image to serve.
+  // An image whose lock pins another program, IDL or revision never serves it.
+  const dusk = lock.programs?.find(program => program.name === 'dusk');
+  for (const [name, pinned] of [['DUSK_PROGRAM_ID', dusk?.programId], ['DUSK_IDL_HASH', dusk?.idl?.canonicalSha256],
+    ['DUSK_PROTOCOL_REVISION', lock.revision]] as const) {
+    const expected = env[name]?.trim();
+    if (expected && expected !== pinned)
+      throw new Error(`${name} ${expected} differs from the protocol lock (${String(pinned)}); this image serves only its own pin`);
+  }
   const status = protocolLockStatus(root);
   if (status === 'deployed' || env.NODE_ENV !== 'production' || env.DUSK_ALLOW_CANDIDATE_PROTOCOL === '1') return;
-  const revision = (JSON.parse(readFileSync(resolve(root, 'protocol.lock.json'), 'utf8')) as { revision?: unknown }).revision;
+  const revision = lock.revision;
   throw new Error(`Protocol pin ${String(revision)} is ${status}: its programs are not verified on chain. `
     + 'Promote it with api/scripts/pin-dusk-release.mjs promote before serving production.');
 }

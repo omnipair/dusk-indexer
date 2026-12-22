@@ -6,9 +6,10 @@
  * deployment. Owners of the frozen deployment's markets and positions still
  * exit through the frozen programs, so the API keeps them visible read-only:
  *
- * - once, after the cutover, `captureFrozenDeploymentSnapshot` stores every
- *   account both frozen programs own, at finalized commitment, under the
- *   frozen deployment's own identity (never the live one);
+ * - after the cutover, `captureFrozenDeploymentSnapshot` stores every account
+ *   both frozen programs own, at finalized commitment, under the frozen
+ *   deployment's own identity (never the live one). A later run adds only
+ *   accounts created since; stored rows never change;
  * - reads list those accounts by wallet and overlay each one's current state
  *   from RPC, so an exit shows as soon as it lands (a closed account reads as
  *   closed; nothing is inferred from the snapshot).
@@ -31,9 +32,17 @@ export const FROZEN_DEPLOYMENT_LOCK_SHA256 = '60e0402dae0f58741717cf34e5af8316f7
 const MAX_SNAPSHOT_ACCOUNTS = 5_000;
 const MAX_OWNER_ACCOUNTS = 100;
 
+/** The same programs ran layout 17 (mainnet-2026-11-14) before layout 19.
+ * An account still in the older layout decodes only with that IDL. */
+const OLDER_LAYOUT = { revision: 'mainnet-2026-11-14', layout: 17,
+  idlSha256: { dusk: 'b78cbeef3301d2ba650e66065424356d410cbee94f43f2aea6912991ab79736a',
+    leverage_delegate: 'a5047b952378f89c34ee94823d033ad43727b99e27615b0645a347a463ec8524' } } as const;
+
+type LayoutCoder = { layout: number; idl: Idl; coder: BorshAccountsCoder };
 export interface FrozenDeployment {
   pin: DuskPinnedProtocol;
-  coders: Map<string, { idl: Idl; coder: BorshAccountsCoder }>;
+  /** Per program, the frozen layout first, then the older one. */
+  coders: Map<string, LayoutCoder[]>;
 }
 
 function protocolRoot(): string {
@@ -49,11 +58,15 @@ export function frozenDeployment(root = protocolRoot()): FrozenDeployment {
     throw new Error('Frozen deployment lock differs from its pinned hash');
   const pin = loadProtocolAt(archive);
   if (pin.revision !== FROZEN_DEPLOYMENT_REVISION || pin.cluster !== 'mainnet-beta') throw new Error('Frozen deployment identity differs');
-  const coders = new Map<string, { idl: Idl; coder: BorshAccountsCoder }>();
-  for (const [program, file] of [[pin.dusk.programId, 'dusk.json'], [pin.leverageDelegate.programId, 'leverage_delegate.json']] as const) {
-    const idl = JSON.parse(readFileSync(resolve(archive, 'idl', file), 'utf8')) as Idl;
-    if (idl.address !== program) throw new Error('Frozen deployment IDL names another program');
-    coders.set(program, { idl, coder: new BorshAccountsCoder(idl) });
+  const coders = new Map<string, LayoutCoder[]>();
+  for (const [program, name] of [[pin.dusk.programId, 'dusk'], [pin.leverageDelegate.programId, 'leverage_delegate']] as const) {
+    const idl = JSON.parse(readFileSync(resolve(archive, 'idl', `${name}.json`), 'utf8')) as Idl;
+    const olderBytes = readFileSync(resolve(root, 'archive', OLDER_LAYOUT.revision, 'idl', `${name}.json`));
+    if (sha256(olderBytes) !== OLDER_LAYOUT.idlSha256[name]) throw new Error('Frozen deployment older IDL differs from its pinned hash');
+    const older = JSON.parse(olderBytes.toString('utf8')) as Idl;
+    if (idl.address !== program || older.address !== program) throw new Error('Frozen deployment IDL names another program');
+    coders.set(program, [{ layout: 19, idl, coder: new BorshAccountsCoder(idl) },
+      { layout: OLDER_LAYOUT.layout, idl: older, coder: new BorshAccountsCoder(older) }]);
   }
   const loaded = { pin, coders };
   if (root === protocolRoot()) cached = loaded;
@@ -81,39 +94,57 @@ export function jsonable(value: unknown): unknown {
 
 export interface FrozenAccount {
   address: string; ownerProgram: string; accountType: string;
+  /** The market layout the bytes decoded with; null when no frozen layout fits them. */
+  layout: number | null;
   wallet: string | null; market: string | null; decoded: unknown;
 }
 
-/** Names and decodes one frozen account by its Anchor discriminator. Unknown kinds keep their bytes only. */
+/** Fixed account size of `name` in a layout, or null for a variable-size kind. */
+function layoutSize(coder: BorshAccountsCoder, name: string): number | null {
+  try { return coder.size(name); } catch { return null; }
+}
+
+/**
+ * Names and decodes one frozen account by its Anchor discriminator and its
+ * exact size: the same names had other sizes under layout 17, and a size that
+ * fits no frozen layout is never decoded. Unknown kinds keep their bytes only.
+ */
 export function decodeFrozenAccount(frozen: FrozenDeployment, address: string, ownerProgram: string, data: Buffer): FrozenAccount {
-  const entry = frozen.coders.get(ownerProgram);
-  if (!entry) throw new Error('Account is not owned by a frozen program');
-  const kind = (entry.idl.accounts ?? []).find(account => Buffer.from(account.discriminator).equals(data.subarray(0, 8)));
-  if (!kind) return { address, ownerProgram, accountType: 'Unknown', wallet: null, market: null, decoded: null };
+  const layouts = frozen.coders.get(ownerProgram);
+  if (!layouts) throw new Error('Account is not owned by a frozen program');
+  const unknown = { address, ownerProgram, accountType: 'Unknown', layout: null, wallet: null, market: null, decoded: null };
+  const discriminated = layouts.map(entry => ({ entry,
+    kind: (entry.idl.accounts ?? []).find(account => Buffer.from(account.discriminator).equals(data.subarray(0, 8))) }))
+    .filter(row => row.kind);
+  const match = discriminated.find(({ entry, kind }) => {
+    const size = layoutSize(entry.coder, kind!.name);
+    return size === null || size === data.length;
+  });
+  if (!match) return discriminated.length ? { ...unknown, accountType: discriminated[0].kind!.name } : unknown;
+  const { entry, kind } = match as { entry: LayoutCoder; kind: { name: string } };
   const decoded = entry.coder.decode(kind.name, data) as Record<string, unknown>;
   const key = (name: string) => decoded[name] instanceof PublicKey && !(decoded[name] as PublicKey).equals(PublicKey.default)
     ? (decoded[name] as PublicKey).toBase58() : null;
   // The wallet an account belongs to: its owner; a partner's authority; a revenue account's recipient.
   const wallet = key('owner') ?? (kind.name === 'ReferralPartner' ? key('authority') : null)
     ?? (kind.name === 'OperatorRevenueAccount' ? key('recipient') : null);
-  return { address, ownerProgram, accountType: kind.name, wallet, market: kind.name === 'Market' ? address : key('market'), decoded: jsonable(decoded) };
+  return { address, ownerProgram, accountType: kind.name, layout: entry.layout, wallet,
+    market: kind.name === 'Market' ? address : key('market'), decoded: jsonable(decoded) };
 }
 
 type ProgramAccounts = Pick<Connection, 'getProgramAccounts' | 'getGenesisHash'>;
 type AccountRead = Pick<Connection, 'getMultipleAccountsInfoAndContext'>;
 
 /**
- * Stores every account both frozen programs own, once. A second run with the
- * same identity stores nothing: the first snapshot is immutable evidence, and
- * reads overlay current state anyway.
+ * Reads every account both frozen programs own at finalized commitment and
+ * stores those not stored yet. Stored rows are immutable discovery evidence:
+ * a later run (the frozen programs stay live, so owners may still create
+ * orders or positions) only adds accounts, and records its own capture.
+ * Reads overlay each account's current state anyway.
  */
 export async function captureFrozenDeploymentSnapshot(db: Pool, rpc: ProgramAccounts, frozen = frozenDeployment()) {
   const { pin } = frozen;
   if (await rpc.getGenesisHash() !== pin.genesisHash) throw new Error('RPC is not mainnet-beta');
-  const existing = await db.query<{ content_sha256: string; account_count: number; first_slot: string; through_slot: string }>(
-    `SELECT content_sha256,account_count,first_slot::text,through_slot::text FROM dusk_ingestion.frozen_deployment_snapshots
-     WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4`, [...frozenIdentity(pin)]);
-  if (existing.rows[0]) return { stored: false, ...existing.rows[0] };
   const rows: (FrozenAccount & { slot: number; lamports: number; data: Buffer })[] = [];
   const slots: number[] = [];
   for (const program of [pin.dusk.programId, pin.leverageDelegate.programId]) {
@@ -134,22 +165,23 @@ export async function captureFrozenDeploymentSnapshot(db: Pool, rpc: ProgramAcco
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_snapshots
-        (cluster,program_id,idl_hash,protocol_revision,delegate_program_id,first_slot,through_slot,account_count,content_sha256)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [...frozenIdentity(pin), pin.leverageDelegate.programId, firstSlot, throughSlot, rows.length, content]);
+    let added = 0;
     for (const row of rows)
-      await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
+      added += (await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_accounts
           (cluster,program_id,idl_hash,protocol_revision,address,owner_program,account_type,wallet,market,slot,lamports,data,data_sha256)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
         [...frozenIdentity(pin), row.address, row.ownerProgram, row.accountType, row.wallet, row.market, row.slot,
-          String(row.lamports), row.data, sha256(row.data)]);
+          String(row.lamports), row.data, sha256(row.data)])).rowCount ?? 0;
+    await client.query(`INSERT INTO dusk_ingestion.frozen_deployment_snapshots
+        (cluster,program_id,idl_hash,protocol_revision,delegate_program_id,first_slot,through_slot,account_count,new_accounts,content_sha256)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+      [...frozenIdentity(pin), pin.leverageDelegate.programId, firstSlot, throughSlot, rows.length, added, content]);
     await client.query('COMMIT');
+    return { added, content_sha256: content, account_count: rows.length, first_slot: String(firstSlot), through_slot: String(throughSlot) };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
   } finally { client.release(); }
-  return { stored: true, content_sha256: content, account_count: rows.length, first_slot: String(firstSlot), through_slot: String(throughSlot) };
 }
 
 type StoredAccount = { address: string; owner_program: string; account_type: string; wallet: string | null; market: string | null;
@@ -179,13 +211,18 @@ async function overlay(frozen: FrozenDeployment, rows: StoredAccount[], rpc: Acc
 }
 
 async function snapshotHeader(db: Pool | PoolClient, frozen: FrozenDeployment) {
-  const header = await db.query<{ first_slot: string; through_slot: string; account_count: number; content_sha256: string; captured_at: Date }>(
-    `SELECT first_slot::text,through_slot::text,account_count,content_sha256,captured_at FROM dusk_ingestion.frozen_deployment_snapshots
-     WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4`, [...frozenIdentity(frozen.pin)]);
+  // The latest capture names how fresh discovery is; accounts are every one ever stored.
+  const header = await db.query<{ first_slot: string; through_slot: string; captures: number; stored: number; content_sha256: string; captured_at: Date }>(
+    `SELECT s.first_slot::text,s.through_slot::text,s.content_sha256,s.captured_at,
+       (SELECT count(*)::int FROM dusk_ingestion.frozen_deployment_snapshots x WHERE (x.cluster,x.program_id,x.idl_hash,x.protocol_revision)=($1,$2,$3,$4)) AS captures,
+       (SELECT count(*)::int FROM dusk_ingestion.frozen_deployment_accounts a WHERE (a.cluster,a.program_id,a.idl_hash,a.protocol_revision)=($1,$2,$3,$4)) AS stored
+     FROM dusk_ingestion.frozen_deployment_snapshots s
+     WHERE s.cluster=$1 AND s.program_id=$2 AND s.idl_hash=$3 AND s.protocol_revision=$4 ORDER BY s.through_slot DESC LIMIT 1`,
+    [...frozenIdentity(frozen.pin)]);
   const row = header.rows[0];
   if (!row) throw Object.assign(new Error('The frozen deployment snapshot has not been captured yet'), { status: 503 });
   return {
-    firstSlot: Number(row.first_slot), throughSlot: Number(row.through_slot), accountCount: row.account_count,
+    firstSlot: Number(row.first_slot), throughSlot: Number(row.through_slot), captures: row.captures, accountCount: row.stored,
     contentSha256: row.content_sha256, capturedAt: row.captured_at.toISOString(),
   };
 }

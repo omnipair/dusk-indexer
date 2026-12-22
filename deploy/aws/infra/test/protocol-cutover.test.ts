@@ -7,8 +7,9 @@ const OLD = { DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19', DUSK_PROGRAM_ID: 'Du
 const NEW: ProtocolIdentity = { status: 'deployed', revision: 'mainnet-2026-12-22', cluster: 'mainnet-beta',
   programId: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', idlHash: 'c'.repeat(64), delegateProgramId: 'DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim' };
 const env = (extra: Record<string, string>) => Object.entries({ DUSK_CLUSTER: 'mainnet-beta', ...OLD, ...extra }).map(([Name, Value]) => ({ Name, Value }));
-const task = (name: string, extra: Record<string, string> = {}) => ({ Type: 'AWS::ECS::TaskDefinition',
-  Properties: { ContainerDefinitions: [{ Name: name, Image: { Ref: 'apiImageDigest' }, Environment: env(extra) }] } });
+const task = (name: string, extra: Record<string, string> = {}, image = 'apiImageDigest') => ({ Type: 'AWS::ECS::TaskDefinition',
+  Properties: { ContainerDefinitions: [{ Name: name, Image: { 'Fn::Join': ['@', ['repo', { Ref: image }]] },
+    Environment: [...env(extra), { Name: 'DUSK_BUILD_REVISION', Value: { Ref: 'indexerCommit' } }] }] } });
 const service = (taskId: string) => ({ Type: 'AWS::ECS::Service', Properties: { TaskDefinition: { Ref: taskId }, DesiredCount: 1 } });
 
 function live() {
@@ -18,7 +19,7 @@ function live() {
     Resources: {
       ApiTask: task('dusk-api'), ApiService: service('ApiTask'),
       PricesTask: task('dusk-prices'), PricesService: service('PricesTask'),
-      LendingTask: task('dusk-lending', { KEEPER_PROFILE: 'lending' }), LendingService: service('LendingTask'),
+      LendingTask: task('dusk-lending', { KEEPER_PROFILE: 'lending' }, 'keeperImageDigest'), LendingService: service('LendingTask'),
       Hosts: { Type: 'AWS::EC2::LaunchTemplate', Properties: { LaunchTemplateData: { ImageId: { Ref: 'Ami' } } } },
       Alb: { Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer', Properties: {} },
     },
@@ -39,7 +40,14 @@ test('a cutover moves every service identity and image, and leaves keepers, host
     assert.equal(environment.DUSK_PROTOCOL_REVISION, NEW.revision);
     assert.equal(environment.DUSK_IDL_HASH, NEW.idlHash);
   }
-  assert.deepEqual(plan.template.Resources.LendingTask, live().Resources.LendingTask, 'keepers move with their own release');
+  // Keepers move with their own release: their read of indexerCommit is pinned to the deployed value.
+  const keeper = live().Resources.LendingTask;
+  (keeper.Properties.ContainerDefinitions[0].Environment as any[]).find((e: any) => e.Name === 'DUSK_BUILD_REVISION').Value = 'x';
+  assert.deepEqual(plan.template.Resources.LendingTask, keeper);
+  assert.deepEqual(plan.pinnedParameterReaders, ['LendingTask']);
+  for (const id of plan.tasks)
+    assert.deepEqual(plan.template.Resources[id].Properties.ContainerDefinitions[0].Environment.find((e: any) => e.Name === 'DUSK_BUILD_REVISION').Value,
+      { Ref: 'indexerCommit' }, 'cut-over tasks take the new commit');
   assert.equal(plan.template.Resources.Hosts.Properties.LaunchTemplateData.ImageId, 'ami-0123456789abcdef0');
   const byKey = Object.fromEntries(plan.parameters.map(p => [p.ParameterKey, p]));
   assert.deepEqual(byKey.apiImageDigest, { ParameterKey: 'apiImageDigest', ParameterValue: API });
@@ -47,15 +55,18 @@ test('a cutover moves every service identity and image, and leaves keepers, host
   for (const key of ['grpcImageDigest', 'keeperImageDigest', 'KeeperMode', 'Ami']) assert.equal((byKey[key] as any).UsePreviousValue, true);
 });
 
-test('a cutover refuses a candidate pin, a split fleet, a repeat and a missing parameter', () => {
-  assert.throws(() => prepareProtocolCutover(live(), parameters, { ...NEW, status: 'candidate' }, { api: API }), /verified on chain/);
+test('a cutover refuses a candidate pin, a split fleet, a repeat, a missing image or commit and a missing parameter', () => {
+  const both = { api: API, commit: COMMIT };
+  assert.throws(() => prepareProtocolCutover(live(), parameters, { ...NEW, status: 'candidate' }, both), /verified on chain/);
   const split = live();
   split.Resources.PricesTask = task('dusk-prices', { DUSK_PROGRAM_ID: NEW.programId });
-  assert.throws(() => prepareProtocolCutover(split, parameters, NEW, { api: API }), /different protocol identities/);
-  const done = prepareProtocolCutover(live(), parameters, NEW, { api: API }).template;
-  assert.throws(() => prepareProtocolCutover(done, parameters, NEW, { api: API }), /already run/);
-  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { indexer: API }), /no indexerImageDigest/);
-  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { api: 'sha256:short' }), /Invalid api/);
+  assert.throws(() => prepareProtocolCutover(split, parameters, NEW, both), /different protocol identities/);
+  const done = prepareProtocolCutover(live(), parameters, NEW, both).template;
+  assert.throws(() => prepareProtocolCutover(done, parameters, NEW, both), /already run/);
+  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { commit: COMMIT }), /runs apiImageDigest: name its new image/);
+  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { api: API }), /Name the commit/);
+  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { ...both, indexer: API }), /no indexerImageDigest/);
+  assert.throws(() => prepareProtocolCutover(live(), parameters, NEW, { ...both, api: 'sha256:short' }), /Invalid api/);
 });
 
 test('only the cut-over task definitions and services may appear in the change set', () => {

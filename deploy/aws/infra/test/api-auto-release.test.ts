@@ -145,3 +145,13 @@ test('an image whose protocol pin is not verified on chain is held, and only a d
   assert.equal(decideApiAutoDeploy({ liveCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), relation: 'descendant',
     files: ['api/src/app.ts'], protocolProblem: null }).action, 'deploy');
 });
+
+test('an image pinning another identity than the live services is a cutover, not an API release', () => {
+  const lock = JSON.stringify({ revision: 'mainnet-2026-12-22', status: 'deployed',
+    programs: [{ name: 'dusk', programId: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', idl: { canonicalSha256: 'c'.repeat(64) } }] });
+  const same = { DUSK_PROTOCOL_REVISION: 'mainnet-2026-12-22', DUSK_PROGRAM_ID: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', DUSK_IDL_HASH: 'c'.repeat(64) };
+  assert.equal(protocolReleaseProblem(lock, same), null);
+  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_PROGRAM_ID: 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj',
+    DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19' })!, /protocol cutover/);
+  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_IDL_HASH: 'f'.repeat(64) })!, /protocol cutover/);
+});
