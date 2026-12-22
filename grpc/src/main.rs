@@ -1,4 +1,4 @@
-use {clap::Parser, sqlx::PgPool};
+use clap::Parser;
 
 mod preview_origins;
 mod db_listener;
@@ -33,8 +33,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL environment variable must be set");
 
-    log::info!("Connecting to PostgreSQL...");
-    let pool = PgPool::connect(&database_url).await?;
+    // Ten sessions by default; DUSK_DB_POOL_MAX lowers it, e.g. for a second
+    // fleet that shares this PostgreSQL server.
+    let max_connections = match std::env::var("DUSK_DB_POOL_MAX") {
+        Ok(raw) if !raw.is_empty() => match raw.parse::<u32>() {
+            // Two sessions belong to the listeners (swaps, and the Dusk stream
+            // when DUSK_API_URL is set) for the life of the process.
+            Ok(value) if (4..=50).contains(&value) => value,
+            _ => return Err("DUSK_DB_POOL_MAX must be an integer from 4 to 50".into()),
+        },
+        _ => 10,
+    };
+    log::info!("Connecting to PostgreSQL (pool of {max_connections})...");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect(&database_url)
+        .await?;
 
     // Test the connection
     sqlx::query("SELECT 1").fetch_one(&pool).await?;

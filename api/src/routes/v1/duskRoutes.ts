@@ -49,7 +49,7 @@ import { listYieldRates } from '../../services/duskYieldRates';
 import { listMarketActivity } from '../../services/duskMarketActivity';
 import { listOrderHistory } from '../../services/duskOrderHistory';
 import { clearEventHistoryCache, listEventHistory } from '../../services/duskEventHistory';
-import { clearQuoteHistoryCache, listQuoteHistory } from '../../services/duskQuoteHistory';
+import { clearQuoteHistoryCache, listQuoteHistory, quoteHistoryFailureClearsCache } from '../../services/duskQuoteHistory';
 import { listArchivedQuoteHistory } from '../../services/duskArchivedQuoteHistory';
 import { openDuskChangeStream } from '../../services/duskChangeStream';
 import { listPortfolioHistory, portfolioSampleSeconds } from '../../services/duskPortfolioSnapshots';
@@ -182,7 +182,7 @@ router.get('/history/quotes/:market', asyncRoute(async (req,res) => {
       if (!Number.isSafeInteger(sourceSlot)) throw new Error('Invalid quote-history source slot');
       return { data,sourceSlot };
     }));
-  } catch (error) { clearQuoteHistoryCache(); throw error; }
+  } catch (error) { if (quoteHistoryFailureClearsCache(error)) clearQuoteHistoryCache(); throw error; }
 }));
 
 router.get('/history/orders', asyncRoute(async (req,res) => {

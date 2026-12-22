@@ -15,6 +15,7 @@ export const errorHandler = (
   };
 
   const statusCode = err.statusCode || err.status || 500;
+  if (statusCode === 429 && err.retryAfter === 1) res.setHeader('Retry-After', '1');
   res.status(statusCode).json(response);
 };
 
