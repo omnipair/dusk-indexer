@@ -7,7 +7,7 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
-import { loadParity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { browserOriginsFor, loadParity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8')) as ReleaseConfig;
 const context = JSON.parse(readFileSync(new URL('../cdk.context.json', import.meta.url), 'utf8'));
@@ -31,6 +31,7 @@ test('service parity, immutable images, network boundaries and isolated signer p
   const mainSecrets = new RuntimeSecretsStack(app, 'Secrets', { ...common, env: primaryEnv, services: mainSpecs });
   const westSecrets = new RuntimeSecretsStack(app, 'WestSecrets', { ...common, env: westEnv, services: westSpecs });
   const browserOrigins = ['https://beta.omnipair.fi', 'https://dusk-webapp-git-feat-test-omnipair.vercel.app'];
+  const expectedOrigins = [...browserOrigins, 'https://v2.omnipair.fi'].join(',');
   const hlpRecoveryMarket = 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795';
   const partnerOrigins = { 'https://partner.example': 16 };
   const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true });
@@ -52,8 +53,8 @@ test('service parity, immutable images, network boundaries and isolated signer p
     if (container.Name === 'dusk-hlp-recovery') assert.equal(market?.Value,hlpRecoveryMarket);
     else assert.equal(market,undefined,'hLP market selection must not leak to another profile');
   }
-  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, browserOrigins.join(','));
-  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, browserOrigins.join(','));
+  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, expectedOrigins);
+  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, expectedOrigins);
   assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'DUSK_PARTNER_ORIGINS').Value, 'https://partner.example=16');
   for (const task of fleetTasks) {
     const environment = task.Properties.ContainerDefinitions[0].Environment as any[];
@@ -197,6 +198,15 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.deepEqual(subjects.sort(), ['repo:omnipair@205608207/dusk-indexer@1335315149:ref:refs/heads/main', 'repo:omnipair@205608207/dusk-keepers@1335315268:ref:refs/heads/main']);
 });
 
+test('include V2 exactly once by default and when reusing an existing release list', () => {
+  const v2 = 'https://v2.omnipair.fi';
+  assert.deepEqual(browserOriginsFor({}), ['https://beta.omnipair.fi', v2]);
+  const browserOrigins = [v2, 'https://preview.omnipair.fi'];
+  assert.deepEqual(browserOriginsFor({ browserOrigins }), browserOrigins);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: [] }), /Invalid existing browser origins/);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: ['https://beta.omnipair.fi'], partnerOrigins: { [v2]: 16 } }), /Partner origins/);
+});
+
 test('configuration rejects shared wallets, extra signers and mismatched geography', () => {
   const copy = () => structuredClone(config) as any;
   const shared = copy(); shared.kms.leverage = shared.kms.lending;
@@ -209,7 +219,7 @@ test('configuration rejects shared wallets, extra signers and mismatched geograp
     const invalid = copy(); invalid.browserOrigins = [origin];
     assert.throws(() => validateConfig(invalid), /exact HTTPS/);
   }
-  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi']) {
+  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi', 'https://v2.omnipair.fi']) {
     const invalid = copy(); invalid.partnerOrigins = { [origin]: 16 };
     assert.throws(() => validateConfig(invalid), /Partner origins/);
   }

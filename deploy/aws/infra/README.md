@@ -31,6 +31,10 @@ The example contains public account, certificate, KMS ARNs and Solana wallet add
 
 ### Mainnet frontend previews
 
+REST, Socket.IO and gRPC-Web always include `https://v2.omnipair.fi`, even
+when a release file predates V2. The remaining origins come from `browserOrigins`,
+which defaults to `https://beta.omnipair.fi`.
+
 Owned Dusk previews register automatically through signed Vercel
 `deployment.created`, `deployment.succeeded` and `deployment.cleanup` events.
 The API validates the raw-body HMAC, fixed project/team/repository identities,
