@@ -136,6 +136,8 @@ if (mode === 'candidate') {
     for (let page = await rpc.getSignaturesForAddress(programData, { limit: 1000 }, 'finalized'); page.length;) {
       for (const entry of page.filter(row => row.err === null)) {
         const tx = await rpc.getParsedTransaction(entry.signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 });
+        // An unreadable transaction could be an upgrade: never assume it is not.
+        assert.ok(tx, `${name}: transaction ${entry.signature} naming its ProgramData is unavailable; retry with another RPC`);
         const instructions = [...(tx?.transaction.message.instructions ?? []),
           ...(tx?.meta?.innerInstructions ?? []).flatMap(inner => inner.instructions)];
         for (const instruction of instructions)
@@ -150,9 +152,11 @@ if (mode === 'candidate') {
     assert.equal(deploys.length, 1, `${name}: expected exactly one finalized deployment of its ProgramData, found ${deploys.length}`);
     assert.equal(upgrades.length, 0,
       `${name} was upgraded after its first deployment at slot ${deploys[0].slot}; pin that deployment and record the upgrade in compatible-deployment.json`);
-    assert.equal(deploys[0].slot, Number(checked.deploymentSlot), `${name}: ProgramData slot differs from its deployment transaction`);
+    // ExtendProgram also moves the ProgramData slot without changing the code:
+    // the history starts after the deployment transaction itself.
+    assert.ok(deploys[0].slot <= Number(checked.deploymentSlot), `${name}: deployment transaction follows its ProgramData slot`);
     programs.push(programRow(name, row, sha(allocated), {
-      deploySlot: Number(checked.deploymentSlot), upgradeAuthority: authority, allocatedBinaryBytes: allocated.length,
+      deploySlot: deploys[0].slot, upgradeAuthority: authority, allocatedBinaryBytes: allocated.length,
     }));
   }
   const after = await verifyOnChain(rpc, bundle, false);
