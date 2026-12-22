@@ -138,6 +138,21 @@ test('USD values keep integer precision beyond JavaScript numbers and reject inv
   assert.throws(() => valuePortfolioBalances([{ ...balance,decimals: -1 }],[]),/decimals/);
 });
 
+test('the preview may accrue the borrow index past the stored account, never behind; debt uses the accrued index',() => {
+  // The program's market preview does not write the account back, so with
+  // open debt the stored index lags the preview's by the accrual since then.
+  const ahead = fixture();
+  nativeFields(ahead.preview.base).borrow_index_nad = 1_300_000_000n;
+  nativeFields(ahead.preview.quote).borrow_index_nad = 1_150_000_000n;
+  assert.doesNotThrow(() => assertPortfolioPreviewState(ahead.market,ahead.preview));
+  const debt = (f: ReturnType<typeof fixture>) => f.component('leverage').balances.filter((b: { role?: string }) => b.role === 'debt').map((b: { amount: string }) => BigInt(b.amount));
+  const [accrued] = debt(ahead), [stored] = debt(fixture());
+  assert.ok(accrued > stored, 'debt is valued at the accrued index');
+  const behind = fixture();
+  nativeFields(behind.preview.quote).borrow_index_nad = 1_099_999_999n;
+  assert.throws(() => assertPortfolioPreviewState(behind.market,behind.preview),/index/);
+});
+
 test('wide virtual reserves stay exact while physical cash keeps its u64 bound',() => {
   const f=fixture(), wide=(1n<<64n)+1n;
   nativeFields(nativeFields(f.market.base_side).reserves).live_reserve=wide;
