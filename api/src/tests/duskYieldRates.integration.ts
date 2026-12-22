@@ -78,6 +78,43 @@ test('zero-length, too-short, excessive and malformed windows are rejected',() =
     await assert.rejects(readYieldRates(client,{ ...query,until }),/Invalid recorded yield window/);
 }));
 
+test('boundary selection matches the previous lateral query for tied slots, late writes and missing markets',() => transaction(async client => {
+  await seed(client);
+  await streamedSwapSnapshot(client,{slot:900_200_010,time:query.until,baseSwapIndex:5n*Q64,baseReserve:100_000n});
+  await streamedSwapSnapshot(client,{slot:900_100_000,time:query.since,market:key(217)});
+  await streamedSwapSnapshot(client,{slot:900_300_000,time:'2026-09-02T01:00:00.001Z'});
+  const previous = `WITH markets AS (
+        SELECT DISTINCT market FROM dusk_ingestion.streamed_market_snapshots
+        WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND ($7::text IS NULL OR market=$7)
+      ), boundaries(boundary,at) AS (VALUES ('start',$5::timestamptz),('end',$6::timestamptz))
+      SELECT m.market,o.slot::text,o.time,o.payload,o.payload_hash,b.boundary
+      FROM markets m CROSS JOIN boundaries b
+      JOIN LATERAL (
+        SELECT slot,time,payload,payload_hash,observation_id FROM dusk_ingestion.streamed_market_snapshots
+        WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
+          AND market=m.market AND time<=b.at
+        ORDER BY slot DESC,observation_id DESC LIMIT 1
+      ) o ON true ORDER BY m.market,b.boundary`;
+  for (const market of [undefined,observedMarket.market,key(217),key(218)]) {
+    // Keep all downstream math, provider selection, provenance and hashing identical.
+    let replaced = false;
+    const reference = {query: (sql:string,params:unknown[]) => {
+      if (!replaced) { replaced = true; return client.query(previous,params); }
+      return client.query(sql,params);
+    }} as unknown as PoolClient;
+    const options = {...query,market};
+    const expected = await readYieldRates(reference,options);
+    assert.ok(replaced);
+    assert.deepEqual(await readYieldRates(client,options,true),expected);
+    assert.deepEqual(await readYieldRates(client,options,true),expected);
+  }
+  const before = await readYieldRates(client,query,true);
+  await streamedSwapSnapshot(client,{slot:900_200_011,time:query.until,baseSwapIndex:6n*Q64,baseReserve:100_000n});
+  const updated = await readYieldRates(client,query,true);
+  assert.notEqual(updated.coverage.selectionHash,before.coverage.selectionHash);
+  assert.deepEqual(updated,await readYieldRates(client,query));
+}));
+
 const DAY = 86400_000;
 const live = { market: observedMarket.market,srlpMint: observedMarket.srlp,baseMint: observedMarket.baseMint,
   quoteMint: observedMarket.quoteMint,baseDecimals: 9,quoteDecimals: 6 };
@@ -135,10 +172,12 @@ test('floating-asset yield boundaries use their own dated provider observations 
   };
   await save(query.since,1); await save(query.until,1); // Quotes observed after the bank cannot value it.
   assert.equal((await readYieldRates(client,query)).markets[0].rates.claimableRatePct,null);
+  assert.equal((await readYieldRates(client,query,true)).markets[0].rates.claimableRatePct,null);
   await save(query.since,-20,'f'.repeat(64)); await save(query.until,-20,'f'.repeat(64));
   assert.equal((await readYieldRates(client,query)).markets[0].rates.claimableRatePct,null);
   await save(query.since,-600); await save(query.until,-600);
   const result = (await readYieldRates(client,query)).markets[0];
+  assert.deepEqual(await readYieldRates(client,query,true),await readYieldRates(client,query));
   assert.equal(result.rates.missingMints.length,0);
   assert.notEqual(result.rates.claimableRatePct,null);
   assert.equal(result.provenance.initialPrice?.externalObservations.length,2);
