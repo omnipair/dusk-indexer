@@ -37,7 +37,7 @@ Owner-only steps are marked **[owner]**. Times are estimates.
 | # | Step | Who | Waits on | Min |
 | --- | --- | --- | --- | --- |
 | P1 | Certificate requested (done 2026-12-23): `arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979`. Add its two DNS-only validation CNAMEs in Cloudflare; it must be `ISSUED` before L5 | **[owner]** DNS | — | 2 + DNS |
-| P2 | `cp release.config.example.json release.config.json` (the example carries `freshFleet` with that ARN) | whoever deploys | — | 1 |
+| P2 | Add the example's `freshFleet` block (with that ARN) to the `release.config.json` you deploy from. **Do not copy the example over it**: the example has no `browserOrigins` or `partnerOrigins`, and a deploy of the original stacks from it would cut the live allowlists (17 REST origins, the partner origins). With only the example, deploy nothing but the V2 stacks and `DuskRegistry` from it | **[owner]** | — | 2 |
 | P3 | Empty database `dusk_mainnet_v2` created (done 2026-12-23, SQL below) | done | — | — |
 | P4 | Execute the two prepared V2 secrets change sets `dusk-v2-secrets` (below) | **[owner]** | — | 2 |
 | P5 | `npm run seed:fresh-fleet -- --profile dusk-mainnet --execute` | **[owner]** | P4 | 1 |
