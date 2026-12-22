@@ -66,9 +66,6 @@ import { refusePartnerStreams } from '../../utils/corsOrigins';
 
 import { currentLeverageEntryMark } from '../../services/duskSelectedEntry';
 import { currentParkedPayouts } from '../../services/duskParkedPayouts';
-import { readFrozenDeployment, readFrozenOwner } from '../../services/duskFrozenDeployment';
-import { Connection } from '@solana/web3.js';
-import duskPool from '../../config/database';
 
 const router = Router();
 // Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
@@ -144,20 +141,6 @@ router.get('/owners/:owner/leverage-valuations/:address', asyncRoute(async (req,
 router.get('/owners/:owner/parked-payouts', asyncRoute(async (req, res) => {
   const owner = displayPublicKey(req.params.owner);
   res.set('Cache-Control', 'no-store').json(await currentParkedPayouts(owner));
-}));
-
-/** The frozen deployment (old program IDs): its markets, read-only, at their
- * current state. Owners exit through the frozen programs with SDK 3.0.1. */
-router.get('/frozen-deployment', asyncRoute(async (_req, res) => {
-  const data = await cache.getOrSet('dusk:frozen-deployment:markets', 10_000,
-    () => readFrozenDeployment(duskPool, new Connection(duskApiConfig().rpcUrl, 'confirmed')));
-  res.set('Cache-Control', 'public, max-age=10').json(data);
-}));
-
-/** One wallet's accounts in the frozen deployment, from its snapshot, each at its current state. */
-router.get('/frozen-deployment/owners/:owner', asyncRoute(async (req, res) => {
-  const owner = displayPublicKey(req.params.owner);
-  res.set('Cache-Control', 'no-store').json(await readFrozenOwner(owner, duskPool, new Connection(duskApiConfig().rpcUrl, 'confirmed')));
 }));
 
 /** Partner terms and accruals from streamed events, with current transfer fees. */

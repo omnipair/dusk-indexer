@@ -11,7 +11,7 @@
     "deploy": "cdk deploy",
     "prepare:keepers": "tsx scripts/prepare-keeper-activation.mjs",
     "prepare:api-release": "tsx scripts/prepare-api-release.mjs",
-    "prepare:protocol-cutover": "tsx scripts/prepare-protocol-cutover.mjs"
+    "seed:fresh-fleet": "tsx scripts/seed-fresh-fleet.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-cloudformation": "3.1169.0",

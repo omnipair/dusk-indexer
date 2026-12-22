@@ -152,6 +152,6 @@ test('an image pinning another identity than the live services is a cutover, not
   const same = { DUSK_PROTOCOL_REVISION: 'mainnet-2026-12-22', DUSK_PROGRAM_ID: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', DUSK_IDL_HASH: 'c'.repeat(64) };
   assert.equal(protocolReleaseProblem(lock, same), null);
   assert.match(protocolReleaseProblem(lock, { ...same, DUSK_PROGRAM_ID: 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj',
-    DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19' })!, /protocol cutover/);
-  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_IDL_HASH: 'f'.repeat(64) })!, /protocol cutover/);
+    DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19' })!, /its own fleet/);
+  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_IDL_HASH: 'f'.repeat(64) })!, /its own fleet/);
 });

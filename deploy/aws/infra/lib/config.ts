@@ -18,7 +18,31 @@ export interface ReleaseConfig {
   /** Owner-created market selected for the shadow hLP recovery profile. */
   readonly hlpRecoveryMarket?: string;
   readonly kms: Readonly<Record<string, KmsIdentity>>;
+  /** The fresh deployment's fleet, run beside the original one (which keeps
+   * serving the frozen deployment and its app). Its stacks are synthesized
+   * only when this is set. */
+  readonly freshFleet?: {
+    readonly apiHostname: string;
+    readonly grpcHostname: string;
+    /** ACM certificate in the primary region covering both hostnames. */
+    readonly certificateArn: string;
+    /** Browser apps allowed to call it; default https://v2.omnipair.fi. */
+    readonly browserOrigins?: readonly string[];
+  };
 }
+
+export interface FleetSettings {
+  readonly namespace?: string;
+  readonly apiHostname?: string;
+  readonly grpcHostname?: string;
+  readonly certificateArn?: string;
+  readonly browserOrigins?: readonly string[];
+}
+
+/** The original fleet keeps the frozen deployment it was released with. */
+export const FROZEN_PROTOCOL_LOCK = new URL('../../../../protocol/archive/mainnet-2026-11-19/protocol.lock.json', import.meta.url);
+/** The fresh fleet's own Cloud Map namespace, beside the original's. */
+export const FRESH_FLEET_NAMESPACE = 'dusk-v2.internal';
 
 export interface ServiceSpec {
   readonly name: string;
@@ -102,6 +126,19 @@ export function validateConfig(config: ReleaseConfig): void {
       throw new Error('Partner origins must be exact HTTPS origins outside browserOrigins');
     if (!Number.isSafeInteger(sockets) || sockets < 1 || sockets > 32)
       throw new Error('Partner socket budgets must be whole numbers from 1 to 32');
+  }
+  if (config.freshFleet) {
+    const { apiHostname, grpcHostname, certificateArn, browserOrigins } = config.freshFleet;
+    const host = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/;
+    if (!host.test(apiHostname) || !host.test(grpcHostname) || apiHostname === grpcHostname
+      || ['api.dusk.omnipair.fi', 'grpc.dusk.omnipair.fi'].some(name => [apiHostname, grpcHostname].includes(name)))
+      throw new Error('The fresh fleet needs its own two hostnames, apart from the original fleet\'s');
+    if (!certificateArn.startsWith(`arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/`))
+      throw new Error('The fresh fleet certificate must belong to the primary region and account');
+    if (browserOrigins && (!browserOrigins.length || browserOrigins.some(origin => {
+      try { const url = new URL(origin); return url.protocol !== 'https:' || url.origin !== origin || url.hostname.includes('*'); }
+      catch { return true; }
+    }))) throw new Error('Fresh fleet browser origins must be exact HTTPS origins');
   }
   if (config.hlpRecoveryMarket !== undefined && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(config.hlpRecoveryMarket))
     throw new Error('hLP recovery market must be a Solana public address');

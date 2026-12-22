@@ -87,46 +87,4 @@ BEGIN
   RETURN NEW;
 END $$;
 
--- 3. The frozen deployment. Its upgrade authority is lost, so its programs
---    can never change, but owners still exit through them. One finalized
---    snapshot of every account both programs own is kept as immutable
---    discovery evidence under that deployment's own identity (never this
---    database's live identity); reads overlay each account's current state.
---    Later captures only add accounts created since.
-CREATE TABLE dusk_ingestion.frozen_deployment_snapshots (
-  cluster TEXT NOT NULL CHECK(cluster='mainnet-beta'),
-  program_id TEXT NOT NULL CHECK(program_id ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  idl_hash TEXT NOT NULL CHECK(idl_hash ~ '^[0-9a-f]{64}$'),
-  protocol_revision TEXT NOT NULL CHECK(protocol_revision ~ '^[A-Za-z0-9._:-]{1,128}$'),
-  delegate_program_id TEXT NOT NULL CHECK(delegate_program_id ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  first_slot BIGINT NOT NULL CHECK(first_slot>0),
-  through_slot BIGINT NOT NULL CHECK(through_slot>=first_slot),
-  -- Accounts this capture read, and how many of them were not stored before.
-  account_count INTEGER NOT NULL CHECK(account_count>=0),
-  new_accounts INTEGER NOT NULL CHECK(new_accounts BETWEEN 0 AND account_count),
-  content_sha256 TEXT NOT NULL CHECK(content_sha256 ~ '^[0-9a-f]{64}$'),
-  captured_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY(cluster,program_id,idl_hash,protocol_revision,through_slot)
-);
-CREATE TABLE dusk_ingestion.frozen_deployment_accounts (
-  cluster TEXT NOT NULL,program_id TEXT NOT NULL,idl_hash TEXT NOT NULL,protocol_revision TEXT NOT NULL,
-  address TEXT NOT NULL CHECK(address ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  owner_program TEXT NOT NULL CHECK(owner_program ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  account_type TEXT NOT NULL CHECK(account_type ~ '^[A-Za-z][A-Za-z0-9]{0,63}$'),
-  -- The wallet an owned account belongs to (its decoded `owner`), and its market.
-  wallet TEXT CHECK(wallet IS NULL OR wallet ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  market TEXT CHECK(market IS NULL OR market ~ '^[1-9A-HJ-NP-Za-km-z]{32,44}$'),
-  slot BIGINT NOT NULL CHECK(slot>0),
-  lamports NUMERIC(20,0) NOT NULL CHECK(lamports>=0),
-  data BYTEA NOT NULL,
-  data_sha256 TEXT NOT NULL CHECK(data_sha256 ~ '^[0-9a-f]{64}$'),
-  -- First seen at `slot`; a later capture never rewrites a stored account.
-  PRIMARY KEY(cluster,program_id,idl_hash,protocol_revision,address)
-);
-CREATE INDEX dusk_frozen_deployment_wallets ON dusk_ingestion.frozen_deployment_accounts
-  (cluster,program_id,idl_hash,protocol_revision,wallet) WHERE wallet IS NOT NULL;
-CREATE TRIGGER dusk_frozen_snapshot_immutable BEFORE UPDATE OR DELETE ON dusk_ingestion.frozen_deployment_snapshots
-  FOR EACH ROW EXECUTE FUNCTION dusk_ingestion.reject_account_observation_mutation();
-CREATE TRIGGER dusk_frozen_account_immutable BEFORE UPDATE OR DELETE ON dusk_ingestion.frozen_deployment_accounts
-  FOR EACH ROW EXECUTE FUNCTION dusk_ingestion.reject_account_observation_mutation();
 COMMIT;

@@ -5,6 +5,15 @@ What the web app must change when the API moves to revision `mainnet-2026-12-22`
 `DeLeg2Ls6rAdG8z3tgt8u8XKJh3La96zVFX2GFYaRsim`). Response shapes are kept;
 fields were added, not renamed, except where marked **breaking**.
 
+## Where
+
+The new deployment is served by a **separate API** (the fresh fleet), at the
+hostname set in `freshFleet.apiHostname` (proposed `api.v2.dusk.omnipair.fi`,
+gRPC `grpc.v2.dusk.omnipair.fi`), allowing the browser origin
+`https://v2.omnipair.fi`. The existing API at `api.dusk.omnipair.fi` keeps
+serving the frozen deployment unchanged for the old app on beta, until it is
+shut down. Paths are the same on both.
+
 ## Breaking
 
 1. **New identity.** The deployment envelope (`/status`, every `deployment`
@@ -30,10 +39,9 @@ fields were added, not renamed, except where marked **breaking**.
 4. `config.borrowMarketHealthFloorBps` is `null`: the program removed it.
 5. Borrow positions have no liquidation auction start/floor price any more and
    `LiquidationAuctionStarted` no longer exists: those streamed fields are null.
-6. **History starts fresh.** The new database holds only the new deployment.
-   Portfolio history, prices, activity, quote history and yield history from
-   the frozen deployment are not served; its positions are served by the
-   frozen-deployment endpoints below.
+6. **History starts fresh.** The new API's database holds only the new
+   deployment. Portfolio history, prices, activity, quote history and yield
+   history of the frozen deployment stay on the old API only.
 
 ## New
 
@@ -63,28 +71,11 @@ fields were added, not renamed, except where marked **breaking**.
   `netOutputRaw + parkedPayoutRaw`. A close the breaker parks no longer fails.
 - Portfolio snapshots value a position's parked payout as an asset in the debt
   token, and keep a fully closed position while it still holds one.
-- **Frozen deployment (read-only)**:
-  - `GET /api/dusk/v1/frozen-deployment` → `dusk-frozen-deployment.v1`: identity
-    (old IDs, `sdk: @omnipair/dusk-sdk@3.0.1`), snapshot header, and the frozen
-    markets, each with `snapshot` and `live` state (`live.closed`).
-  - `GET /api/dusk/v1/frozen-deployment/owners/:owner` → every frozen account of
-    the wallet (positions, orders, delegations, yield and exit accounts), each
-    with decoded `snapshot` and `live` state. `live.closed=true` once exited.
-    Each account names the `layout` it decoded with (19, or 17 for an account
-    still in the older layout); an account whose size fits neither is named
-    but not decoded. Later captures add accounts created since
-    (`snapshot.captures`, `snapshot.throughSlot`).
-  - 503 until the one-time snapshot is captured (runbook step 5.6). Build exits
-    with SDK 3.0.1 against the old program IDs; LP holders read their LP token
-    balances for the frozen markets' mints.
 
 ## Not covered yet
 
 - The open-position views ignore `RepaidLeveragePartlyWithdrawn` (a partial
   withdrawal of repaid leverage collateral); the account read stays exact.
-- `OperatorRevenueAccount` has the same size under layouts 17 and 19, so a
-  frozen one still in layout 17 would decode with layout 19's fields.
-
 - `/history/events` does not list `ParkedPayoutWithdrawn`, `OutflowCapUpdated`
   or `RepaidLeveragePartlyWithdrawn`.
 - The unpriced remainder a write-off leaves (refilled from swap fees) is not

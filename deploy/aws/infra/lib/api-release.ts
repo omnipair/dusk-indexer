@@ -281,7 +281,7 @@ export function protocolReleaseProblem(lockText: string | null, live?: Record<st
   const dusk = Array.isArray(lock.programs) ? lock.programs.find(program => program.name === 'dusk') : undefined;
   const pinned = { DUSK_PROTOCOL_REVISION: lock.revision, DUSK_PROGRAM_ID: dusk?.programId, DUSK_IDL_HASH: dusk?.idl?.canonicalSha256 };
   if (live && Object.entries(pinned).some(([name, value]) => live[name] !== value))
-    return `The image pins ${String(pinned.DUSK_PROTOCOL_REVISION)} (${String(pinned.DUSK_PROGRAM_ID)}) but the live services run ${String(live.DUSK_PROTOCOL_REVISION)} (${String(live.DUSK_PROGRAM_ID)}). Move them with the protocol cutover (npm run prepare:protocol-cutover), not an API-only release.`;
+    return `The image pins ${String(pinned.DUSK_PROTOCOL_REVISION)} (${String(pinned.DUSK_PROGRAM_ID)}) but the live services run ${String(live.DUSK_PROTOCOL_REVISION)} (${String(live.DUSK_PROGRAM_ID)}). That identity runs in its own fleet (the V2 stacks), never as an API-only release of these services.`;
   return null;
 }
 

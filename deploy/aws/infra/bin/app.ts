@@ -1,6 +1,7 @@
 import { App, Tags } from 'aws-cdk-lib';
 import { readFileSync } from 'node:fs';
-import { assertDeployableProtocol, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { assertDeployableProtocol, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig,
+  type ReleaseConfig } from '../lib/config.js';
 import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
@@ -34,17 +35,38 @@ new ReleaseAccessStack(app, 'DuskReleaseAccessSingapore', { ...common, env: prim
 // Foundation creation and secret/image preparation precede task creation.
 // Runtime custody and protocol checks remain enforced by the keeper binary.
 if (app.node.tryGetContext('services') === true || app.node.tryGetContext('services') === 'true') {
-  const protocol = loadProtocolIdentity();
-  const allowCandidate = app.node.tryGetContext('allowCandidateProtocol');
-  assertDeployableProtocol(protocol, allowCandidate === true || allowCandidate === 'true');
-  const fleet = new ServicesStack(app, 'DuskServicesSingapore', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainServices, parity, config, primary: true, protocol });
-  const indexer = new ServicesStack(app, 'DuskIndexerOregon', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: indexerServices, parity, config, primary: false, protocol });
+  // The original fleet keeps serving the frozen deployment (its app stays on
+  // beta), so it is synthesized with the identity it was released with.
+  const frozen = loadProtocolIdentity(FROZEN_PROTOCOL_LOCK);
+  const fleet = new ServicesStack(app, 'DuskServicesSingapore', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainServices, parity, config, primary: true, protocol: frozen });
+  const indexer = new ServicesStack(app, 'DuskIndexerOregon', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: indexerServices, parity, config, primary: false, protocol: frozen });
   fleet.addStackDependency(database);
   fleet.addStackDependency(peering);
   indexer.addStackDependency(database);
   indexer.addStackDependency(routes);
   alerts.attachTo(fleet);
   westAlerts.attachTo(indexer);
+  // The fresh deployment runs beside it: its own stacks, secrets, cluster,
+  // load balancer and hostnames, on the active pin, without keepers (they
+  // move with their own release). It never changes the original fleet.
+  if (config.freshFleet) {
+    const protocol = loadProtocolIdentity();
+    const allowCandidate = app.node.tryGetContext('allowCandidateProtocol');
+    assertDeployableProtocol(protocol, allowCandidate === true || allowCandidate === 'true');
+    const freshServices = mainServices.filter(s => !s.sourcePublicSettings.KEEPER_PROFILE);
+    const freshSecrets = new RuntimeSecretsStack(app, 'DuskSecretsSingaporeV2', { ...common, env: primaryEnv, services: freshServices });
+    const freshWestSecrets = new RuntimeSecretsStack(app, 'DuskSecretsOregonV2', { ...common, env: westEnv, services: indexerServices });
+    const settings = { namespace: FRESH_FLEET_NAMESPACE, apiHostname: config.freshFleet.apiHostname, grpcHostname: config.freshFleet.grpcHostname,
+      certificateArn: config.freshFleet.certificateArn, browserOrigins: config.freshFleet.browserOrigins ?? ['https://v2.omnipair.fi'] };
+    const freshFleet = new ServicesStack(app, 'DuskServicesSingaporeV2', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: freshSecrets,
+      specs: freshServices, parity, config, primary: true, protocol, fleet: settings });
+    const freshIndexer = new ServicesStack(app, 'DuskIndexerOregonV2', { ...common, env: westEnv, network: west, registry, runtimeSecrets: freshWestSecrets,
+      specs: indexerServices, parity, config, primary: false, protocol, fleet: settings });
+    freshFleet.addStackDependency(database);
+    freshFleet.addStackDependency(peering);
+    freshIndexer.addStackDependency(database);
+    freshIndexer.addStackDependency(routes);
+  }
 }
 Tags.of(app).add('Project', 'Dusk');
 Tags.of(app).add('Environment', 'mainnet');

@@ -7,7 +7,8 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
-import { assertDeployableProtocol, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { FRESH_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.js';
+import { assertDeployableProtocol, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8')) as ReleaseConfig;
 const context = JSON.parse(readFileSync(new URL('../cdk.context.json', import.meta.url), 'utf8'));
@@ -250,4 +251,54 @@ test('services deploy only a release verified on chain; a candidate synthesizes 
   assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, false), /is candidate; its programs are not verified on chain/);
   assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'unknown' }, false), /not verified/);
   assert.doesNotThrow(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, true));
+});
+
+test('the fresh fleet runs beside the original one: own namespace, hostnames, certificate and origins, no keepers', () => {
+  const app = new App({ context });
+  const parity = loadParity();
+  const env = { account: config.account, region: config.primaryRegion };
+  const network = new NetworkStack(app, 'Primary', { env, primary: true });
+  const registry = new RegistryStack(app, 'Registry', { env });
+  const specs = parity.services.filter(s => !['timescaledb', 'dusk-indexer'].includes(s.name) && !s.sourcePublicSettings.KEEPER_PROFILE);
+  const runtimeSecrets = new RuntimeSecretsStack(app, 'FreshSecrets', { env, services: specs });
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  const fresh = new ServicesStack(app, 'Fresh', { env, network, registry, runtimeSecrets, specs, parity, config, primary: true,
+    protocol: loadProtocolIdentity(), fleet: { namespace: FRESH_FLEET_NAMESPACE, apiHostname: 'api.v2.dusk.omnipair.fi',
+      grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn, browserOrigins: ['https://v2.omnipair.fi'] } });
+  const template = Template.fromStack(fresh), text = JSON.stringify(template.toJSON());
+  assert.ok(!text.includes('dusk-mainnet.internal') && !text.includes('"api.dusk.omnipair.fi"') && !text.includes('"grpc.dusk.omnipair.fi"'),
+    'nothing of the original fleet is named');
+  assert.ok(text.includes('dusk-v2.internal') && text.includes('api.v2.dusk.omnipair.fi') && text.includes('grpc.v2.dusk.omnipair.fi') && text.includes(certificateArn));
+  const tasks = Object.values(template.findResources('AWS::ECS::TaskDefinition')) as any[];
+  const environments = tasks.map(task => Object.fromEntries(task.Properties.ContainerDefinitions[0].Environment.map((e: any) => [e.Name, e.Value])));
+  assert.ok(environments.every(e => !e.KEEPER_PROFILE), 'keepers move with their own release');
+  assert.ok(environments.every(e => e.DUSK_PROGRAM_ID === loadProtocolIdentity().programId));
+  assert.equal(environments.find(e => e.ALLOWED_ORIGINS)!.DUSK_API_URL, 'http://api.dusk-v2.internal:3000');
+  assert.equal(environments.find(e => e.CORS_ORIGIN)!.CORS_ORIGIN, 'https://v2.omnipair.fi');
+});
+
+test('the original fleet keeps the frozen identity it was released with', () => {
+  const frozen = loadProtocolIdentity(FROZEN_PROTOCOL_LOCK), active = loadProtocolIdentity();
+  assert.deepEqual([frozen.status, frozen.revision, frozen.programId], ['deployed', 'mainnet-2026-11-19', 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj']);
+  assert.notEqual(frozen.programId, active.programId);
+});
+
+test('a fresh fleet needs its own hostnames and a certificate of this account and region', () => {
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  const fresh = { apiHostname: 'api.v2.dusk.omnipair.fi', grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn };
+  validateConfig({ ...config, freshFleet: fresh });
+  for (const bad of [{ apiHostname: 'api.dusk.omnipair.fi' }, { grpcHostname: 'api.v2.dusk.omnipair.fi' }, { apiHostname: 'https://x.y' },
+    { certificateArn: certificateArn.replace(config.primaryRegion, 'us-east-1') }, { browserOrigins: ['http://v2.omnipair.fi'] }])
+    assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, ...bad } }));
+});
+
+test('the fresh fleet copies runtime settings and names only its own database', () => {
+  const original = JSON.stringify({ DATABASE_URL: 'postgresql://dusk_app:secret@db.dusk.omnipair.fi:5432/dusk_mainnet?sslmode=verify-full', DUSK_RPC_URL: 'https://rpc.example', JUPITER_API_KEY: 'k' });
+  const fresh = JSON.parse(freshRuntimeSecret(original));
+  assert.equal(new URL(fresh.DATABASE_URL).pathname, `/${FRESH_DATABASE}`);
+  assert.equal(new URL(fresh.DATABASE_URL).searchParams.get('sslmode'), 'verify-full');
+  assert.equal(fresh.DUSK_RPC_URL, 'https://rpc.example');
+  assert.equal(fresh.JUPITER_API_KEY, 'k');
+  assert.throws(() => freshRuntimeSecret(JSON.stringify({ DATABASE_URL: 'postgresql://u@h:5432/dusk_keeper_mainnet' })), /another database/);
+  assert.equal(freshRuntimeSecret(JSON.stringify({ SOLANA_RPC_HTTP_URL: 'x' })), JSON.stringify({ SOLANA_RPC_HTTP_URL: 'x' }));
 });
