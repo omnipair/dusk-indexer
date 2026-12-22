@@ -12,7 +12,7 @@ import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as discovery from 'aws-cdk-lib/aws-servicediscovery';
 import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
-import type { ParitySpec, ReleaseConfig, ServiceSpec } from './config.js';
+import { browserOriginsFor, type ParitySpec, type ReleaseConfig, type ServiceSpec } from './config.js';
 import type { NetworkStack } from './network.js';
 
 export class RegistryStack extends Stack {
@@ -152,6 +152,7 @@ export class ServicesStack extends Stack {
         description: 'Explicit operator activation after execution, journal and signer checks; sentinel remains monitoring-only',
       }) : undefined;
     const services: Record<string, ecs.BaseService> = {};
+    const browserOrigins = browserOriginsFor(props.config).join(',');
     for (const spec of props.specs) {
       const limits = props.parity.sizing.services[spec.name];
       if (!limits || spec.replicas !== 1) throw new Error(`Service differs from reviewed parity inventory: ${spec.name}`);
@@ -207,14 +208,14 @@ export class ServicesStack extends Stack {
         }
       } else if (kind === 'api') {
         environment.PORT = '3000';
-        environment.CORS_ORIGIN = (props.config.browserOrigins ?? ['https://beta.omnipair.fi']).join(',');
+        environment.CORS_ORIGIN = browserOrigins;
         const partners = Object.entries(props.config.partnerOrigins ?? {});
         if (partners.length)
           environment.DUSK_PARTNER_ORIGINS = partners.map(([origin, sockets]) => `${origin}=${sockets}`).join(',');
       }
       if (kind === 'grpc') {
         environment.GRPC_PORT = '50051'; environment.PORT = '50051';
-        environment.ALLOWED_ORIGINS = (props.config.browserOrigins ?? ['https://beta.omnipair.fi']).join(',');
+        environment.ALLOWED_ORIGINS = browserOrigins;
         environment.DUSK_API_URL = 'http://api.dusk-mainnet.internal:3000';
       }
       const logGroup = new logs.LogGroup(this, `${spec.name}Logs`, { retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.RETAIN });

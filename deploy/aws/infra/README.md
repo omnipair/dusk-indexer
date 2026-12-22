@@ -31,6 +31,10 @@ The example contains public account, certificate, KMS ARNs and Solana wallet add
 
 ### Mainnet frontend previews
 
+The default webapp origins are `https://beta.omnipair.fi` and `https://v2.omnipair.fi`.
+An explicit `browserOrigins` list replaces these defaults. Include both origins
+in the mainnet list when adding a preview.
+
 Owned Dusk previews register automatically through signed Vercel
 `deployment.created`, `deployment.succeeded` and `deployment.cleanup` events.
 The API validates the raw-body HMAC, fixed project/team/repository identities,

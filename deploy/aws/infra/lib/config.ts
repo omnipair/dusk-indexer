@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
 
+export function browserOriginsFor(config: Pick<ReleaseConfig, 'browserOrigins'>): readonly string[] {
+  return config.browserOrigins ?? ['https://beta.omnipair.fi', 'https://v2.omnipair.fi'];
+}
+
 export interface KmsIdentity {
   readonly keyArn: string;
   readonly publicKey: string;
@@ -56,7 +60,7 @@ export function validateConfig(config: ReleaseConfig): void {
     let exact = false;
     try { const url = new URL(origin); exact = url.protocol === 'https:' && url.origin === origin && !url.hostname.includes('*'); }
     catch { exact = false; }
-    if (!exact || (config.browserOrigins ?? ['https://beta.omnipair.fi']).includes(origin))
+    if (!exact || browserOriginsFor(config).includes(origin))
       throw new Error('Partner origins must be exact HTTPS origins outside browserOrigins');
     if (!Number.isSafeInteger(sockets) || sockets < 1 || sockets > 32)
       throw new Error('Partner socket budgets must be whole numbers from 1 to 32');
