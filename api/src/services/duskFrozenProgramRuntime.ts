@@ -10,13 +10,19 @@ const BPF_LOADER = 'BPFLoader2111111111111111111111111111111111';
 const UPGRADEABLE = 'BPFLoaderUpgradeab1e11111111111111111111111';
 const BUILTINS = new Set(['11111111111111111111111111111111','ComputeBudget111111111111111111111111111111']);
 
+const STRICT_RUNTIME_FEATURE = 'Eoh7e1sDqtyPtuiWAhBNSJinvtJWTTDgeUMRi3RF8zWS';
+
 function quoteFeatureSet() {
   const directory = resolve(process.env.DUSK_PROTOCOL_DIR?.trim() || resolve(__dirname,'../../../protocol'),'quote-runtime');
   const manifest = JSON.parse(readFileSync(resolve(directory,'manifest.json'),'utf8')) as { featureSetSha256: string };
   const bytes = readFileSync(resolve(directory,'feature-set.json'));
   if (createHash('sha256').update(bytes).digest('hex') !== manifest.featureSetSha256) throw new Error('Native quote feature set differs');
   const pin = JSON.parse(bytes.toString()) as { schemaVersion: string; features: { address: string; slot: string }[] };
-  if (pin.schemaVersion !== 'dusk-quote-features.v1' || pin.features.length !== 220) throw new Error('Invalid native quote feature set');
+  // The set is Dusk's strict LiteSVM runtime (api/scripts/capture-quote-features.mjs
+  // captures it and CI proves the pinned binary loads under it).
+  if (pin.schemaVersion !== 'dusk-quote-features.v1' || pin.features.length < 200
+    || !pin.features.some(feature => feature.address === STRICT_RUNTIME_FEATURE && feature.slot === '0'))
+    throw new Error('Invalid native quote feature set');
   const features = new FeatureSet();
   for (const feature of pin.features) features.activate(new PublicKey(feature.address).toBytes(),BigInt(feature.slot));
   return features;

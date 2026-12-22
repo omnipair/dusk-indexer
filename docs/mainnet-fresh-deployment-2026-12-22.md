@@ -165,11 +165,9 @@ the `dusk_mainnet_v2` database are retained. The original fleet is never touched
 - Vercel preview origins for V2 need their own webhook registration.
 - Two API fleets share one Postgres (`max_connections=100`): #139 caps
   connections per task, and `dusk_mainnet_v2` is limited to 30 connections.
-  V2's pool maxima add up to about 52 (API 20, four workers at 4, gRPC 10,
-  indexer 5), so under load a V2 task can be refused a connection while the
-  original keeps its headroom. Follow-up: pool sizes from the environment so
-  V2 runs smaller pools, and a higher `max_connections` in a scheduled
-  database restart.
+  The V2 tasks set `DUSK_DB_POOL_MAX` (API 6, each worker 3, gRPC 4; the
+  indexer keeps 5), 27 in all, under that limit. Follow-up: a higher
+  `max_connections` in a scheduled database restart.
 - Both fleets use the same RPC, Jupiter and Birdeye keys, so they share those
   providers' rate limits (check the Helius plan's concurrent-stream limit).
 - Keepers for the new program join the V2 fleet with their own release; the

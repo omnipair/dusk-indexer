@@ -99,6 +99,8 @@ jobs:
         working-directory: api
       - run: npm run test:unit
         working-directory: api
+      - name: The pinned Dusk binary loads under the pinned quote feature set
+        run: node api/scripts/capture-quote-features.mjs
       - name: Rollback-only database integration
         working-directory: api
         run: node --test --test-concurrency=1 dist/tests/*.integration.js
