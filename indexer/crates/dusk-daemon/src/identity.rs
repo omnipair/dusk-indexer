@@ -2,7 +2,10 @@
 //! revision.
 use {
     anyhow::{bail, Context, Result},
-    dusk_indexer_foundation::deployment::{current_deployment, pinned_deployment, DeploymentPin},
+    dusk_indexer_foundation::{
+        deployment::{current_deployment, pinned_deployment, DeploymentPin},
+        vendored_protocol_status, PROTOCOL_REVISION,
+    },
     solana_account::Account,
     solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig},
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcAccountInfoConfig},
@@ -12,6 +15,50 @@ use {
 };
 
 pub(crate) const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+
+/// The only lock status a daemon starts on, written by the post-deploy
+/// promotion once the pinned programs are verified on chain.
+const DEPLOYED_STATUS: &str = "deployed";
+/// Set to exactly `1` to start on a non-deployed (candidate) lock for a
+/// deliberate rehearsal. Never set in production.
+pub(crate) const ALLOW_CANDIDATE_PROTOCOL: &str = "DUSK_ALLOW_CANDIDATE_PROTOCOL";
+
+/// Startup gate on the vendored lock's `status`. Returns whether the start
+/// is a rehearsal admitted by the override; refuses anything else that is
+/// not `deployed`. Decoding and replay never consult the status.
+pub(crate) fn require_deployed_protocol(
+    status: &str,
+    revision: &str,
+    allow_candidate: Option<&str>,
+) -> Result<bool> {
+    if status == DEPLOYED_STATUS {
+        return Ok(false);
+    }
+    if allow_candidate == Some("1") {
+        return Ok(true);
+    }
+    bail!(
+        "protocol lock {revision} has status {status:?}, not {DEPLOYED_STATUS:?}; refusing to \
+         start before promotion ({ALLOW_CANDIDATE_PROTOCOL}=1 admits a deliberate rehearsal only)"
+    )
+}
+
+/// [`require_deployed_protocol`] for the vendored lock and this process's
+/// environment.
+pub(crate) fn require_deployed_vendored_protocol() -> Result<bool> {
+    let status = vendored_protocol_status()?;
+    let allow_candidate = std::env::var(ALLOW_CANDIDATE_PROTOCOL).ok();
+    let rehearsal =
+        require_deployed_protocol(&status, PROTOCOL_REVISION, allow_candidate.as_deref())?;
+    if rehearsal {
+        log::warn!(
+            "starting on protocol lock {PROTOCOL_REVISION} with status {status:?} because \
+             {ALLOW_CANDIDATE_PROTOCOL}=1; this is a rehearsal, not a production deployment"
+        );
+    }
+    Ok(rehearsal)
+}
+
 /// Loader instructions that replace, re-authorize or close a program:
 /// Upgrade, SetAuthority, Close and SetAuthorityChecked.
 const DEPLOYMENT_CHANGES: [u32; 4] = [3, 4, 5, 7];
@@ -261,6 +308,28 @@ mod tests {
     #[test]
     fn an_unattested_deployment_has_no_window() {
         assert!(Attestation::default().window().is_err());
+    }
+    #[test]
+    fn only_a_deployed_lock_starts_unless_a_rehearsal_is_explicit() {
+        let revision = PROTOCOL_REVISION;
+        assert!(!require_deployed_protocol("deployed", revision, None).unwrap());
+        assert!(!require_deployed_protocol("deployed", revision, Some("1")).unwrap());
+        let error = require_deployed_protocol("candidate", revision, None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("\"candidate\""), "{message}");
+        assert!(message.contains(revision), "{message}");
+        assert!(message.contains(ALLOW_CANDIDATE_PROTOCOL), "{message}");
+        assert!(require_deployed_protocol("candidate", revision, Some("1")).unwrap());
+        for value in ["", "0", "true", "yes", " 1", "1 ", "01", "11"] {
+            assert!(
+                require_deployed_protocol("candidate", revision, Some(value)).is_err(),
+                "{value:?}"
+            );
+        }
+        // Any other status is refused the same way, and the override admits it.
+        assert!(require_deployed_protocol("", revision, None).is_err());
+        assert!(require_deployed_protocol("Deployed", revision, None).is_err());
+        assert!(require_deployed_protocol("retired", revision, Some("1")).unwrap());
     }
     #[test]
     fn loader_changes_to_a_pinned_deployment_are_detected() {

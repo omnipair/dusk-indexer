@@ -30,15 +30,16 @@ pub use {
     logs::{LogDecodeOutput, LogDiagnostic, LogDiagnosticKind},
     projections::{
         AccountProjections, AmmKind, AssetSide, AuctionDestination,
-        BorrowLiquidationDiscoveryProjection, BorrowPortfolioProjection, KeeperDiscoveryProjection,
-        LeverageDelegationPortfolioProjection, LeverageLiquidationDiscoveryProjection,
-        LeverageOrderDiscoveryProjection, LeverageOrderPortfolioProjection,
-        LeveragePortfolioProjection, MarketAssetProjection, MarketProjection,
-        OperatorExecutionDiscoveryProjection, PortfolioProjection,
+        BorrowLiquidationDiscoveryProjection, BorrowPortfolioProjection, E18_UNITS_PER_NAD,
+        KeeperDiscoveryProjection, LeverageDelegationPortfolioProjection,
+        LeverageLiquidationDiscoveryProjection, LeverageOrderDiscoveryProjection,
+        LeverageOrderPortfolioProjection, LeveragePortfolioProjection, MarketAssetProjection,
+        MarketOutflowProjection, MarketProjection, OperatorExecutionDiscoveryProjection,
+        OutflowMeterProjection, OutflowSideProjection, PortfolioProjection,
         ProtocolAuctionConfigDiscoveryProjection, ProtocolAuctionCurveProjection,
-        ProtocolAuctionLaneProjection, ReferralAccrualPortfolioProjection,
-        ReferralPartnerPortfolioProjection, RevenueSource, SignedInteger, UnsignedInteger,
-        YieldPortfolioProjection,
+        ProtocolAuctionLaneProjection, ProtocolOutflowConfigDiscoveryProjection,
+        ReferralAccrualPortfolioProjection, ReferralPartnerPortfolioProjection, RevenueSource,
+        SignedInteger, UnsignedInteger, YieldPortfolioProjection, nad_from_e18,
     },
 };
 
@@ -55,6 +56,8 @@ pub enum PinnedProgram {
 }
 
 impl PinnedProgram {
+    /// The live pin's address. A decoder bound to an archived release answers
+    /// with its own address through [`PinnedIdlDecoder::program_id`].
     pub const fn program_id(self) -> &'static str {
         match self {
             Self::Dusk => DUSK_PROGRAM_ID,
@@ -434,6 +437,8 @@ impl PinnedIdlDecoder {
 
     /// Archive-only decoder for the exact reviewed temporary executable. This
     /// never changes the live decoder, account readers or cursor identity.
+    /// It stays bound to the retired program's own address, which is not the
+    /// live pin's, so its receipts are never attributed to the live program.
     pub fn legacy_retirement() -> Result<Self, DecoderError> {
         let pin = crate::retirement_release();
         let idl = crate::RETIREMENT_IDL;
@@ -442,15 +447,26 @@ impl PinnedIdlDecoder {
             idl,
             pin["idlCanonicalSha256"].as_str().unwrap(),
         )?;
+        let program_id = pin["programId"].as_str().unwrap();
         let mut decoder = Self::new("mainnet-beta")?;
-        decoder.dusk = ProgramRegistry::from_bytes(idl, DUSK_PROGRAM_ID)?;
+        decoder.dusk = ProgramRegistry::from_bytes(idl, program_id)?;
         decoder.dusk_identity = ProtocolIdentity::new(
             "mainnet-beta",
-            DUSK_PROGRAM_ID,
+            program_id,
             pin["idlCanonicalSha256"].as_str().unwrap(),
             pin["protocolRevision"].as_str().unwrap(),
         )?;
         Ok(decoder)
+    }
+
+    /// The address this decoder attributes to `program`. Transaction walkers
+    /// use this rather than the live constants, so an archive-bound decoder
+    /// recognizes exactly its own program.
+    pub fn program_id(&self, program: PinnedProgram) -> &str {
+        match program {
+            PinnedProgram::Dusk => &self.dusk_identity.program_id,
+            PinnedProgram::LeverageDelegate => LEVERAGE_DELEGATE_PROGRAM_ID,
+        }
     }
 
     pub fn event_names(&self, program: PinnedProgram) -> Vec<&str> {
@@ -696,11 +712,10 @@ impl PinnedIdlDecoder {
     }
 
     fn program_for_id(&self, program_id: &str) -> Result<PinnedProgram, DecoderError> {
-        match program_id {
-            DUSK_PROGRAM_ID => Ok(PinnedProgram::Dusk),
-            LEVERAGE_DELEGATE_PROGRAM_ID => Ok(PinnedProgram::LeverageDelegate),
-            other => Err(DecoderError::UnpinnedProgram(other.to_owned())),
-        }
+        [PinnedProgram::Dusk, PinnedProgram::LeverageDelegate]
+            .into_iter()
+            .find(|program| self.program_id(*program) == program_id)
+            .ok_or_else(|| DecoderError::UnpinnedProgram(program_id.to_owned()))
     }
 
     fn registry(&self, program: PinnedProgram) -> &ProgramRegistry {

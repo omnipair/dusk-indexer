@@ -109,6 +109,10 @@ async fn main() -> Result<()> {
     // Refuse to start on artifacts that disagree with the compiled pin —
     // exactly the check the decoder performs, surfaced before any I/O.
     verify_vendored_protocol().map_err(|error| anyhow!(error.to_string()))?;
+    // A candidate lock still decodes for tests and replay, but the daemon
+    // starts only on a promoted (`deployed`) lock unless a rehearsal is
+    // explicitly requested. Checked before any RPC or database work.
+    identity::require_deployed_vendored_protocol()?;
 
     let config = Config::from_env()?;
     let decoder = Arc::new(

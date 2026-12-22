@@ -4,10 +4,10 @@ use {
     anyhow::{bail, Context as _, Result},
     dusk_indexer_foundation::{
         decoder::{
-            DecodedEventEnvelope, EventDecodeStatus, PinnedIdlDecoder,
+            DecodedEventEnvelope, EventDecodeStatus, PinnedIdlDecoder, PinnedProgram,
             TransactionObservationContext,
         },
-        Commitment, DUSK_PROGRAM_ID, LEVERAGE_DELEGATE_PROGRAM_ID,
+        Commitment,
     },
     solana_transaction_status::{
         option_serializer::OptionSerializer, EncodedConfirmedTransactionWithStatusMeta,
@@ -60,6 +60,10 @@ pub fn decode_transaction(
     transaction: &EncodedConfirmedTransactionWithStatusMeta,
     observed: &ObservationSource,
 ) -> Result<ObservedTransaction> {
+    // The decoder's own addresses: the live pin, or the retired program for
+    // the archive-bound retirement decoder. Never the live constants here.
+    let dusk_program = decoder.program_id(PinnedProgram::Dusk);
+    let delegate_program = decoder.program_id(PinnedProgram::LeverageDelegate);
     let slot = transaction.slot;
     if transaction.block_time.is_some()
         && observed.block_time.is_some()
@@ -136,7 +140,7 @@ pub fn decode_transaction(
         let program = account_keys
             .get(instruction.program_id_index as usize)
             .context("invalid instruction program index")?;
-        if program == LEVERAGE_DELEGATE_PROGRAM_ID
+        if program == delegate_program
             && committed_invocation(&outcomes, &[u16::try_from(index)?], program)?
         {
             if let Some(order) = crate::orders::decode(
@@ -165,13 +169,13 @@ pub fn decode_transaction(
                 let Some(program_id) = account_keys.get(compiled.program_id_index as usize) else {
                     bail!("instruction references an account index outside the key space");
                 };
-                if program_id != DUSK_PROGRAM_ID && program_id != LEVERAGE_DELEGATE_PROGRAM_ID {
+                if program_id != dusk_program && program_id != delegate_program {
                     continue;
                 }
                 let data = bs58::decode(&compiled.data)
                     .into_vec()
                     .context("inner instruction data is not base58")?;
-                if program_id == LEVERAGE_DELEGATE_PROGRAM_ID
+                if program_id == delegate_program
                     && committed_invocation(&outcomes, &path, program_id)?
                 {
                     if let Some(order) =
@@ -212,9 +216,7 @@ pub fn decode_transaction(
         let mut required_roots: Vec<u16> = programs
             .iter()
             .enumerate()
-            .filter(|(_, program)| {
-                **program == DUSK_PROGRAM_ID || **program == LEVERAGE_DELEGATE_PROGRAM_ID
-            })
+            .filter(|(_, program)| **program == dusk_program || **program == delegate_program)
             .map(|(index, _)| u16::try_from(index))
             .collect::<std::result::Result<_, _>>()?;
         if let OptionSerializer::Some(inner_sets) = &meta.inner_instructions {
@@ -226,8 +228,7 @@ pub fn decode_transaction(
                         UiInstruction::Compiled(ix) => account_keys
                             .get(ix.program_id_index as usize)
                             .is_some_and(|program| {
-                                program == DUSK_PROGRAM_ID
-                                    || program == LEVERAGE_DELEGATE_PROGRAM_ID
+                                program == dusk_program || program == delegate_program
                             }),
                         _ => false,
                     })

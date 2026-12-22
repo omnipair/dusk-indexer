@@ -6,10 +6,11 @@ use {
     std::collections::BTreeSet,
 };
 
-const DUSK_EVENTS: [&str; 58] = [
+const DUSK_EVENTS: [&str; 61] = [
     "BorrowInterestAccrued",
     "BorrowInterestPaid",
     "BorrowPositionLiquidated",
+    "ConcentrationRampScheduled",
     "DebtFreePositionClosed",
     "EmergencyLiquidationSettled",
     "FlashLiquidationBegun",
@@ -32,7 +33,6 @@ const DUSK_EVENTS: [&str; 58] = [
     "LeveragePositionOpened",
     "LeveragePositionUpdated",
     "LiquidationAuctionCancelled",
-    "LiquidationAuctionStarted",
     "LiquidityAdded",
     "LiquidityRemoved",
     "LpTransferred",
@@ -48,6 +48,8 @@ const DUSK_EVENTS: [&str; 58] = [
     "OperatorChanged",
     "OperatorRevenueClaimed",
     "OrphanedHlpClosed",
+    "OutflowCapUpdated",
+    "ParkedPayoutWithdrawn",
     "ProtocolAuctionConfigUpdated",
     "ProtocolAuctionRecipientsUpdated",
     "ProtocolAuctionConfigured",
@@ -60,12 +62,33 @@ const DUSK_EVENTS: [&str; 58] = [
     "ReferralInterestShareCapUpdated",
     "ReferralPartnerConfigured",
     "ReferralRecipientUpdated",
+    "RepaidLeveragePartlyWithdrawn",
     "RetiredJuniorBurned",
     "SwapExecuted",
     "TrancheConverted",
     "YieldClaimed",
     "YieldRecipientUpdated",
 ];
+
+/// Event-set change from the previous mainnet pin (mainnet-2026-11-19) to the
+/// vendored one, for tests that check archived interfaces against the list.
+const EVENTS_ADDED_SINCE_PREVIOUS_PIN: [&str; 4] = [
+    "ConcentrationRampScheduled",
+    "OutflowCapUpdated",
+    "ParkedPayoutWithdrawn",
+    "RepaidLeveragePartlyWithdrawn",
+];
+const EVENTS_REMOVED_SINCE_PREVIOUS_PIN: [&str; 1] = ["LiquidationAuctionStarted"];
+
+/// The previous mainnet pin's generated IDL, kept verbatim in its archive.
+const PREVIOUS_PIN_IDL: &[u8] =
+    include_bytes!("../../../../../protocol/archive/mainnet-2026-11-19/idl/dusk.json");
+const PREVIOUS_PIN_LOCK: &str =
+    include_str!("../../../../../protocol/archive/mainnet-2026-11-19/protocol.lock.json");
+
+/// The source commit's `MARKET_LAYOUT_VERSION`; the fixture writes it so the
+/// zero-filled market reads like a real account of the pinned release.
+const PINNED_MARKET_LAYOUT_VERSION: u8 = 25;
 
 const DELEGATE_EVENTS: [&str; 2] = ["OrderProtocolFeePaid", "ProtectionExecuted"];
 
@@ -128,14 +151,84 @@ fn decoder() -> PinnedIdlDecoder {
     PinnedIdlDecoder::new("devnet").unwrap()
 }
 
+/// Archived and candidate IDLs bind the address they were generated for,
+/// never the live pin's, so they cannot be mistaken for the active decoder.
+fn archived_registry(idl: &[u8]) -> ProgramRegistry {
+    let address = serde_json::from_slice::<Value>(idl).unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(address, DUSK_PROGRAM_ID);
+    ProgramRegistry::from_bytes(idl, &address).unwrap()
+}
+
 // Historical rejection tests retain the actual archived ABI rather than
 // treating the current layout as if it were still layout 17.
 fn legacy_registry() -> ProgramRegistry {
-    ProgramRegistry::from_bytes(
-        include_bytes!("../../../../../protocol/archive/mainnet-2026-11-14/idl/dusk.json"),
-        DUSK_PROGRAM_ID,
-    )
-    .unwrap()
+    archived_registry(include_bytes!(
+        "../../../../../protocol/archive/mainnet-2026-11-14/idl/dusk.json"
+    ))
+}
+
+/// The previous mainnet pin, verified against its own archived lock.
+fn previous_pin_registry() -> ProgramRegistry {
+    let lock: Value = serde_json::from_str(PREVIOUS_PIN_LOCK).unwrap();
+    assert_ne!(lock["revision"], crate::PROTOCOL_REVISION);
+    let dusk = lock["programs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|program| program["name"] == "dusk")
+        .unwrap();
+    assert_eq!(dusk["idl"]["sha256"], crate::sha256_hex(PREVIOUS_PIN_IDL));
+    let registry = archived_registry(PREVIOUS_PIN_IDL);
+    assert_eq!(
+        serde_json::from_slice::<Value>(PREVIOUS_PIN_IDL).unwrap()["address"],
+        dusk["programId"]
+    );
+    registry
+}
+
+/// Byte offset of a nested struct field inside a zero-filled `type_name`
+/// value. Every preceding field is measured by its zero encoding, which is
+/// exactly how the fixtures below are built.
+fn field_offset(registry: &TypeRegistry, type_name: &str, path: &[&str]) -> usize {
+    let mut offset = 0;
+    let mut current = type_name.to_owned();
+    for (depth, component) in path.iter().enumerate() {
+        let definition = registry.definition(&current).unwrap();
+        let fields = definition["type"]["fields"].as_array().unwrap();
+        let index = fields
+            .iter()
+            .position(|field| field["name"] == *component)
+            .unwrap_or_else(|| panic!("{current} has no field {component}"));
+        for field in &fields[..index] {
+            let mut bytes = Vec::new();
+            zero_type(registry, &field["type"], &mut bytes, 0);
+            offset += bytes.len();
+        }
+        if depth + 1 < path.len() {
+            let defined = &fields[index]["type"]["defined"];
+            current = defined
+                .as_str()
+                .or_else(|| defined["name"].as_str())
+                .unwrap()
+                .to_owned();
+        }
+    }
+    offset
+}
+
+/// Overwrite one field of a zero-filled account (after its discriminator).
+fn write_account_field(
+    data: &mut [u8],
+    registry: &TypeRegistry,
+    type_name: &str,
+    path: &[&str],
+    bytes: &[u8],
+) {
+    let offset = 8 + field_offset(registry, type_name, path);
+    data[offset..offset + bytes.len()].copy_from_slice(bytes);
 }
 
 fn context() -> TransactionObservationContext {
@@ -281,17 +374,13 @@ fn account_data(decoder: &PinnedIdlDecoder, program: PinnedProgram, name: &str) 
     let mut data = discriminator.to_vec();
     data.extend_from_slice(&zero_named_type(&registry.types, &descriptor.name));
     if name == "Market" {
-        let mut prefix = Vec::new();
-        for field in registry.types.definition("Market").unwrap()["type"]["fields"]
-            .as_array()
-            .unwrap()
-        {
-            if field["name"] == "version" {
-                break;
-            }
-            zero_type(&registry.types, &field["type"], &mut prefix, 0);
-        }
-        data[8 + prefix.len()] = 19;
+        write_account_field(
+            &mut data,
+            &registry.types,
+            "Market",
+            &["version"],
+            &[PINNED_MARKET_LAYOUT_VERSION],
+        );
     }
     data
 }
@@ -313,7 +402,20 @@ fn registry_classifies_every_pinned_event_and_instruction() {
         actual_delegate_events,
         DELEGATE_EVENTS.into_iter().collect()
     );
-    assert_eq!(decoder.instruction_names(PinnedProgram::Dusk).len(), 76);
+    assert_eq!(decoder.instruction_names(PinnedProgram::Dusk).len(), 80);
+    for instruction in [
+        "configure_outflow_breaker",
+        "lower_outflow_cap",
+        "preview_outflow",
+        "withdraw_parked_payout",
+    ] {
+        assert!(
+            decoder
+                .instruction_names(PinnedProgram::Dusk)
+                .contains(&instruction),
+            "{instruction}"
+        );
+    }
     let actual_delegate: BTreeSet<_> = decoder
         .instruction_names(PinnedProgram::LeverageDelegate)
         .into_iter()
@@ -327,8 +429,8 @@ fn anchor_tags_and_every_idl_discriminator_are_cryptographically_verified() {
     anchor_event_digest.reverse();
     assert_eq!(anchor_event_digest, ANCHOR_EVENT_CPI_TAG);
     let decoder = decoder();
-    assert_eq!(decoder.dusk.events.len(), 58);
-    assert_eq!(decoder.dusk.instructions.len(), 76);
+    assert_eq!(decoder.dusk.events.len(), 61);
+    assert_eq!(decoder.dusk.instructions.len(), 80);
     assert_eq!(decoder.delegate.events.len(), 2);
     assert_eq!(decoder.delegate.instructions.len(), 19);
 
@@ -744,13 +846,14 @@ fn leverage_order_projections_keep_historical_and_ema_triggers_distinct() {
         "order_id": "1", "kind": "1", "staged_owner_token_account": address,
         "staged_output_mint": address, "staged_output_amount": "0"
     });
-    for (trigger, minimum) in [
-        ("trigger_closeout_price_nad", None),
-        ("trigger_price_nad", Some("0")),
-        ("trigger_price_nad", Some("50")),
+    // The pinned EMA trigger is stored at 1e18; its NAD view is floored.
+    for (trigger, stored, minimum) in [
+        ("trigger_closeout_price_nad", "1000000000", None),
+        ("trigger_price_e18", "1000000000000000000", Some("0")),
+        ("trigger_price_e18", "1000000000999999999", Some("50")),
     ] {
         let mut fields = common.clone();
-        fields[trigger] = serde_json::json!("1000000000");
+        fields[trigger] = serde_json::json!(stored);
         if let Some(value) = minimum {
             fields["min_owner_payout"] = serde_json::json!(value);
         } else {
@@ -761,12 +864,18 @@ fn leverage_order_projections_keep_historical_and_ema_triggers_distinct() {
         let portfolio = serde_json::to_value(result.portfolio.unwrap()).unwrap();
         let keeper = serde_json::to_value(&result.keeper_discovery[0]).unwrap();
         for projection in [portfolio, keeper] {
-            assert_eq!(projection[trigger], "1000000000");
+            assert_eq!(projection[trigger], stored);
             assert_eq!(projection["min_owner_payout"].as_str(), minimum);
             assert_eq!(
                 projection.get("trigger_closeout_price_nad").is_some(),
                 minimum.is_none()
             );
+            if minimum.is_some() {
+                assert_eq!(projection["trigger_price_nad"], "1000000000");
+            } else {
+                assert!(projection.get("trigger_price_nad").is_none());
+                assert!(projection.get("trigger_price_e18").is_none());
+            }
         }
     }
 }
@@ -876,13 +985,22 @@ fn market_and_keeper_projections_cover_curve_and_all_protocol_auction_lanes() {
     let market = decoded.projections.market.as_ref().unwrap();
     assert_eq!(market.amm_kind, AmmKind::ConstantProduct);
     assert_eq!(market.auction_lanes.len(), 8);
+    // The pinned layout carries only continuous auction state.
+    for lane in &market.auction_lanes {
+        assert!(lane.continuous.is_some());
+        assert!(lane.reference_market.is_none());
+        assert!(lane.epoch_start_slot.is_none());
+    }
     assert_eq!(decoded.projections.keeper_discovery.len(), 8);
     assert_eq!(market.base.live_reserve.as_str(), "0");
     let active = serde_json::to_value(market).unwrap();
-    assert_eq!(active["version"], 19);
+    assert_eq!(active["version"], PINNED_MARKET_LAYOUT_VERSION);
     assert!(active["base"].get("interest_vault").is_none());
     assert!(active["quote"].get("interest_vault").is_none());
     assert_eq!(market.params_hash_hex, format!("0x{}", "00".repeat(32)));
+    assert_eq!(active["center_price_nad"], "0");
+    assert_eq!(active["center_price_e18"], "0");
+    assert_eq!(active["outflow"]["sides"].as_array().unwrap().len(), 2);
 
     let mut fields = decoded.decoded_fields.unwrap();
     // Concentrated means amplification above one NAD; 2.0x here.
@@ -932,6 +1050,16 @@ fn portfolio_and_keeper_projection_values_remain_lossless_and_semantically_bound
         panic!("expected borrow liquidation discovery projection");
     };
     assert_eq!(keeper.auction_debt_asset, AssetSide::Unknown(9));
+    // The pinned BorrowPosition stores no auction start or floor price, so
+    // the projection omits them instead of reporting zero.
+    assert!(fields.get("auction_start_price_nad").is_none());
+    assert!(fields.get("auction_floor_price_nad").is_none());
+    assert_eq!(keeper.auction_start_price_nad, None);
+    assert_eq!(keeper.auction_floor_price_nad, None);
+    let serialized = serde_json::to_value(&projected.keeper_discovery[0]).unwrap();
+    assert!(serialized.get("auction_start_price_nad").is_none());
+    assert!(serialized.get("auction_floor_price_nad").is_none());
+    assert_eq!(serialized["auction_start_time"], "0");
 }
 
 #[test]
@@ -1014,16 +1142,28 @@ fn oracle_candidate_matches_sdk_wire_bytes_without_promoting_the_pin() {
             )
             .is_err()
     );
-    assert_eq!(crate::PROTOCOL_REVISION, "mainnet-2026-11-19");
+    assert_active_pin_is_the_vendored_lock("next-2026-10-31-8fadcc31");
 }
 
+/// The compiled revision is the vendored lock's, never an archived or
+/// candidate revision under test.
+fn assert_active_pin_is_the_vendored_lock(other_revision: &str) {
+    assert_eq!(
+        crate::vendored_protocol_lock()["revision"],
+        crate::PROTOCOL_REVISION
+    );
+    assert_ne!(crate::PROTOCOL_REVISION, other_revision);
+}
+
+/// An archived layout still decodes under its own IDL, but the active
+/// projection contract refuses it instead of inventing the e18 prices and
+/// breaker state that layout never stored.
 #[test]
-fn layout16_market_projects_continuous_auctions_without_moving_reserves() {
+fn layout16_market_decodes_under_its_own_idl_but_never_projects_as_the_active_layout() {
     let idl = include_bytes!(
         "../../../../../protocol/candidates/devnet-2026-11-14-main-grid/idl/dusk.json"
     );
-    let candidate_id = "9gEvWS1Vqxmd9qr9w5KpEN2PGcn9DN1rE5NptD1ZcqXH";
-    let registry = ProgramRegistry::from_bytes(idl, candidate_id).unwrap();
+    let registry = archived_registry(idl);
     let bytes = include_bytes!("../../../../../api/src/tests/fixtures/market-layout16.bin");
     let (fields, padding) = registry
         .types
@@ -1036,21 +1176,10 @@ fn layout16_market_projects_continuous_auctions_without_moving_reserves() {
             .get("hlp_funding_base_pricing_offset_nad")
             .is_none()
     );
-    let projection =
-        projections::build_product_projections("Market", DUSK_PROGRAM_ID, &fields).unwrap();
-    let market = projection.market.unwrap();
-    assert_eq!(
-        market.base.live_reserve.as_str(),
-        fields["base_side"]["reserves"]["live_reserve"]
-            .as_str()
-            .unwrap()
-    );
-    assert_eq!(market.auction_lanes.len(), 8);
-    for lane in market.auction_lanes {
-        assert!(lane.continuous.is_some());
-        assert!(lane.reference_market.is_none());
-        assert!(lane.epoch_start_slot.is_none());
-    }
+    assert!(fields["amm"].get("center_price_nad").is_some());
+    let error =
+        projections::build_product_projections("Market", DUSK_PROGRAM_ID, &fields).unwrap_err();
+    assert!(error.contains("is missing"), "{error}");
 }
 
 const ACCRUED_INTEREST_CANDIDATE_IDL: &[u8] = include_bytes!(
@@ -1061,7 +1190,7 @@ const ACCRUED_INTEREST_CANDIDATE_MANIFEST: &str = include_str!(
 );
 
 fn accrued_interest_registry() -> ProgramRegistry {
-    ProgramRegistry::from_bytes(ACCRUED_INTEREST_CANDIDATE_IDL, DUSK_PROGRAM_ID).unwrap()
+    archived_registry(ACCRUED_INTEREST_CANDIDATE_IDL)
 }
 
 fn candidate_decode(registry: &ProgramRegistry, name: &str, bytes: &[u8]) -> Value {
@@ -1071,8 +1200,13 @@ fn candidate_decode(registry: &ProgramRegistry, name: &str, bytes: &[u8]) -> Val
         .unwrap()
 }
 
-/// The layout-19 candidate shares the program ID, so its isolation is the IDL
-/// hash: it decodes in its own registry and never under the active pin.
+/// Accounts whose pinned projection reads state the pre-e18 layouts never
+/// stored (e18 prices, the outflow breaker, parked payouts, guardians).
+const ACCOUNTS_REFUSED_FROM_PRE_E18_LAYOUTS: [&str; 3] =
+    ["FutarchyAuthority", "LeveragePosition", "Market"];
+
+/// The layout-19 candidate keeps the retired program's address and its own
+/// IDL hash: it decodes in its own registry and never under the active pin.
 #[test]
 fn accrued_interest_candidate_interface_drops_books_epochs_and_interest_vaults() {
     let manifest: Value = serde_json::from_str(ACCRUED_INTEREST_CANDIDATE_MANIFEST).unwrap();
@@ -1086,7 +1220,7 @@ fn accrued_interest_candidate_interface_drops_books_epochs_and_interest_vaults()
         manifest["programs"][0]["idl"]["sha256"],
         crate::DUSK_IDL_RAW_SHA256
     );
-    assert_eq!(crate::PROTOCOL_REVISION, "mainnet-2026-11-19");
+    assert_active_pin_is_the_vendored_lock("next-2026-11-15-accrued-interest");
 
     let registry = accrued_interest_registry();
     let events: BTreeSet<&str> = registry
@@ -1096,7 +1230,8 @@ fn accrued_interest_candidate_interface_drops_books_epochs_and_interest_vaults()
         .collect();
     let expected_events: BTreeSet<&str> = DUSK_EVENTS
         .into_iter()
-        .filter(|name| !["PublicInterestFunded", "HlpInterestAllocated"].contains(name))
+        .filter(|name| !EVENTS_ADDED_SINCE_PREVIOUS_PIN.contains(name))
+        .chain(EVENTS_REMOVED_SINCE_PREVIOUS_PIN)
         .collect();
     assert_eq!(events, expected_events);
     let accounts: BTreeSet<&str> = registry
@@ -1133,13 +1268,19 @@ fn accrued_interest_candidate_interface_drops_books_epochs_and_interest_vaults()
         if account.name == "Market" {
             fields["version"] = serde_json::json!("19");
         }
-        projections::build_product_projections(&account.name, DUSK_PROGRAM_ID, &fields)
-            .unwrap_or_else(|error| panic!("{}: {error}", account.name));
+        let projected =
+            projections::build_product_projections(&account.name, DUSK_PROGRAM_ID, &fields);
+        if ACCOUNTS_REFUSED_FROM_PRE_E18_LAYOUTS.contains(&account.name.as_str()) {
+            let error = projected.unwrap_err();
+            assert!(error.contains("is missing"), "{}: {error}", account.name);
+        } else {
+            projected.unwrap_or_else(|error| panic!("{}: {error}", account.name));
+        }
     }
 }
 
 #[test]
-fn accrued_interest_candidate_market_and_yield_accounts_project_without_income_books() {
+fn accrued_interest_candidate_market_and_yield_accounts_decode_without_income_books() {
     let registry = accrued_interest_registry();
     let market_bytes = zero_named_type(&registry.types, "Market");
     let (mut market, _) = registry
@@ -1187,14 +1328,11 @@ fn accrued_interest_candidate_market_and_yield_accounts_project_without_income_b
         assert_eq!(market[vault]["held_base_interest"], "0");
         assert_eq!(market[vault]["held_quote_interest"], "0");
     }
-    market["version"] = json!("19");
-    market["base_side"]["fees"]["ledger"]["credited"] = json!(u128::MAX.to_string());
-    let projection =
-        projections::build_product_projections("Market", DUSK_PROGRAM_ID, &market).unwrap();
-    let projected = serde_json::to_value(projection.market.unwrap()).unwrap();
-    assert_eq!(projected["version"], 19);
-    assert!(projected["base"].get("interest_vault").is_none());
-    assert_eq!(projected["auction_lanes"].as_array().unwrap().len(), 8);
+    // Its NAD-only market has no e18 prices or breaker state, so the pinned
+    // projection refuses it rather than mixing layouts.
+    let error =
+        projections::build_product_projections("Market", DUSK_PROGRAM_ID, &market).unwrap_err();
+    assert!(error.contains("is missing"), "{error}");
 
     // The archived layout-17 decoder must still reject layout-19 bytes.
     let mut account = anchor_discriminator("account", "Market").to_vec();
@@ -1310,12 +1448,35 @@ fn accrued_interest_candidate_events_and_operator_claims_decode_losslessly() {
     assert_eq!(decoded["bump"], "254");
 }
 
-/// The next Dusk release widens the four `BorrowInterestAccrued` credit
-/// fields from u64 to u128 (DUSK-107, omnipair/dusk#126): one accrual can
-/// recognize more than `u64::MAX` atoms, which the program used to clamp. The
-/// pinned-IDL decoder needs no change. Under the widened IDL every value
-/// decodes exactly, and the u64 pin rejects the longer payload instead of
-/// misreading it, so the release must arrive as a new vendored revision.
+fn event_cpi_prefix(decoder: &PinnedIdlDecoder, name: &str) -> Vec<u8> {
+    let (discriminator, _) = decoder
+        .registry(PinnedProgram::Dusk)
+        .events
+        .iter()
+        .find(|(_, descriptor)| descriptor.name == name)
+        .unwrap();
+    let mut data = ANCHOR_EVENT_CPI_TAG.to_vec();
+    data.extend_from_slice(discriminator);
+    data
+}
+
+fn decode_live_event(decoder: &PinnedIdlDecoder, data: &[u8]) -> Value {
+    let decoded = decoder
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![4, 0], 0, data)
+        .unwrap();
+    assert_eq!(
+        decoded.status,
+        EventDecodeStatus::Decoded,
+        "{:?}",
+        decoded.decode_error
+    );
+    decoded.decoded_fields.unwrap()
+}
+
+/// The pinned `BorrowInterestAccrued` credits are u128: one accrual can
+/// recognize more than `u64::MAX` atoms. Every value decodes exactly through
+/// the live decoder, and the previous pin's u64 layout rejects the longer
+/// payload instead of misreading it.
 #[test]
 fn widened_interest_credits_decode_exactly_and_never_under_the_u64_pin() {
     const CREDITS: [&str; 4] = [
@@ -1324,24 +1485,21 @@ fn widened_interest_credits_decode_exactly_and_never_under_the_u64_pin() {
         "lp_credit",
         "vault_netted",
     ];
-    let mut idl: Value = serde_json::from_slice(ACCRUED_INTEREST_CANDIDATE_IDL).unwrap();
-    let event = idl["types"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|ty| ty["name"] == "BorrowInterestAccrued")
-        .unwrap();
-    let mut widened = 0;
-    for field in event["type"]["fields"].as_array_mut().unwrap() {
-        if CREDITS.contains(&field["name"].as_str().unwrap()) {
-            assert_eq!(field["type"], "u64");
-            field["type"] = json!("u128");
-            widened += 1;
+    let decoder = decoder();
+    let previous = previous_pin_registry();
+    for (types, width) in [
+        (&decoder.registry(PinnedProgram::Dusk).types, "u128"),
+        (&previous.types, "u64"),
+    ] {
+        let fields = types.definition("BorrowInterestAccrued").unwrap()["type"]["fields"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for credit in CREDITS {
+            let field = fields.iter().find(|field| field["name"] == credit).unwrap();
+            assert_eq!(field["type"], width, "{credit}");
         }
     }
-    assert_eq!(widened, CREDITS.len());
-    let registry =
-        ProgramRegistry::from_bytes(&serde_json::to_vec(&idl).unwrap(), DUSK_PROGRAM_ID).unwrap();
 
     let above = u128::from(u64::MAX) + 1;
     let credits = [above, 3 * above + 7, u128::MAX, 0];
@@ -1355,15 +1513,365 @@ fn widened_interest_credits_decode_exactly_and_never_under_the_u64_pin() {
         accrued.extend_from_slice(&value.to_le_bytes());
     }
 
-    let decoded = candidate_decode(&registry, "BorrowInterestAccrued", &accrued);
+    let mut data = event_cpi_prefix(&decoder, "BorrowInterestAccrued");
+    data.extend_from_slice(&accrued);
+    let decoded = decode_live_event(&decoder, &data);
     for (name, value) in CREDITS.into_iter().zip(credits) {
         assert_eq!(decoded[name], value.to_string(), "{name}");
     }
     assert_eq!(decoded["hlp_interest"], "5");
 
-    let error = accrued_interest_registry()
+    let error = previous
         .types
         .decode_named_type("BorrowInterestAccrued", &accrued, DecodeLimits::default())
         .unwrap_err();
     assert!(error.contains("trailing bytes"), "{error}");
+}
+
+#[test]
+fn e18_market_prices_project_exactly_with_floored_nad_views() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let mut data = account_data(&decoder, PinnedProgram::Dusk, "Market");
+    let prices: [(&str, &[&str], u128); 4] = [
+        (
+            "center_price",
+            &["amm", "center_price_e18"],
+            1_234_567_890_987_654_321,
+        ),
+        // Below one NAD: the NAD view floors to zero, the e18 value survives.
+        ("price_ema", &["amm", "price_ema_e18"], 999_999_999),
+        (
+            "last_trade_price",
+            &["amm", "last_trade_price_e18"],
+            u128::MAX,
+        ),
+        (
+            "last_marginal_observation",
+            &["last_marginal_observation_e18"],
+            7 * E18_UNITS_PER_NAD,
+        ),
+    ];
+    for (_, path, value) in prices {
+        write_account_field(&mut data, types, "Market", path, &value.to_le_bytes());
+    }
+    let decoded = decoder
+        .decode_account(&account_context(), DUSK_PROGRAM_ID, &data)
+        .unwrap();
+    assert_eq!(decoded.status, AccountDecodeStatus::Decoded);
+    assert_eq!(decoded.projection_error, None);
+    let fields = decoded.decoded_fields.as_ref().unwrap();
+    assert_eq!(
+        fields["amm"]["center_price_e18"], "1234567890987654321",
+        "the bytes land in the IDL field the projection reads"
+    );
+    let market = serde_json::to_value(decoded.projections.market.unwrap()).unwrap();
+    for (name, _, e18) in prices {
+        assert_eq!(market[format!("{name}_e18")], e18.to_string(), "{name}");
+        assert_eq!(
+            market[format!("{name}_nad")],
+            nad_from_e18(e18).to_string(),
+            "{name}"
+        );
+    }
+    assert_eq!(market["center_price_nad"], "1234567890");
+    assert_eq!(market["price_ema_nad"], "0");
+    assert_eq!(market["price_ema_e18"], "999999999");
+    assert_eq!(
+        market["last_trade_price_nad"],
+        (u128::MAX / 1_000_000_000).to_string()
+    );
+    assert_eq!(market["last_marginal_observation_nad"], "7");
+}
+
+#[test]
+fn market_outflow_breaker_and_parked_payout_liability_project() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let mut data = account_data(&decoder, PinnedProgram::Dusk, "Market");
+    for (side, liability) in [("base_side", 41_u64), ("quote_side", u64::MAX)] {
+        write_account_field(
+            &mut data,
+            types,
+            "Market",
+            &[side, "reserves", "parked_payout_liability"],
+            &liability.to_le_bytes(),
+        );
+    }
+    let mut outflow = vec![1];
+    outflow.extend_from_slice(&2_500_u16.to_le_bytes());
+    outflow.extend_from_slice(&123_456_789_u64.to_le_bytes());
+    for side in 0..2_u8 {
+        for meter in 0..2_u8 {
+            let index = u128::from(side * 2 + meter);
+            outflow.extend_from_slice(&(u128::from(u64::MAX) + 1 + index).to_le_bytes());
+            outflow.extend_from_slice(&(1_000 * (index + 1)).to_le_bytes());
+            outflow.extend_from_slice(&(500 + u64::from(side * 2 + meter)).to_le_bytes());
+        }
+        for vault in 1..=3_u64 {
+            outflow.extend_from_slice(&(100 * u64::from(side) + vault).to_le_bytes());
+        }
+        outflow.extend_from_slice(&[0x20 + side; 32]);
+        outflow.extend_from_slice(&(7_000 + u64::from(side)).to_le_bytes());
+    }
+    assert_eq!(outflow.len(), zero_named_type(types, "OutflowState").len());
+    write_account_field(&mut data, types, "Market", &["outflow"], &outflow);
+
+    let decoded = decoder
+        .decode_account(&account_context(), DUSK_PROGRAM_ID, &data)
+        .unwrap();
+    assert_eq!(decoded.status, AccountDecodeStatus::Decoded);
+    assert_eq!(decoded.projection_error, None);
+    let market = decoded.projections.market.unwrap();
+    assert_eq!(market.base.parked_payout_liability.as_str(), "41");
+    assert_eq!(
+        market.quote.parked_payout_liability.as_str(),
+        u64::MAX.to_string()
+    );
+    let outflow = serde_json::to_value(&market.outflow).unwrap();
+    assert_eq!(outflow["withdrawals_paused"], true);
+    assert_eq!(outflow["cap_bps"], 2_500);
+    assert_eq!(outflow["last_slot"], "123456789");
+    let sides = outflow["sides"].as_array().unwrap();
+    assert_eq!(sides.len(), 2);
+    for (side, projected) in sides.iter().enumerate() {
+        let meters = projected["meters"].as_array().unwrap();
+        assert_eq!(meters.len(), 2);
+        for (meter, projected) in meters.iter().enumerate() {
+            let index = (side * 2 + meter) as u128;
+            assert_eq!(
+                projected["level_nad"],
+                (u128::from(u64::MAX) + 1 + index).to_string()
+            );
+            assert_eq!(projected["floor_nad"], (1_000 * (index + 1)).to_string());
+            assert_eq!(projected["floor_init_slot"], (500 + index).to_string());
+        }
+        assert_eq!(
+            projected["observed"],
+            json!([1_usize, 2, 3].map(|vault| (100 * side + vault).to_string()))
+        );
+        assert_eq!(
+            projected["leverage_vault"],
+            Pubkey::new_from_array([0x20 + side as u8; 32]).to_string()
+        );
+        assert_eq!(projected["operator_cap"], (7_000 + side).to_string());
+    }
+}
+
+#[test]
+fn leverage_position_parked_payout_projects_to_portfolio_and_keeper() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let mut data = account_data(&decoder, PinnedProgram::Dusk, "LeveragePosition");
+    write_account_field(
+        &mut data,
+        types,
+        "LeveragePosition",
+        &["collateral_amount"],
+        &5_u64.to_le_bytes(),
+    );
+    write_account_field(
+        &mut data,
+        types,
+        "LeveragePosition",
+        &["parked_payout"],
+        &123_456_789_012_u64.to_le_bytes(),
+    );
+    let decoded = decoder
+        .decode_account(&account_context(), DUSK_PROGRAM_ID, &data)
+        .unwrap();
+    assert_eq!(decoded.projection_error, None);
+    let Some(PortfolioProjection::LeveragePosition(portfolio)) = &decoded.projections.portfolio
+    else {
+        panic!("expected leverage portfolio projection");
+    };
+    assert_eq!(portfolio.parked_payout.as_str(), "123456789012");
+    assert_eq!(portfolio.collateral_amount.as_str(), "5");
+    assert_eq!(portfolio.margin_amount.as_str(), "0");
+    let KeeperDiscoveryProjection::LeverageLiquidation(keeper) =
+        &decoded.projections.keeper_discovery[0]
+    else {
+        panic!("expected leverage liquidation discovery projection");
+    };
+    assert_eq!(keeper.parked_payout.as_str(), "123456789012");
+}
+
+#[test]
+fn futarchy_authority_projects_member_guardians_in_slot_order_and_outflow_cap() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let mut data = account_data(&decoder, PinnedProgram::Dusk, "FutarchyAuthority");
+    let first = Pubkey::new_from_array([7; 32]);
+    let second = Pubkey::new_from_array([3; 32]);
+    let mut keys = Vec::new();
+    for key in [
+        first,
+        Pubkey::default(),
+        second,
+        Pubkey::default(),
+        Pubkey::default(),
+    ] {
+        keys.extend_from_slice(key.as_ref());
+    }
+    write_account_field(
+        &mut data,
+        types,
+        "FutarchyAuthority",
+        &["guardians", "keys"],
+        &keys,
+    );
+    write_account_field(
+        &mut data,
+        types,
+        "FutarchyAuthority",
+        &["outflow_cap_bps"],
+        &1_500_u16.to_le_bytes(),
+    );
+    let decoded = decoder
+        .decode_account(&account_context(), DUSK_PROGRAM_ID, &data)
+        .unwrap();
+    assert_eq!(decoded.projection_error, None);
+    let discovery = &decoded.projections.keeper_discovery;
+    assert_eq!(discovery.len(), 3);
+    let Some(KeeperDiscoveryProjection::ProtocolOutflowConfig(config)) = discovery.last() else {
+        panic!("expected protocol outflow configuration");
+    };
+    assert_eq!(config.authority_account, account_context().account_pubkey);
+    assert_eq!(
+        config.guardians,
+        vec![first.to_string(), second.to_string()]
+    );
+    assert_eq!(config.outflow_cap_bps, 1_500);
+
+    // An authority with no guardians projects an empty list, not default keys.
+    let empty = decoder
+        .decode_account(
+            &account_context(),
+            DUSK_PROGRAM_ID,
+            &account_data(&decoder, PinnedProgram::Dusk, "FutarchyAuthority"),
+        )
+        .unwrap();
+    let Some(KeeperDiscoveryProjection::ProtocolOutflowConfig(config)) =
+        empty.projections.keeper_discovery.last()
+    else {
+        panic!("expected protocol outflow configuration");
+    };
+    assert!(config.guardians.is_empty());
+}
+
+#[test]
+fn yield_accrued_interest_above_u64_projects_losslessly() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let mut data = account_data(&decoder, PinnedProgram::Dusk, "YieldAccount");
+    let accrued = u128::from(u64::MAX) + 5;
+    write_account_field(
+        &mut data,
+        types,
+        "YieldAccount",
+        &["accrued_interest_amount"],
+        &accrued.to_le_bytes(),
+    );
+    let decoded = decoder
+        .decode_account(&account_context(), DUSK_PROGRAM_ID, &data)
+        .unwrap();
+    let Some(PortfolioProjection::YieldAccount(portfolio)) = decoded.projections.portfolio else {
+        panic!("expected yield portfolio projection");
+    };
+    assert_eq!(
+        portfolio.accrued_interest_amount.as_str(),
+        accrued.to_string()
+    );
+}
+
+#[test]
+fn parked_payout_withdrawals_and_parked_leverage_closes_decode() {
+    let decoder = decoder();
+    let types = &decoder.registry(PinnedProgram::Dusk).types;
+    let market = Pubkey::new_from_array([1; 32]);
+    let position = Pubkey::new_from_array([2; 32]);
+    let owner = Pubkey::new_from_array([3; 32]);
+    let debt_mint = Pubkey::new_from_array([4; 32]);
+    let signer = Pubkey::new_from_array([5; 32]);
+    let mut metadata = Vec::new();
+    metadata.extend_from_slice(signer.as_ref());
+    metadata.extend_from_slice(market.as_ref());
+    metadata.extend_from_slice(&99_u64.to_le_bytes());
+    assert_eq!(
+        metadata.len(),
+        zero_named_type(types, "MarketEventMetadata").len()
+    );
+
+    let mut withdrawn = event_cpi_prefix(&decoder, "ParkedPayoutWithdrawn");
+    for key in [market, position, owner, debt_mint] {
+        withdrawn.extend_from_slice(key.as_ref());
+    }
+    withdrawn.extend_from_slice(&u64::MAX.to_le_bytes());
+    withdrawn.extend_from_slice(&77_u64.to_le_bytes());
+    withdrawn.push(1);
+    withdrawn.extend_from_slice(&metadata);
+    let decoded = decode_live_event(&decoder, &withdrawn);
+    assert_eq!(
+        decoded,
+        json!({
+            "market": market.to_string(), "position": position.to_string(),
+            "owner": owner.to_string(), "debt_asset_mint": debt_mint.to_string(),
+            "received": u64::MAX.to_string(), "remaining": "77", "closed": true,
+            "metadata": {"signer": signer.to_string(), "market": market.to_string(), "slot": "99"}
+        })
+    );
+
+    let collateral_mint = Pubkey::new_from_array([6; 32]);
+    let mut payload = Vec::new();
+    for key in [market, position, owner, debt_mint, collateral_mint] {
+        payload.extend_from_slice(key.as_ref());
+    }
+    // debt_repaid, interest_paid, collateral_sold, closeout_value, residual, parked
+    for value in [1_u64, 2, 3, 4, 5, 6_000_000_000_000] {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&zero_named_type(types, "LeverageSwapReceipt"));
+    payload.extend_from_slice(&metadata);
+    let mut closed = event_cpi_prefix(&decoder, "LeveragePositionClosed");
+    closed.extend_from_slice(&payload);
+    let decoded = decode_live_event(&decoder, &closed);
+    assert_eq!(decoded["parked"], "6000000000000");
+    assert_eq!(decoded["residual"], "5");
+    assert_eq!(decoded["metadata"]["slot"], "99");
+
+    // The previous pin had no parked payouts: it has no withdrawal event and
+    // rejects the longer close rather than misreading it.
+    let previous = previous_pin_registry();
+    assert!(
+        !previous
+            .events
+            .values()
+            .any(|event| event.name == "ParkedPayoutWithdrawn")
+    );
+    let error = previous
+        .types
+        .decode_named_type("LeveragePositionClosed", &payload, DecodeLimits::default())
+        .unwrap_err();
+    assert!(error.contains("trailing bytes"), "{error}");
+}
+
+#[test]
+fn retirement_decoder_stays_bound_to_the_retired_program_address() {
+    let live = decoder();
+    let helper = PinnedIdlDecoder::legacy_retirement().unwrap();
+    let retired = crate::retirement_release()["programId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(live.program_id(PinnedProgram::Dusk), DUSK_PROGRAM_ID);
+    assert_eq!(helper.program_id(PinnedProgram::Dusk), retired);
+    assert_ne!(retired, DUSK_PROGRAM_ID);
+    let mut data = ANCHOR_EVENT_CPI_TAG.to_vec();
+    data.extend_from_slice(&[0; 8]);
+    for (decoder, foreign) in [(&helper, DUSK_PROGRAM_ID), (&live, retired.as_str())] {
+        assert!(matches!(
+            decoder.decode_event_cpi_instruction(&context(), foreign, vec![0], 0, &data),
+            Err(DecoderError::UnpinnedProgram(_))
+        ));
+    }
 }

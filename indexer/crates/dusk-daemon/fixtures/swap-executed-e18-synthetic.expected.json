@@ -1,0 +1,15 @@
+{
+  "synthetic": "Not an on-chain capture. The archived layout-15 devnet transaction in swap-executed-layout15-devnet.json with its one SwapExecuted event-CPI payload re-encoded for the vendored e18 IDL: every field is copied, and each captured NAD price p is written as p * 1e9 plus a fixed sub-NAD remainder on the start and spot prices (EMAs exact), so floor(e18 / 1e9) returns the captured NAD price.",
+  "source": "swap-executed-layout15-devnet.json",
+  "sourceExpected": "swap-executed-layout15-devnet.expected.json",
+  "eventNames": [
+    "SwapExecuted"
+  ],
+  "eventCpiData": "2vDLNG55axtENyQXr51Ecm1Bt7sSPkdEM4zRcaQMTZ1BRjswgEA8XgRPvWN2ViQBVVBCN7XG1fG53hwQP3wEa7PXKdXt4kXADxKNFokVr3eQJkHrnas8HgSM6DeoFGhs5tcsWGXsyu48s9r8AQEgP1DZ9tSEVALhG1HcQMccGnWiqr9oRpKo5dvEWyGGNZ4fmK5rfSo86t25BCtfvU7JiFFAwXcUkvjogofRYyCS6QqQ5651hNsDwnbBkmSL2T1eRhPBsCfupo5bX3gZuD4N5H8EWdcy3jgA8aD3KpwfQihngDfnHxkUJugoT7gDu4X1q7SRp6a4DkviABDgXEdcJcPknV5w974oXgUXREDrQiuccUqZwNHMnacwWEr3G7zT1yFvYHJHaGtPgrAV9CjgjnEyHhkN3TKjaLpwjZ2DewN8uBtXV6e8s8Hs7wJX7jpJj3LWZ83mtWngCmtrZKxVB2R19n2qhJ1XTHwBwDymSZwYxvRwWMDWjCS1jeVYTjHhGLKi4Hs7ne6JsGTDqUsG1hVh7znUmUnspduTfijQgG2LYP",
+  "startPriceE18": "1000000000123456789",
+  "capturedStartPriceNad": "1000000000",
+  "baseSpotPriceE18": "999950151987654321",
+  "quoteSpotPriceE18": "1000049851999999999",
+  "basePriceEmaE18": "1000000000000000000",
+  "quotePriceEmaE18": "1000000000000000000"
+}

@@ -70,7 +70,40 @@ pub struct MarketAssetProjection {
     pub interest_vault: Option<String>,
     pub live_reserve: UnsignedInteger,
     pub cash_reserve: UnsignedInteger,
+    /// Leverage payouts parked for owners to withdraw later, in raw atoms.
+    pub parked_payout_liability: UnsignedInteger,
     pub srlp_supply: UnsignedInteger,
+}
+
+/// One outflow-breaker meter, mirrored from `OutflowMeter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutflowMeterProjection {
+    pub level_nad: UnsignedInteger,
+    pub floor_nad: UnsignedInteger,
+    /// One plus the slot the floor was first set at; zero while unset.
+    pub floor_init_slot: UnsignedInteger,
+}
+
+/// One market side's breaker state, mirrored from `OutflowSide`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutflowSideProjection {
+    /// `[cash, custody]`.
+    pub meters: Vec<OutflowMeterProjection>,
+    /// Last observed balances of the `[reserve, collateral, leverage]` vaults.
+    pub observed: Vec<UnsignedInteger>,
+    pub leverage_vault: String,
+    /// Operator's absolute daily cap in raw atoms; zero means none.
+    pub operator_cap: UnsignedInteger,
+}
+
+/// The market's outflow circuit breaker, mirrored from `OutflowState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarketOutflowProjection {
+    pub withdrawals_paused: bool,
+    pub cap_bps: u16,
+    pub last_slot: UnsignedInteger,
+    /// `[base, quote]`.
+    pub sides: Vec<OutflowSideProjection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -117,14 +150,21 @@ pub struct MarketProjection {
     pub initialized: bool,
     pub reduce_only: bool,
     pub params_hash_hex: String,
+    /// Each `*_nad` price is `floor(*_e18 / 1e9)` of its exact `*_e18`
+    /// sibling, which the program stores.
     pub last_marginal_observation_nad: UnsignedInteger,
+    pub last_marginal_observation_e18: UnsignedInteger,
     pub center_price_nad: UnsignedInteger,
+    pub center_price_e18: UnsignedInteger,
     pub price_ema_nad: UnsignedInteger,
+    pub price_ema_e18: UnsignedInteger,
     pub last_trade_price_nad: UnsignedInteger,
+    pub last_trade_price_e18: UnsignedInteger,
     pub curve_revision: UnsignedInteger,
     pub risk_revision: UnsignedInteger,
     pub last_update_slot: UnsignedInteger,
     pub risk_snapshot_slot: UnsignedInteger,
+    pub outflow: MarketOutflowProjection,
     pub auction_lanes: Vec<ProtocolAuctionLaneProjection>,
 }
 
@@ -148,6 +188,8 @@ pub struct LeveragePortfolioProjection {
     pub position_id: String,
     pub debt_asset: AssetSide,
     pub collateral_amount: UnsignedInteger,
+    /// Payout parked for the owner to withdraw, in debt-asset atoms.
+    pub parked_payout: UnsignedInteger,
     pub margin_amount: UnsignedInteger,
     pub open_notional: UnsignedInteger,
     pub debt_principal: UnsignedInteger,
@@ -206,8 +248,11 @@ pub struct LeverageOrderPortfolioProjection {
     pub kind_code: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_closeout_price_nad: Option<UnsignedInteger>,
+    /// `floor(trigger_price_e18 / 1e9)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_price_nad: Option<UnsignedInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_price_e18: Option<UnsignedInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_owner_payout: Option<UnsignedInteger>,
 }
@@ -240,8 +285,12 @@ pub struct BorrowLiquidationDiscoveryProjection {
     pub quote_liquidation_cf_bps: u16,
     pub auction_debt_asset: AssetSide,
     pub auction_start_time: SignedInteger,
-    pub auction_start_price_nad: UnsignedInteger,
-    pub auction_floor_price_nad: UnsignedInteger,
+    /// Only archived layouts stored auction start and floor prices; the
+    /// pinned `BorrowPosition` has none, so these are absent rather than zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auction_start_price_nad: Option<UnsignedInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auction_floor_price_nad: Option<UnsignedInteger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -252,6 +301,7 @@ pub struct LeverageLiquidationDiscoveryProjection {
     pub position_id: String,
     pub debt_asset: AssetSide,
     pub collateral_amount: UnsignedInteger,
+    pub parked_payout: UnsignedInteger,
     pub margin_amount: UnsignedInteger,
     pub open_notional: UnsignedInteger,
     pub debt_principal: UnsignedInteger,
@@ -273,6 +323,8 @@ pub struct LeverageOrderDiscoveryProjection {
     pub trigger_closeout_price_nad: Option<UnsignedInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_price_nad: Option<UnsignedInteger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_price_e18: Option<UnsignedInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_owner_payout: Option<UnsignedInteger>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,6 +366,16 @@ pub struct ProtocolAuctionConfigDiscoveryProjection {
     pub max_reference_age_slots: Option<UnsignedInteger>,
 }
 
+/// The futarchy authority's outflow-breaker configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProtocolOutflowConfigDiscoveryProjection {
+    pub authority_account: String,
+    /// Members of `guardians.keys` in slot order; unused (default-key) slots
+    /// are omitted.
+    pub guardians: Vec<String>,
+    pub outflow_cap_bps: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KeeperDiscoveryProjection {
@@ -323,6 +385,7 @@ pub enum KeeperDiscoveryProjection {
     OperatorProposalExecution(OperatorExecutionDiscoveryProjection),
     ProtocolAuctionLane(ProtocolAuctionLaneProjection),
     ProtocolAuctionConfig(ProtocolAuctionConfigDiscoveryProjection),
+    ProtocolOutflowConfig(ProtocolOutflowConfigDiscoveryProjection),
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -358,6 +421,15 @@ pub(super) fn build_product_projections(
 /// and zero (an uninitialized cache) reads as constant product too.
 const ONE_NAD: u128 = 1_000_000_000;
 
+/// The program stores prices at 1e18 fixed point on the same unit basis as
+/// the earlier NAD (1e9) prices, so one NAD step is this many e18 units.
+pub const E18_UNITS_PER_NAD: u128 = 1_000_000_000;
+
+/// The NAD view of an exact e18 price: `floor(e18 / 1e9)`.
+pub const fn nad_from_e18(e18: u128) -> u128 {
+    e18 / E18_UNITS_PER_NAD
+}
+
 fn amplification_kind(value: &UnsignedInteger) -> AmmKind {
     match value.as_str().parse::<u128>() {
         Ok(amplification) if amplification > ONE_NAD => AmmKind::Concentrated,
@@ -385,6 +457,12 @@ fn project_market(account: &str, fields: &Value) -> Result<AccountProjections, S
         AssetSide::Quote,
         &quote.asset_mint,
     )?);
+    let (last_marginal_observation_nad, last_marginal_observation_e18) =
+        e18_price(fields, &["last_marginal_observation_e18"])?;
+    let (center_price_nad, center_price_e18) = e18_price(fields, &["amm", "center_price_e18"])?;
+    let (price_ema_nad, price_ema_e18) = e18_price(fields, &["amm", "price_ema_e18"])?;
+    let (last_trade_price_nad, last_trade_price_e18) =
+        e18_price(fields, &["amm", "last_trade_price_e18"])?;
     let market = MarketProjection {
         market: account.to_owned(),
         version: small_u8(fields, &["version"])?,
@@ -396,14 +474,19 @@ fn project_market(account: &str, fields: &Value) -> Result<AccountProjections, S
         initialized: boolean(fields, &["amm", "initialized"])?,
         reduce_only: boolean(fields, &["reduce_only"])?,
         params_hash_hex: hex_string(fields, &["params_hash"], 32)?,
-        last_marginal_observation_nad: unsigned(fields, &["last_marginal_observation_nad"])?,
-        center_price_nad: unsigned(fields, &["amm", "center_price_nad"])?,
-        price_ema_nad: unsigned(fields, &["amm", "price_ema_nad"])?,
-        last_trade_price_nad: unsigned(fields, &["amm", "last_trade_price_nad"])?,
+        last_marginal_observation_nad,
+        last_marginal_observation_e18,
+        center_price_nad,
+        center_price_e18,
+        price_ema_nad,
+        price_ema_e18,
+        last_trade_price_nad,
+        last_trade_price_e18,
         curve_revision: unsigned(fields, &["curve_revision"])?,
         risk_revision: unsigned(fields, &["risk_revision"])?,
         last_update_slot: unsigned(fields, &["last_update_slot"])?,
         risk_snapshot_slot: unsigned(fields, &["risk", "last_snapshot_slot"])?,
+        outflow: market_outflow(fields)?,
         auction_lanes: lanes.clone(),
     };
     Ok(AccountProjections {
@@ -423,14 +506,56 @@ fn market_asset(fields: &Value, side: &str) -> Result<MarketAssetProjection, Str
         hlp_mint: pubkey(fields, &[side, "hlp_mint"])?,
         reserve_vault: pubkey(fields, &[side, "reserve_vault"])?,
         collateral_vault: pubkey(fields, &[side, "collateral_vault"])?,
-        interest_vault: if fields.get("version").and_then(Value::as_str) == Some("19") {
-            None
-        } else {
-            Some(pubkey(fields, &[side, "interest_vault"])?)
-        },
+        // Market layouts from 19 on have no interest vault; the decoded IDL
+        // layout, not a version number, says whether the side carries one.
+        interest_vault: at(fields, &[side])?
+            .get("interest_vault")
+            .map(|_| pubkey(fields, &[side, "interest_vault"]))
+            .transpose()?,
         live_reserve: unsigned(fields, &[side, "reserves", "live_reserve"])?,
         cash_reserve: unsigned(fields, &[side, "reserves", "cash_reserve"])?,
+        parked_payout_liability: unsigned(fields, &[side, "reserves", "parked_payout_liability"])?,
         srlp_supply: unsigned(fields, &[side, "shares", "srlp_supply"])?,
+    })
+}
+
+fn market_outflow(fields: &Value) -> Result<MarketOutflowProjection, String> {
+    let sides = fixed_array(fields, &["outflow", "sides"], 2)?
+        .iter()
+        .enumerate()
+        .map(|(index, side)| {
+            let label = format!("outflow.sides[{index}]");
+            Ok(OutflowSideProjection {
+                meters: fixed_array(side, &["meters"], 2)
+                    .map_err(|error| format!("{label}: {error}"))?
+                    .iter()
+                    .map(|meter| {
+                        Ok(OutflowMeterProjection {
+                            level_nad: unsigned(meter, &["level_nad"])?,
+                            floor_nad: unsigned(meter, &["floor_nad"])?,
+                            floor_init_slot: unsigned(meter, &["floor_init_slot"])?,
+                        })
+                    })
+                    .collect::<Result<_, String>>()
+                    .map_err(|error| format!("{label}.meters: {error}"))?,
+                observed: fixed_array(side, &["observed"], 3)
+                    .map_err(|error| format!("{label}: {error}"))?
+                    .iter()
+                    .map(|balance| unsigned(balance, &[]))
+                    .collect::<Result<_, String>>()
+                    .map_err(|error| format!("{label}.observed: {error}"))?,
+                leverage_vault: pubkey(side, &["leverage_vault"])
+                    .map_err(|error| format!("{label}: {error}"))?,
+                operator_cap: unsigned(side, &["operator_cap"])
+                    .map_err(|error| format!("{label}: {error}"))?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(MarketOutflowProjection {
+        withdrawals_paused: boolean(fields, &["outflow", "withdrawals_paused"])?,
+        cap_bps: small_u16(fields, &["outflow", "cap_bps"])?,
+        last_slot: unsigned(fields, &["outflow", "last_slot"])?,
+        sides,
     })
 }
 
@@ -569,8 +694,8 @@ fn project_borrow(account: &str, fields: &Value) -> Result<AccountProjections, S
         quote_liquidation_cf_bps: small_u16(fields, &["quote_liquidation_cf_bps"])?,
         auction_debt_asset: AssetSide::from_code(small_u8(fields, &["auction_debt_asset"])?),
         auction_start_time: signed(fields, &["auction_start_time"])?,
-        auction_start_price_nad: unsigned(fields, &["auction_start_price_nad"])?,
-        auction_floor_price_nad: unsigned(fields, &["auction_floor_price_nad"])?,
+        auction_start_price_nad: optional_unsigned(fields, "auction_start_price_nad")?,
+        auction_floor_price_nad: optional_unsigned(fields, "auction_floor_price_nad")?,
     };
     Ok(AccountProjections {
         market: None,
@@ -588,6 +713,7 @@ fn project_leverage(account: &str, fields: &Value) -> Result<AccountProjections,
         position_id: pubkey(fields, &["position_id"])?,
         debt_asset,
         collateral_amount: unsigned(fields, &["collateral_amount"])?,
+        parked_payout: unsigned(fields, &["parked_payout"])?,
         margin_amount: unsigned(fields, &["margin_amount"])?,
         open_notional: unsigned(fields, &["open_notional"])?,
         debt_principal: unsigned(fields, &["debt_principal"])?,
@@ -600,6 +726,7 @@ fn project_leverage(account: &str, fields: &Value) -> Result<AccountProjections,
         position_id: portfolio.position_id.clone(),
         debt_asset,
         collateral_amount: portfolio.collateral_amount.clone(),
+        parked_payout: portfolio.parked_payout.clone(),
         margin_amount: portfolio.margin_amount.clone(),
         open_notional: portfolio.open_notional.clone(),
         debt_principal: portfolio.debt_principal.clone(),
@@ -686,6 +813,10 @@ fn project_yield(account: &str, fields: &Value) -> Result<AccountProjections, St
 }
 
 fn project_leverage_order(account: &str, fields: &Value) -> Result<AccountProjections, String> {
+    let trigger_price = fields
+        .get("trigger_price_e18")
+        .map(|_| e18_price(fields, &["trigger_price_e18"]))
+        .transpose()?;
     let portfolio = LeverageOrderPortfolioProjection {
         account: account.to_owned(),
         owner: pubkey(fields, &["owner"])?,
@@ -693,18 +824,10 @@ fn project_leverage_order(account: &str, fields: &Value) -> Result<AccountProjec
         position: pubkey(fields, &["position"])?,
         order_id: unsigned(fields, &["order_id"])?,
         kind_code: small_u8(fields, &["kind"])?,
-        trigger_closeout_price_nad: fields
-            .get("trigger_closeout_price_nad")
-            .map(|_| unsigned(fields, &["trigger_closeout_price_nad"]))
-            .transpose()?,
-        min_owner_payout: fields
-            .get("min_owner_payout")
-            .map(|_| unsigned(fields, &["min_owner_payout"]))
-            .transpose()?,
-        trigger_price_nad: fields
-            .get("trigger_price_nad")
-            .map(|_| unsigned(fields, &["trigger_price_nad"]))
-            .transpose()?,
+        trigger_closeout_price_nad: optional_unsigned(fields, "trigger_closeout_price_nad")?,
+        min_owner_payout: optional_unsigned(fields, "min_owner_payout")?,
+        trigger_price_nad: trigger_price.as_ref().map(|(nad, _)| nad.clone()),
+        trigger_price_e18: trigger_price.map(|(_, e18)| e18),
     };
     let keeper = LeverageOrderDiscoveryProjection {
         account: portfolio.account.clone(),
@@ -715,15 +838,10 @@ fn project_leverage_order(account: &str, fields: &Value) -> Result<AccountProjec
         kind_code: portfolio.kind_code,
         trigger_closeout_price_nad: portfolio.trigger_closeout_price_nad.clone(),
         trigger_price_nad: portfolio.trigger_price_nad.clone(),
+        trigger_price_e18: portfolio.trigger_price_e18.clone(),
         min_owner_payout: portfolio.min_owner_payout.clone(),
-        staged_margin: fields
-            .get("staged_margin")
-            .map(|_| unsigned(fields, &["staged_margin"]))
-            .transpose()?,
-        staged_collateral_amount: fields
-            .get("staged_collateral_amount")
-            .map(|_| unsigned(fields, &["staged_collateral_amount"]))
-            .transpose()?,
+        staged_margin: optional_unsigned(fields, "staged_margin")?,
+        staged_collateral_amount: optional_unsigned(fields, "staged_collateral_amount")?,
         staged_owner_token_account: pubkey(fields, &["staged_owner_token_account"])?,
         staged_output_mint: pubkey(fields, &["staged_output_mint"])?,
         staged_output_amount: unsigned(fields, &["staged_output_amount"])?,
@@ -783,12 +901,28 @@ fn project_futarchy_authority(account: &str, fields: &Value) -> Result<AccountPr
             },
         ))
     };
+    let unused_guardian = Pubkey::default().to_string();
+    let guardians = fixed_array(fields, &["guardians", "keys"], 5)?
+        .iter()
+        .enumerate()
+        .map(|(slot, key)| {
+            pubkey(key, &[]).map_err(|error| format!("guardians.keys[{slot}]: {error}"))
+        })
+        .filter(|key| !matches!(key, Ok(key) if *key == unused_guardian))
+        .collect::<Result<_, String>>()?;
     Ok(AccountProjections {
         market: None,
         portfolio: None,
         keeper_discovery: vec![
             config(AuctionDestination::Fee, "fee_auction")?,
             config(AuctionDestination::Buyback, "buyback_auction")?,
+            KeeperDiscoveryProjection::ProtocolOutflowConfig(
+                ProtocolOutflowConfigDiscoveryProjection {
+                    authority_account: account.to_owned(),
+                    guardians,
+                    outflow_cap_bps: small_u16(fields, &["outflow_cap_bps"])?,
+                },
+            ),
         ],
     })
 }
@@ -831,6 +965,39 @@ fn unsigned(value: &Value, path: &[&str]) -> Result<UnsignedInteger, String> {
         )
     })?;
     Ok(UnsignedInteger(text))
+}
+
+/// A top-level field the pinned layout may not carry. Absent stays `None`;
+/// present must still be a valid unsigned integer.
+fn optional_unsigned(value: &Value, field: &str) -> Result<Option<UnsignedInteger>, String> {
+    value
+        .get(field)
+        .map(|_| unsigned(value, &[field]))
+        .transpose()
+}
+
+/// An exact 1e18 fixed-point price and its `floor(e18 / 1e9)` NAD view.
+fn e18_price(value: &Value, path: &[&str]) -> Result<(UnsignedInteger, UnsignedInteger), String> {
+    let e18 = unsigned(value, path)?;
+    let exact: u128 = e18
+        .as_str()
+        .parse()
+        .map_err(|error| format!("projection field {} exceeds u128: {error}", path.join(".")))?;
+    Ok((UnsignedInteger(nad_from_e18(exact).to_string()), e18))
+}
+
+fn fixed_array<'a>(value: &'a Value, path: &[&str], length: usize) -> Result<&'a [Value], String> {
+    let values = at(value, path)?
+        .as_array()
+        .ok_or_else(|| format!("projection field {} is not an array", path.join(".")))?;
+    if values.len() != length {
+        return Err(format!(
+            "projection field {} has {} entries, expected {length}",
+            path.join("."),
+            values.len()
+        ));
+    }
+    Ok(values)
 }
 
 fn signed(value: &Value, path: &[&str]) -> Result<SignedInteger, String> {
