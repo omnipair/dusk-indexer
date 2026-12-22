@@ -156,6 +156,26 @@ desired count to 0, or turn off termination protection and delete the V2
 services stacks. Secrets, log groups and
 the `dusk_mainnet_v2` database are retained. The original fleet is never touched.
 
+## V2 keepers (after the API launch)
+
+The owner chose fresh wallets: the original keepers keep their wallets and run
+unchanged; the V2 keepers sign only with new KMS keys and journal in their own
+database. They need the new keeper image (dusk-keepers#35 frozen, merged and
+published).
+
+| # | Step | Who | Waits on |
+| --- | --- | --- | --- |
+| K1 | `provision-mainnet-kms.mjs --fleet v2` (dusk-keepers): five new keys | **[owner]** | — |
+| K2 | Add `freshFleet.kms` (five `{ keyArn, publicKey }`) and `freshFleet.hlpRecoveryMarket` (a market of the new deployment) to the deploy config; synthesis refuses any key or wallet of the original fleet | **[owner]** | K1, first market |
+| K3 | Create `dusk_keeper_mainnet_v2` (owner `keeper_writer`, `CONNECTION LIMIT 10`) and apply the keeper journal migrations of the new keeper release to it | backend session (SSM) | the release's migration capture |
+| K4 | Update the V2 secrets stack (adds six keeper secrets): `cdk deploy --no-execute --exclusively DuskSecretsSingaporeV2`, review, execute; then `npm run seed:fresh-fleet -- --profile dusk-mainnet --execute` (keeper secrets name `dusk_keeper_mainnet_v2`) | **[owner]** executes | K2, K3 |
+| K5 | `cdk deploy --exclusively DuskServicesSingaporeV2` with the three image digests plus `keeperImageDigest`: six keepers start in shadow | **[owner]** | K4, image |
+| K6 | `dusk-keeper --check-mainnet-deployment`, fund each signer (SOL above the 0.05 floor; lending and leverage settle from inventory, so they need the debt tokens), then switch one profile at a time: `--parameters DuskServicesSingaporeV2:KeeperModeLending=live` (`KeeperModeLeverage`, `KeeperModeHlpRecovery`, `KeeperModeAuctionArbitrage`, `KeeperModeLifecycle`, `KeeperModeSentinel`) | **[owner]** | K5 |
+
+Every V2 services update is `--exclusively`, with the other parameters at
+their previous values. It may roll the V2 app host to the latest ECS image; it
+never touches the original fleet or the database host.
+
 ## Known gaps (follow-ups)
 
 - V2 has no CloudWatch alert wiring and no automatic API release yet; release
@@ -170,6 +190,5 @@ the `dusk_mainnet_v2` database are retained. The original fleet is never touched
   `max_connections` in a scheduled database restart.
 - Both fleets use the same RPC, Jupiter and Birdeye keys, so they share those
   providers' rate limits (check the Helius plan's concurrent-stream limit).
-- Keepers for the new program join the V2 fleet with their own release; the
-  original keepers stay on the frozen program and must not share signing
-  wallets with new ones while both run.
+- Keepers for the new program join the V2 fleet with their own release and
+  wallets (see V2 keepers); the original keepers stay on the frozen program.

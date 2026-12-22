@@ -35,6 +35,11 @@ export interface ReleaseConfig {
     readonly certificateArn: string;
     /** Browser apps allowed to call it; default https://v2.omnipair.fi. */
     readonly browserOrigins?: readonly string[];
+    /** Its keepers' own wallets: fresh KMS keys, never the original fleet's.
+     * Its keepers run only when this is set. */
+    readonly kms?: Readonly<Record<string, KmsIdentity>>;
+    /** A market of the fresh deployment for its hLP recovery keeper. */
+    readonly hlpRecoveryMarket?: string;
   };
 }
 
@@ -44,6 +49,10 @@ export interface FleetSettings {
   readonly grpcHostname?: string;
   readonly certificateArn?: string;
   readonly browserOrigins?: readonly string[];
+  /** Keeper wallets of this fleet. A fleet beside the original one never
+   * falls back to the original's wallets or hLP market. */
+  readonly kms?: Readonly<Record<string, KmsIdentity>>;
+  readonly hlpRecoveryMarket?: string;
 }
 
 /** The original fleet keeps the frozen deployment it was released with. */
@@ -147,17 +156,31 @@ export function validateConfig(config: ReleaseConfig): void {
       try { const url = new URL(origin); return url.protocol !== 'https:' || url.origin !== origin || url.hostname.includes('*'); }
       catch { return true; }
     }))) throw new Error('Fresh fleet browser origins must be exact HTTPS origins');
+    if (config.freshFleet.hlpRecoveryMarket !== undefined && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(config.freshFleet.hlpRecoveryMarket))
+      throw new Error('The fresh fleet hLP recovery market must be a Solana public address');
   }
   if (config.hlpRecoveryMarket !== undefined && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(config.hlpRecoveryMarket))
     throw new Error('hLP recovery market must be a Solana public address');
+  const { keys, wallets } = keeperIdentities(config.kms, config.account);
+  if (config.freshFleet?.kms) {
+    // Two fleets signing with one wallet would share fee budgets and race
+    // each other's transactions: the fresh fleet's keepers get their own.
+    const fresh = keeperIdentities(config.freshFleet.kms, config.account);
+    if ([...fresh.keys].some(key => keys.has(key)) || [...fresh.wallets].some(wallet => wallets.has(wallet)))
+      throw new Error('The fresh fleet keepers need their own KMS keys and wallets, apart from the original fleet\'s');
+  }
+}
+
+function keeperIdentities(kms: Readonly<Record<string, KmsIdentity>>, account: string) {
   const keys = new Set<string>(), wallets = new Set<string>();
   for (const profile of SIGNING_PROFILES) {
-    const identity = config.kms[profile];
-    if (!identity || !identity.keyArn.startsWith(`arn:aws:kms:us-east-1:${config.account}:key/`)
+    const identity = kms[profile];
+    if (!identity || !identity.keyArn.startsWith(`arn:aws:kms:us-east-1:${account}:key/`)
       || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(identity.publicKey))
       throw new Error(`Invalid public KMS identity for ${profile}`);
     keys.add(identity.keyArn); wallets.add(identity.publicKey);
   }
-  if (keys.size !== 5 || wallets.size !== 5 || Object.keys(config.kms).length !== 5)
+  if (keys.size !== 5 || wallets.size !== 5 || Object.keys(kms).length !== 5)
     throw new Error('Each signing worker requires one distinct KMS key and wallet');
+  return { keys, wallets };
 }
