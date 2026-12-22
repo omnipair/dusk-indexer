@@ -1,3 +1,4 @@
+import { timedClientQuery } from '../utils/dbQuery';
 /** Verified global market absence, never an inferred zero from a lagging stream. */
 import { Connection,PublicKey } from '@solana/web3.js';
 import { utils } from '@coral-xyz/anchor';
@@ -87,14 +88,35 @@ export async function storeMarketCatalogEvidence(evidence:EmptyMarketEvidence):P
 }
 export async function assertMarketCatalogConsistency(client:PoolClient,pins:readonly DuskPinnedProtocol[]=[loadPinnedProtocol()]){
   const values:unknown[]=[],filters=pins.map(pin=>{const start=values.length;values.push(...portfolioRevisionIdentity(pin));return `(cluster=$${start+1} AND program_id=$${start+2} AND idl_hash=$${start+3} AND protocol_revision=$${start+4})`;});
-  const rows=await client.query(`WITH catalogs AS (SELECT * FROM dusk_ingestion.portfolio_market_catalog_observations WHERE ${filters.join(' OR ')})
+  // Scan capture metadata once. Only expand JSON for ranges that contain
+  // an empty catalog with the exact same protocol identity.
+  const scope=filters.join(' OR ');
+  const rows=await timedClientQuery(client,'portfolio.catalog-consistency',`
+    WITH catalogs AS MATERIALIZED (
+      SELECT cluster,program_id,idl_hash,protocol_revision,slot,blockhash,source->'markets' AS markets
+      FROM dusk_ingestion.portfolio_market_catalog_observations
+      WHERE (${scope})
+    ), empty_slots AS MATERIALIZED (
+      SELECT cluster,program_id,idl_hash,protocol_revision,slot FROM catalogs
+      WHERE jsonb_array_length(markets)=0
+    ), candidates AS MATERIALIZED (
+      SELECT cluster,program_id,idl_hash,protocol_revision,capture_id,source_min_slot,source_max_slot
+      FROM dusk_ingestion.portfolio_capture_observations
+      WHERE (${scope})
+        AND source_min_slot<=(SELECT max(slot) FROM empty_slots)
+        AND source_max_slot>=(SELECT min(slot) FROM empty_slots)
+    ), matches AS MATERIALIZED (
+      SELECT c.slot,o.capture_id FROM empty_slots c
+      JOIN candidates o USING(cluster,program_id,idl_hash,protocol_revision)
+      WHERE c.slot BETWEEN o.source_min_slot AND o.source_max_slot
+    )
     SELECT 1 FROM catalogs GROUP BY cluster,program_id,idl_hash,protocol_revision,slot
-      HAVING count(DISTINCT (blockhash,source->'markets'))>1
-    UNION ALL SELECT 1 FROM catalogs c JOIN dusk_ingestion.portfolio_capture_observations o
-      ON c.cluster=o.cluster AND c.program_id=o.program_id AND c.idl_hash=o.idl_hash AND c.protocol_revision=o.protocol_revision
-        AND c.slot BETWEEN o.source_min_slot AND o.source_max_slot
-      CROSS JOIN LATERAL jsonb_array_elements(o.source->'groups') g
-      WHERE jsonb_array_length(c.source->'markets')=0 AND c.slot=(g->>'slot')::bigint LIMIT 1`,values);
+    HAVING count(DISTINCT (blockhash,markets))>1
+    UNION ALL
+    SELECT 1 FROM matches m
+    JOIN dusk_ingestion.portfolio_capture_observations o USING(capture_id)
+    CROSS JOIN LATERAL jsonb_array_elements(o.source->'groups') g
+    WHERE m.slot=(g->>'slot')::bigint LIMIT 1`,values);
   if(rows.rowCount)throw new Error('FINALIZED_INVARIANT: contradictory finalized market catalog observations');
 }
 export async function verifyEmptyCatalogStored(client:PoolClient,id:string,evidence:EmptyMarketEvidence){

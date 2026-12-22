@@ -164,3 +164,19 @@ test('Socket.IO upgrade uses the same verified-origin decision as REST', async (
   assert.equal(await handshake('https://foreign.vercel.app'), 400);
   assert.equal(await handshake('https://beta.omnipair.fi'), 101);
 });
+
+test('load balancer liveness responds during database failure without querying PostgreSQL',async t=>{
+  const fail=async()=>{ throw new Error('unavailable'); };
+  const connect=t.mock.method(pool,'connect',fail);
+  const query=t.mock.method(pool,'query',fail);
+  const server=createServer(app).listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{ server.closeAllConnections(); server.close(); });
+  const address=server.address();
+  assert.ok(address && typeof address==='object');
+  const response=await fetch(`http://127.0.0.1:${address.port}/healthz`);
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  assert.equal(await response.text(),'ok');
+  assert.equal(connect.mock.callCount()+query.mock.callCount(),0);
+});

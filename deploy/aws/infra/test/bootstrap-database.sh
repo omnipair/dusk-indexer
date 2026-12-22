@@ -50,7 +50,7 @@ case "$1 $2" in
     [[ "$3" == - && "$4" == s3://dusk-test-backups/postgres/* ]]
     cat > "$TEST_SCRATCH/backups/$(basename "$(dirname "$4")").dump"
     ;;
-  'cloudwatch put-metric-data') ;;
+  'cloudwatch put-metric-data') printf '%s\n' "$*" >> "$TEST_SCRATCH/metrics" ;;
   *) exit 1 ;;
 esac
 SH
@@ -112,4 +112,7 @@ for database in dusk_mainnet dusk_keeper_mainnet; do
 done
 bash "$infra/assets/database.sh" refresh
 bash "$infra/assets/database.sh" metrics
+grep -Eq 'MetricName=ClientConnections,Unit=Count,Value=[0-9]+' "$scratch/metrics"
+grep -Eq 'MetricName=ActiveConnections,Unit=Count,Value=[0-9]+' "$scratch/metrics"
+docker exec --user postgres dusk-db psql -X -U postgres -d dusk_mainnet -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM pg_stat_statements' > /dev/null
 echo 'Production bootstrap, journal replay, TLS refusal, backups and certificate reload passed'

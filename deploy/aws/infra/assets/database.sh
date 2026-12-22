@@ -32,6 +32,13 @@ case "${1:-start}" in
     mountpoint -q /var/lib/dusk-postgres
     used=$(df --output=pcent /var/lib/dusk-postgres | tail -1 | tr -dc '0-9')
     aws cloudwatch put-metric-data --namespace Dusk/Database --metric-data "MetricName=DiskUsedPercent,Unit=Percent,Value=$used"
+    # Count client sessions across databases. Do not include this probe.
+    read -r clients active < <(docker exec --user postgres dusk-db psql -XAt -F ' ' -U postgres -d dusk_mainnet -v ON_ERROR_STOP=1 -c "
+      SELECT count(*), count(*) FILTER (WHERE state='active')
+      FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid()")
+    aws cloudwatch put-metric-data --namespace Dusk/Database --metric-data \
+      "MetricName=ClientConnections,Unit=Count,Value=$clients" \
+      "MetricName=ActiveConnections,Unit=Count,Value=$active"
     exit 0
     ;;
   refresh)
@@ -60,6 +67,7 @@ KEEPER_PASSWORD=$(secret_password "$KEEPER_SECRET_ARN")
 printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_DB=dusk_mainnet\nPOSTGRES_HOST_AUTH_METHOD=scram-sha-256\nPGDATA=/var/lib/postgresql/data/pgdata\n' "$ROOT_PASSWORD" > /run/dusk-db/docker.env
 cat > /run/dusk-db/init.sql <<SQL
 CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
 CREATE ROLE dusk_app LOGIN PASSWORD '$APP_PASSWORD' NOSUPERUSER NOCREATEDB NOCREATEROLE;
 GRANT CONNECT, TEMPORARY, CREATE ON DATABASE dusk_mainnet TO dusk_app;
 GRANT CREATE ON SCHEMA public TO dusk_app;
@@ -89,4 +97,6 @@ exec docker run --name dusk-db --env-file /run/dusk-db/docker.env --shm-size=1g 
   "$DATABASE_IMAGE" \
   -c "shared_buffers=${DATABASE_SHARED_BUFFERS:-5722MB}" -c work_mem=7629kB -c max_connections=100 \
   -c ssl=on -c ssl_cert_file=/tls/chain.pem -c ssl_key_file=/tls/key.pem \
+  -c shared_preload_libraries=timescaledb,pg_stat_statements -c pg_stat_statements.track_utility=off \
+  -c log_parameter_max_length=0 -c log_parameter_max_length_on_error=0 \
   -c log_statement=none -c log_min_error_statement=panic

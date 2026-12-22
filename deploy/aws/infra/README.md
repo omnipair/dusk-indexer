@@ -202,6 +202,14 @@ What `scripts/prepare-api-release.mjs` guarantees, by hand or automatically:
 unpinned actions, the deploy role or `aws-production` used outside `release-api`,
 production overrides of the gates, or a release from anything but the tested commit.
 
+### Rolling out the market query changes
+
+1. Confirm the database migration ledger matches the release. Run the API unit and database suites, including yield boundary equality, cache invalidation and multi-revision empty catalog tests. Check both TimescaleDB versions. For the production sample compare the old and new selects in one read-only snapshot with a statement timeout. Require zero rows from both directions of `EXCEPT ALL` for yield and the same conflict decision for portfolios.
+2. Record the live API digest. Release the reviewed image through the API-only change set above. Infrastructure changes cause the automatic planner to hold. Verify the API and all four worker digests and check the detailed `/api/dusk/v1/status` before proceeding.
+3. Confirm every new API task serves `GET /healthz` with 200. Use a separate change set based on the live template to change only the HTTP API target group's health check path. Continue monitoring `/api/dusk/v1/status` for freshness and dependency failures. Restore the old probe before rolling back to an image without `/healthz`.
+4. The API permits 20 PostgreSQL sessions per task. Each of the four workers permits four. Two overlapping generations use at most 72 of the 97 ordinary slots, leaving 25 for other clients. During the first rollout the old image still has the higher limits. Check the `db_pool` and `slow_query` logs and watch 429 rates alongside the 5xx and unhealthy-target gates. A ninth concurrent quote or yield transaction returns 429 with a one-second retry hint.
+5. Keep the existing EC2 database host and volume. A full foundation deployment can replace the host. Apply only the reviewed metrics and alarm changes to the existing installation. Verify one-minute `ClientConnections` and `ActiveConnections` datapoints and the CPU and connection alarms. The bootstrap script supplies the settings for new installations. On an existing database, schedule the preload change for a maintenance window with a verified backup. Preserve TimescaleDB in `shared_preload_libraries` and add `pg_stat_statements`. After restart, install the extension in `dusk_mainnet` as database administrator and verify the statistics view. Compare changes in calls, total execution time and shared block hits per query ID between samples. Keep raw parameters out of logs. The API release requires no database restart.
+
 ### One-time setup for the release workflows
 
 `DuskReleaseAccessSingapore` holds both release roles and the two release gate

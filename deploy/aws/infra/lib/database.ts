@@ -109,7 +109,7 @@ export class DatabaseStack extends Stack {
       'cat > /etc/systemd/system/dusk-database.service <<\'UNIT\'\n[Unit]\nAfter=network-online.target docker.service\nRequires=docker.service\nRequiresMountsFor=/var/lib/dusk-postgres\nStartLimitBurst=10\nStartLimitIntervalSec=300\n[Service]\nType=simple\nExecStart=/usr/local/sbin/dusk-database start\nExecStop=/usr/bin/docker stop --time 60 dusk-db\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=90\n[Install]\nWantedBy=multi-user.target\nUNIT',
       'systemctl daemon-reload',
       'systemctl enable --now dusk-database',
-      'printf "0 3 * * * root /usr/local/sbin/dusk-database backup\\n0 */12 * * * root /usr/local/sbin/dusk-database refresh\\n*/5 * * * * root /usr/local/sbin/dusk-database metrics\\n" > /etc/cron.d/dusk-database',
+      'printf "0 3 * * * root /usr/local/sbin/dusk-database backup\\n0 */12 * * * root /usr/local/sbin/dusk-database refresh\\n* * * * * root /usr/local/sbin/dusk-database metrics\\n" > /etc/cron.d/dusk-database',
     );
     const zone = new route53.PrivateHostedZone(this, 'DatabaseDns', { zoneName: 'db.dusk.omnipair.fi', vpc: network.vpc });
     const cfnZone = zone.node.defaultChild as route53.CfnHostedZone;
@@ -132,6 +132,16 @@ export class DatabaseStack extends Stack {
       metric: new cloudwatch.Metric({ namespace: 'Dusk/Database', metricName: 'LogicalBackupSuccess', statistic: 'Sum', period: Duration.days(1) }),
       threshold: 1, evaluationPeriods: 2, comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    new cloudwatch.Alarm(this, 'ConnectionPressure', {
+      metric: new cloudwatch.Metric({ namespace: 'Dusk/Database', metricName: 'ClientConnections', statistic: 'Maximum', period: Duration.minutes(1) }),
+      threshold: 75, evaluationPeriods: 1, treatMissingData: cloudwatch.TreatMissingData.MISSING,
+      alarmDescription: 'PostgreSQL has 97 ordinary slots. Check API pool waits, analytics and overlapping ECS tasks.',
+    });
+    new cloudwatch.Alarm(this, 'DatabaseCpuPressure', {
+      metric: new cloudwatch.Metric({ namespace: 'AWS/EC2', metricName: 'CPUUtilization', dimensionsMap: { InstanceId: this.database.instanceId }, statistic: 'Average', period: Duration.minutes(5) }),
+      threshold: 85, evaluationPeriods: 1,
+      alarmDescription: 'Database CPU is elevated. Compare statement deltas with API traffic and pool waits.',
     });
     new cloudwatch.Alarm(this, 'DatabaseStatus', {
       metric: new cloudwatch.Metric({ namespace: 'AWS/EC2', metricName: 'StatusCheckFailed', dimensionsMap: { InstanceId: this.database.instanceId }, statistic: 'Maximum', period: Duration.minutes(1) }),
