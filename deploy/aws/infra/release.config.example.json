@@ -29,7 +29,7 @@
   "freshFleet": {
     "apiHostname": "api.v2.dusk.omnipair.fi",
     "grpcHostname": "grpc.v2.dusk.omnipair.fi",
-    "certificateArn": "arn:aws:acm:ap-southeast-1:009853298730:certificate/00000000-0000-4000-8000-000000000000",
+    "certificateArn": "arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979",
     "browserOrigins": [
       "https://v2.omnipair.fi"
     ]

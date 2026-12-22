@@ -36,29 +36,29 @@ Owner-only steps are marked **[owner]**. Times are estimates.
 
 | # | Step | Who | Waits on | Min |
 | --- | --- | --- | --- | --- |
-| P1 | Request the certificate (below), add its DNS validation CNAMEs | **[owner]** | hostnames decided | 5 + DNS |
-| P2 | Add `freshFleet` to the real `deploy/aws/infra/release.config.json` | **[owner]** | P1 ARN | 2 |
-| P3 | Create the empty database `dusk_mainnet_v2` (below) | **[owner]** (SSM on the DB host) | — | 3 |
-| P4 | Deploy only the two V2 secrets stacks (below) | **[owner]** | P2 | 4 |
+| P1 | Certificate requested (done 2026-12-23): `arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979`. Add its two DNS-only validation CNAMEs in Cloudflare; it must be `ISSUED` before L5 | **[owner]** DNS | — | 2 + DNS |
+| P2 | `cp release.config.example.json release.config.json` (the example carries `freshFleet` with that ARN) | whoever deploys | — | 1 |
+| P3 | Empty database `dusk_mainnet_v2` created (done 2026-12-23, SQL below) | done | — | — |
+| P4 | Execute the two prepared V2 secrets change sets `dusk-v2-secrets` (below) | **[owner]** | — | 2 |
 | P5 | `npm run seed:fresh-fleet -- --profile dusk-mainnet --execute` | **[owner]** | P4 | 1 |
+| P5b | Cloudflare edge certificate for both V2 hostnames (Total TLS, or an Advanced Certificate): Universal SSL does not cover names two levels below the zone | **[owner]** | — | 5 |
 | P6 | Merge #139 and #141; #140 is rebased on them | **[owner]** merges | reviews | 5 |
 | P7 | Re-pin #140 to the final main commit's release bundle (candidate), push | indexer session | main release-build run | 10 |
 
-```sh
-# P1
-aws acm request-certificate --profile dusk-mainnet --region ap-southeast-1 --validation-method DNS \
-  --domain-name api.v2.dusk.omnipair.fi --subject-alternative-names grpc.v2.dusk.omnipair.fi
-```
+Cloudflare records (zone `omnipair.fi`):
 
-```json
-// P2, release.config.json (beside the existing fields)
-"freshFleet": { "apiHostname": "api.v2.dusk.omnipair.fi", "grpcHostname": "grpc.v2.dusk.omnipair.fi",
-  "certificateArn": "<P1 ARN>", "browserOrigins": ["https://v2.omnipair.fi"] }
-```
+| Name | Type | Target | Proxy | When |
+| --- | --- | --- | --- | --- |
+| `_dfb0cb8f168a35f351f2c006a3e89ff6.api.v2.dusk` | CNAME | `_e2ef69d60f5207da278eb4635ede7dd8.wzccmgtwzk.acm-validations.aws` | DNS only | now, keep for renewals |
+| `_f08ba4e5810bbf0240336e458ac6ea74.grpc.v2.dusk` | CNAME | `_6c3ce366949f7bc9ebefd39c50515e43.wzccmgtwzk.acm-validations.aws` | DNS only | now, keep for renewals |
+| `api.v2.dusk` | CNAME | V2 `OriginHostname` output | Proxied | L7 |
+| `grpc.v2.dusk` | CNAME | V2 `OriginHostname` output | Proxied | L7 |
+
+The load balancer admits only Cloudflare addresses, so traffic records must be proxied.
 
 ```sh
-# P3 (SSM session on the database instance; no live effect)
-sudo docker exec -i --user postgres dusk-db psql -v ON_ERROR_STOP=1 <<'SQL'
+# P3 (done; SSM on the database instance; no live effect)
+sudo docker exec -i --user postgres dusk-db psql -U postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE DATABASE dusk_mainnet_v2;
 \c dusk_mainnet_v2
 CREATE EXTENSION IF NOT EXISTS timescaledb;
@@ -69,11 +69,14 @@ SQL
 ```
 
 ```sh
-# P4 (creates only the two empty V2 secrets stacks; the candidate flag only
-# lets the app synthesize, no service is deployed)
-cd deploy/aws/infra
-npx cdk deploy --profile dusk-mainnet --exclusively -c services=true -c allowCandidateProtocol=true \
-  DuskSecretsSingaporeV2 DuskSecretsOregonV2
+# P4: the change sets were prepared with
+#   cdk deploy --no-execute --exclusively --change-set-name dusk-v2-secrets \
+#     -c services=true -c allowCandidateProtocol=true DuskSecretsSingaporeV2 DuskSecretsOregonV2
+# They only add Secrets Manager secrets (7 in Singapore, 1 in Oregon). Review, then:
+aws cloudformation execute-change-set --profile dusk-mainnet --region ap-southeast-1 \
+  --stack-name DuskSecretsSingaporeV2 --change-set-name dusk-v2-secrets
+aws cloudformation execute-change-set --profile dusk-mainnet --region us-west-2 \
+  --stack-name DuskSecretsOregonV2 --change-set-name dusk-v2-secrets
 ```
 
 ```sh
