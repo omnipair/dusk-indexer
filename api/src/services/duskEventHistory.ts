@@ -9,6 +9,7 @@ import { QuoteCache } from './duskQuoteCache';
 import { validHistoryUntil } from './duskHistoryTime';
 import { eventHistoryPrices } from './duskEventHistoryPrices';
 import type { EventHistoricalPrices } from './duskEventHistoryPrices';
+import { eventClose, orderCloseEvidence } from './duskEventClose';
 import type { HistoryDeploymentQuery } from './duskHistoryDeployment';
 
 export const HISTORY_EVENTS = [
@@ -169,6 +170,8 @@ export async function readEventHistory(client: PoolClient, query: EventHistoryQu
   }
   const page = rows.rows.slice(0, query.limit), last = page.at(-1);
   const prices = query.version === 2 ? await eventHistoryPrices(client,page,query) : new Map<string,EventHistoricalPrices>();
+  // v2 receipts say how each close happened; v1 stays byte-for-byte unchanged.
+  const closeEvidence = query.version === 2 ? await orderCloseEvidence(client,page) : [];
   const hasMore = rows.rows.length > query.limit;
   const nextCursor = hasMore && last ? Buffer.from(JSON.stringify({ scope, watermark, slot: last.slot, key: last.event_key })).toString('base64url') : null;
   return {
@@ -177,13 +180,19 @@ export async function readEventHistory(client: PoolClient, query: EventHistoryQu
       eventName: row.event_name, market: row.payload.market, signature: row.signature,
       slot: row.slot, blockhash: row.blockhash, instructionPath: row.instruction_path,
       eventOrdinal: row.event_ordinal, time: row.block_time.toISOString(), payload: row.payload,
-      ...(prices.has(row.event_key) ? { historicalPrices: prices.get(row.event_key) } : {}) })),
+      ...(prices.has(row.event_key) ? { historicalPrices: prices.get(row.event_key) } : {}),
+      ...(query.version === 2 ? closeField(row,closeEvidence) : {}) })),
     pagination: { limit: query.limit, cursor: query.cursor ?? null, nextCursor, hasMore, watermark },
     coverage: { cluster: pin.cluster, programId: pin.dusk.programId, idlSha256: pin.dusk.idlCanonicalSha256,
       protocolRevision: pin.revision, deploymentIdentitySha256: query.deploymentIdentitySha256,
       commitment: 'confirmed', basis: 'canonical-program-events.v1', historyRangeComplete: false,
       supportedEvents, firstSlot: String(pin.historyFirstSlot) },
   };
+}
+
+function closeField(row: Source, evidence: Awaited<ReturnType<typeof orderCloseEvidence>>) {
+  const close = eventClose(row, evidence);
+  return close ? { close } : {};
 }
 
 type EventHistory = Awaited<ReturnType<typeof readEventHistory>>;
