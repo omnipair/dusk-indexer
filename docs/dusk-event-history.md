@@ -33,6 +33,43 @@ before keyset pagination. Cursors cannot cross owners, categories or versions.
 This feed provides native token receipts, not historical USD contributions or
 complete lifetime coverage.
 
+## How a position closed
+
+Version 2 adds `events[].close` to every close or repay receipt, in both the
+`leverage-close` and `activity` categories:
+
+```json
+"close": {
+  "reason": "self" | "take_profit" | "stop_loss" | "liquidation" | "delegated",
+  "closedBy": "<signer, liquidator, buyer or caller>",
+  "signature": "<transaction signature>",
+  "order": { "address": "<delegate order>" },
+  "liquidation": { "mechanism": "liquidate" | "flash" | "emergency", "partial": false }
+}
+```
+
+`order` is present for `take_profit` and `stop_loss`; `liquidation` only for
+`liquidation`. The reason comes from the closing event and the instructions of
+the same transaction, never from the signer alone:
+
+- `LeveragePositionClosed` is `take_profit` or `stop_loss` when the leverage
+  delegate's `after_close_order` for the same position ran inside the same outer
+  instruction. Its kind is the order's latest `create_leverage_order` or
+  `update_leverage_order` before the close (1 take-profit, 2 stop-loss). Without
+  that evidence, a close signed by the position owner is `self`; any other signer
+  is `delegated`. A keeper wallet closing its own position is therefore `self`.
+- `LeveragePositionLiquidated` is a full `liquidate`. `FlashLiquidationSettled`
+  and `EmergencyLiquidationSettled` are `flash` and `emergency`, partial while
+  `position_state.closed` is false. `BorrowPositionLiquidated` is `liquidate`,
+  partial while `closed` is false.
+- A repay (`MarketDebtUpdated` with negative `debt_delta`) and a closing
+  `MarketCollateralWithdrawn` are `self` when the owner signed, otherwise
+  `delegated` (for example, a keeper executing a protection order).
+
+Other receipts have no `close`. The field is computed at read time from stored
+observations, so it covers all existing history with no backfill. Version 1 is
+unchanged.
+
 
 ## Performance and deployment
 
