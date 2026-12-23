@@ -31,7 +31,7 @@
     "grpcHostname": "grpc.v2.dusk.omnipair.fi",
     "certificateArn": "arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979",
     "browserOrigins": [
-      "https://v2.omnipair.fi"
+      "https://v2.omnipair.fi", "https://dusk-webapp.vercel.app"
     ],
     "kms": {
       "lending": {
