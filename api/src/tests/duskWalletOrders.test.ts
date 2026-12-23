@@ -1,7 +1,7 @@
 import { marketAccountLayout } from '../services/duskProtocolSchema';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BN } from '@coral-xyz/anchor';
+import { BN, BorshInstructionCoder } from '@coral-xyz/anchor';
 import { IdlCoder } from '@coral-xyz/anchor/dist/cjs/coder/borsh/idl';
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { displayFixture, displayKey } from './duskDisplayStateFixtures';
@@ -12,7 +12,7 @@ import {
   deriveLeverageOrderAddress,
 } from '../services/virtualBook/native';
 import { readDuskOrders } from '../services/duskOrderCapture';
-import { previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
+import { duskEntryReached, previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
 import {
   captureWalletSnapshot,
   walletCaptureDependencies,
@@ -363,6 +363,25 @@ test('entry preview uses the delegated position and the order as funding authori
     ];
   assert.equal(key('owner').toBase58(), row.address);
   assert.equal(key('leveragePosition').toBase58(), row.account.position.toBase58());
+  // The mark is the current open: neither the order's limit nor its minimum
+  // collateral may reject the simulation that measures it.
+  const args = (new BorshInstructionCoder(f.dusk.program.idl).decode(Buffer.from(open.data))?.data as {
+    args: { minCollateralOut: BN; limitPriceE18: BN };
+  }).args;
+  assert.equal(args.minCollateralOut.toString(), '0');
+  assert.equal(args.limitPriceE18.toString(), '0');
+});
+
+test('an entry order is reached only when its limit and its minimum collateral both hold', () => {
+  const e18 = 10n ** 18n;
+  // Long (quote debt): the price must be at or below the limit.
+  assert.equal(duskEntryReached(1, 1_911n * e18 / 1000n, 1_852n * e18 / 1000n, 11_871_592n, 11_940_000n), false);
+  assert.equal(duskEntryReached(1, 1_852n * e18 / 1000n, 1_852n * e18 / 1000n, 11_940_000n, 11_940_000n), true);
+  assert.equal(duskEntryReached(1, 1_800n * e18 / 1000n, 1_852n * e18 / 1000n, 11_939_999n, 11_940_000n), false);
+  // Short (base debt): the price must be at or above the limit.
+  assert.equal(duskEntryReached(0, 2_000n * e18 / 1000n, 1_950n * e18 / 1000n, 5n, 5n), true);
+  assert.equal(duskEntryReached(0, 1_900n * e18 / 1000n, 1_950n * e18 / 1000n, 5n, 5n), false);
+  assert.throws(() => duskEntryReached(2, e18, e18, 1n, 1n));
 });
 
 test('a selected entry preview reads only the requested delegate address', async () => {
