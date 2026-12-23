@@ -21,6 +21,7 @@ import {
 } from '@solana/web3.js';
 
 import { readDuskOpenEvent } from './duskEntryReceipt';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { duskU64 } from './duskEntryReceipt';
 import { PRICE_SCALE, priceNadFromE18 } from './duskPriceScale';
 
@@ -330,25 +331,29 @@ export async function previewDuskEntryOrder(
       ],
     }).compileToV0Message(),
   );
-  const result = await dusk.program.provider.connection.simulateTransaction(
-    tx,
-    {
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      commitment: 'confirmed',
-      minContextSlot: floor,
-      innerInstructions: true,
-      accounts: {
-        encoding: 'base64',
-        addresses: [
-          row.address,
-          order.market.toBase58(),
-          order.position.toBase58(),
-          fundingVault.toBase58(),
-          SYSVAR_CLOCK_PUBKEY.toBase58(),
-        ],
-      },
-    },
+  // The order was read at `floor`; a simulation replica a slot behind it is
+  // retried like every other wallet simulation, never treated as no mark.
+  const result = await readAtWalletSlot(
+    { readKind: 'entry-simulation', rpcMethod: 'simulateTransaction', minimumSlot: floor },
+    () =>
+      dusk.program.provider.connection.simulateTransaction(tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: 'confirmed',
+        minContextSlot: floor,
+        innerInstructions: true,
+        accounts: {
+          encoding: 'base64',
+          addresses: [
+            row.address,
+            order.market.toBase58(),
+            order.position.toBase58(),
+            fundingVault.toBase58(),
+            SYSVAR_CLOCK_PUBKEY.toBase58(),
+          ],
+        },
+      }),
+    signal,
   );
   if (
     !Number.isSafeInteger(result.context.slot) ||

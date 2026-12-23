@@ -13,6 +13,7 @@ import {
 } from '../services/virtualBook/native';
 import { readDuskOrders } from '../services/duskOrderCapture';
 import { duskEntryReached, previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
+import { previewDuskExitOrderMark } from '../services/duskExitOrderMark';
 import {
   captureWalletSnapshot,
   walletCaptureDependencies,
@@ -370,6 +371,38 @@ test('entry preview uses the delegated position and the order as funding authori
   }).args;
   assert.equal(args.minCollateralOut.toString(), '0');
   assert.equal(args.limitPriceE18.toString(), '0');
+});
+
+test('entry and exit marks retry a simulation replica that is behind the order read', async () => {
+  const f = await fixture();
+  const { entry } = await readDuskOrders({
+    dusk: f.dusk, boundary: f.boundary, deployment: f.deployment,
+    owner: f.selection.owner, kinds: ['leverageEntryOrder'],
+  });
+  const [row] = entry;
+  f.accounts.set(row.account.market.toBase58(), f.marketInfo);
+  row.account.debtMint = f.market.quoteSide.assetMint;
+  row.account.collateralMint = f.market.baseSide.assetMint;
+  row.account.expiryUnixTimestamp = new BN(2_000_000);
+  f.state.err = 'simulation stopped';
+  const connection = f.dusk.program.provider.connection;
+  const simulate = connection.simulateTransaction.bind(connection);
+  let calls = 0;
+  connection.simulateTransaction = (async (...args: Parameters<typeof simulate>) => {
+    if (++calls % 2 === 1)
+      throw new Error('failed to simulate transaction: Minimum context slot has not been reached');
+    return simulate(...args);
+  }) as typeof connection.simulateTransaction;
+  // A lagging replica used to surface as a missing mark; now it is read again.
+  assert.equal(await previewDuskEntryOrder(f.dusk, row, displayKey(80).toBase58(), row.slot), null);
+  assert.equal(calls, 2);
+  assert.equal(f.state.simulations.length, 1);
+  assert.equal(
+    await previewDuskExitOrderMark(f.dusk, row.account.market, f.market, 1, displayKey(80).toBase58(), row.slot),
+    null,
+  );
+  assert.equal(calls, 4);
+  assert.equal(f.state.simulations.length, 2);
 });
 
 test('an entry order is reached only when its limit and its minimum collateral both hold', () => {

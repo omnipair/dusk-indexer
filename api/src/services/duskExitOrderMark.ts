@@ -1,6 +1,6 @@
 import { ComputeBudgetProgram, PublicKey, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { Dusk, Market } from '@omnipair/dusk-sdk';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { marketLayoutVersion } from './duskProtocolSchema';
 import { priceE18Field, priceNadFromE18 } from './duskPriceScale';
 
@@ -16,10 +16,13 @@ export async function previewDuskExitOrderMark(
     instructions: [ComputeBudgetProgram.requestHeapFrame({ bytes: 256 * 1024 }),
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction],
   }).compileToV0Message());
-  const result = await boundedDuskRpcRead(() => dusk.program.provider.connection.simulateTransaction(tx, {
-    commitment: 'confirmed', minContextSlot: floor, sigVerify: false, replaceRecentBlockhash: true,
-    accounts: { encoding: 'base64', addresses: [address.toBase58()] },
-  }), signal);
+  // A simulation replica a slot behind the order's read is retried, not a missing mark.
+  const result = await readAtWalletSlot(
+    { readKind: 'exit-simulation', rpcMethod: 'simulateTransaction', minimumSlot: floor },
+    () => dusk.program.provider.connection.simulateTransaction(tx, {
+      commitment: 'confirmed', minContextSlot: floor, sigVerify: false, replaceRecentBlockhash: true,
+      accounts: { encoding: 'base64', addresses: [address.toBase58()] },
+    }), signal);
   if (!Number.isSafeInteger(result.context.slot) || result.context.slot < floor)
     throw new Error('Exit EMA preview is behind its order');
   if (result.value.err) return null;
