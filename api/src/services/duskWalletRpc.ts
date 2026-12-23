@@ -3,7 +3,8 @@ import { SolanaJSONRPCErrorCode } from '@solana/web3.js';
 import { perfMetrics } from '../utils/perfMetrics';
 import { boundedDuskRpcRead } from './virtualBook/native';
 
-type WalletRead = 'close-account' | 'close-simulation' | 'market-scope' | 'inventory' | 'orders' | 'borrow-simulation' | 'hlp-simulation';
+type WalletRead = 'close-account' | 'close-simulation' | 'market-scope' | 'inventory' | 'orders' | 'borrow-simulation' | 'hlp-simulation'
+  | 'entry-simulation' | 'exit-simulation';
 
 interface WalletRpcRead {
   readKind: WalletRead;
