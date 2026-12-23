@@ -42,6 +42,20 @@ export interface DuskEntryOrderMark {
   reached: boolean;
 }
 
+/** An entry order executes only when the open meets both its limit price and
+ * its minimum collateral; either alone is not a reached trigger. */
+export function duskEntryReached(
+  debtAsset: number,
+  priceE18: bigint,
+  limitPriceE18: bigint,
+  collateral: bigint,
+  minCollateralOut: bigint,
+) {
+  if (![0, 1].includes(debtAsset)) throw new Error('Invalid entry debt asset');
+  const price = debtAsset === 0 ? priceE18 >= limitPriceE18 : priceE18 <= limitPriceE18;
+  return price && collateral >= minCollateralOut;
+}
+
 /** Native quote/base execution-price rounding at 1e18 (`require_leverage_entry_limit`),
  * applied to an actual open receipt: floor when base is sold, ceil when quote is sold. */
 export function duskEntryExecutionPrice(
@@ -174,7 +188,6 @@ export async function readDuskEntryOrderReceipt(
     margin > BigInt(order.marginAmount.toString()) ||
     collateral <= 0n ||
     collateral > BigInt(event.swap.amountOut.toString()) ||
-    collateral < BigInt(order.minCollateralOut.toString()) ||
     !escrow.isInitialized ||
     escrow.isFrozen ||
     !escrow.owner.equals(new PublicKey(row.address)) ||
@@ -209,7 +222,13 @@ export async function readDuskEntryOrderReceipt(
   return {
     priceNad: priceNadFromE18(priceE18),
     priceE18,
-    reached: order.debtAsset === 0 ? priceE18 >= limit : priceE18 <= limit,
+    reached: duskEntryReached(
+      order.debtAsset,
+      priceE18,
+      limit,
+      collateral,
+      BigInt(order.minCollateralOut.toString()),
+    ),
   };
 }
 
@@ -237,7 +256,9 @@ export async function previewDuskEntryOrder(
     collateralMint: order.collateralMint,
     marginAmount: order.marginAmount.toString(),
     multiplierBps: order.multiplierBps.toString(),
-    minCollateralOut: order.minCollateralOut.toString(),
+    // The mark is the current open, met or not. The order's own minimum is
+    // part of `reached`; enforcing it here would hide every unreached mark.
+    minCollateralOut: '0',
     limitPriceE18: 0,
   });
   const idl = dusk.program.idl.instructions.find(
