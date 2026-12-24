@@ -1,0 +1,21 @@
+{
+  "event": "ConcentrationRampScheduled",
+  "note": "Synthetic wire bytes: the Anchor event-CPI tag, the event discriminator and the Borsh payload. decoded is the JSON the IDL decoder persists as decoded_payload.",
+  "eventCpiHex": "e445a52e51cb9a1d67acfbcc149b601d0707070707070707070707070707070707070707070707070707070707070707080808080808080808080808080808080808080808080808080808080808080800286bee0000000096002c01007841cb0200000032006400a077171c0000000060c31a1c00000000",
+  "decoded": {
+    "market": "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
+    "proposal": "YMN9Qj5jPNp7j14VPcML1B6xGgcPWVZUGLFU3Mnyfaf",
+    "start": {
+      "peak_amplification_nad": "4000000000",
+      "core_half_width_bps": "150",
+      "fade_width_bps": "300"
+    },
+    "target": {
+      "peak_amplification_nad": "12000000000",
+      "core_half_width_bps": "50",
+      "fade_width_bps": "100"
+    },
+    "start_slot": "471300000",
+    "end_slot": "471516000"
+  }
+}

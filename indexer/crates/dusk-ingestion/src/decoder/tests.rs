@@ -385,6 +385,79 @@ fn account_data(decoder: &PinnedIdlDecoder, program: PinnedProgram, name: &str) 
     data
 }
 
+const CONCENTRATION_RAMP_FIXTURE: &str =
+    include_str!("../../../../../api/src/tests/fixtures/concentration-ramp-scheduled.json");
+
+fn concentration_ramp_wire() -> (Vec<u8>, Value) {
+    let fixture: Value = serde_json::from_str(CONCENTRATION_RAMP_FIXTURE).unwrap();
+    let hex = fixture["eventCpiHex"].as_str().unwrap();
+    assert_eq!(hex.len() % 2, 0);
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect();
+    (bytes, fixture["decoded"].clone())
+}
+
+#[test]
+fn concentration_ramp_event_decodes_losslessly() {
+    let decoder = decoder();
+    let (data, expected) = concentration_ramp_wire();
+    let decoded = decoder
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![0, 4], 0, &data)
+        .unwrap();
+    assert_eq!(decoded.status, EventDecodeStatus::Decoded);
+    assert_eq!(
+        decoded.event_name.as_deref(),
+        Some("ConcentrationRampScheduled")
+    );
+    assert_eq!(decoded.transport, EventTransport::AnchorEventCpi);
+    assert_eq!(decoded.decoded_fields.as_ref(), Some(&expected));
+    let record = decoded.canonical_record();
+    assert_eq!(record.protocol_revision, crate::PROTOCOL_REVISION);
+    assert_eq!(record.idl_hash, crate::DUSK_IDL_SHA256);
+    assert_eq!(record.decoded_payload, Some(expected));
+    assert_eq!(record.instruction_path, vec![0, 4]);
+
+    // Every width survives: u64 beyond 2^53 and the full u16 range.
+    let mut wide = data[..16].to_vec();
+    for key in [[1; 32], [2; 32]] {
+        wide.extend_from_slice(Pubkey::new_from_array(key).as_ref());
+    }
+    for (peak, core, fade) in [(1_000_000_000_u64, 0_u16, 0_u16), (u64::MAX, 1, u16::MAX)] {
+        wide.extend_from_slice(&peak.to_le_bytes());
+        wide.extend_from_slice(&core.to_le_bytes());
+        wide.extend_from_slice(&fade.to_le_bytes());
+    }
+    wide.extend_from_slice(&9_007_199_254_740_993_u64.to_le_bytes());
+    wide.extend_from_slice(&u64::MAX.to_le_bytes());
+    let decoded = decoder
+        .decode_event_cpi_instruction(&context(), DUSK_PROGRAM_ID, vec![0, 4], 1, &wide)
+        .unwrap();
+    assert_eq!(
+        decoded.decoded_fields,
+        Some(json!({
+            "market": Pubkey::new_from_array([1; 32]).to_string(),
+            "proposal": Pubkey::new_from_array([2; 32]).to_string(),
+            "start": {"peak_amplification_nad": "1000000000", "core_half_width_bps": "0", "fade_width_bps": "0"},
+            "target": {"peak_amplification_nad": "18446744073709551615", "core_half_width_bps": "1", "fade_width_bps": "65535"},
+            "start_slot": "9007199254740993", "end_slot": "18446744073709551615"
+        }))
+    );
+
+    let truncated = decoder
+        .decode_event_cpi_instruction(
+            &context(),
+            DUSK_PROGRAM_ID,
+            vec![0, 4],
+            2,
+            &data[..data.len() - 1],
+        )
+        .unwrap();
+    assert_eq!(truncated.status, EventDecodeStatus::MalformedKnownPayload);
+    assert_eq!(truncated.raw_envelope, data[..data.len() - 1]);
+}
+
 #[test]
 fn registry_classifies_every_pinned_event_and_instruction() {
     let decoder = decoder();
