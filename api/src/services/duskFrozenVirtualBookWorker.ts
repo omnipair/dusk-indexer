@@ -6,7 +6,8 @@ import type { FrozenLeverageBank } from './duskLeverageMaximumInput';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 import type { VirtualBookSelection } from './duskVirtualBook';
 import type { VirtualBookView } from './virtualBook/virtual-book-view-model';
-import type { FrozenRecenterFunding, RecenterFundingSelection } from './duskRecenterFundingEngine';
+import type { FrozenRecenterFunding } from './duskRecenterFundingEngine';
+import type { RecenterFundingSelection } from './duskRecenterFunding';
 import type { FrozenRateOutlook, RateOutlookSelection } from './duskBorrowRateOutlookEngine';
 
 export interface FrozenBook { book: VirtualBookView; slot: number; firstQuoteSlot: number; baseMint: string; quoteMint: string; baseDecimals: number; quoteDecimals: number }
