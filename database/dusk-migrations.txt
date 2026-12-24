@@ -48,3 +48,4 @@
 065_dusk_holdings_notifications.sql
 066_dusk_fresh_mainnet_layout25.sql
 067_dusk_concentration_ramps.sql
+068_dusk_streamed_event_commitment.sql

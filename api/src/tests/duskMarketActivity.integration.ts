@@ -315,6 +315,24 @@ test('a stablecoin-quoted curve values margin and fees in the base ahead of its 
   assert.equal(view.metrics.reportedInterest.observedUsd,'0.25');
 }));
 
+test('prior swaps can use the ordered stream index and exclude processed observations',() => transaction(async client => {
+  await source(client,{ slot: activitySlot-3,commitment: 'finalized' });
+  const confirmed = await source(client,{ slot: activitySlot-2,commitment: 'confirmed' });
+  await source(client,{ slot: activitySlot-1,commitment: 'processed' });
+  // Isolate the swap side of streamed_market_snapshots. A plan for the full
+  // view can mention the same index just for the MarketCreated lookup.
+  const prior = `SELECT event_key FROM dusk_ingestion.streamed_events
+    WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
+      AND event_name='SwapExecuted' AND slot<$5 AND time<=$6
+    ORDER BY slot DESC,observation_id DESC LIMIT 1`;
+  const params = [...active,activitySlot,activityTime];
+  assert.deepEqual((await client.query(prior,params)).rows,[{ event_key: confirmed }]);
+  // Check availability of the ordered path independently of fixture size.
+  await client.query('SET LOCAL enable_sort=off; SET LOCAL enable_incremental_sort=off');
+  const plan = await client.query('EXPLAIN (COSTS OFF, FORMAT JSON) '+prior,params);
+  assert.match(JSON.stringify(plan.rows),/dusk_streamed_state_events/);
+}));
+
 test('old prior-slot snapshots value quiet markets, while same-slot and future-time snapshots cannot',() => transaction(async (client) => {
   await priced(client);
   await source(client); await projectMarketActivityBatch(client);
