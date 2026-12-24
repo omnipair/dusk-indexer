@@ -17,7 +17,7 @@
 //!
 //! ## Notes
 //!
-//! - The module supports both legacy and v0 transactions, including handling of
+//! - The module supports legacy, v0 and v1 transactions, including handling of
 //!   loaded addresses and inner instructions.
 
 use {
@@ -32,14 +32,14 @@ use {
     solana_instruction::AccountMeta,
     solana_program::{
         instruction::CompiledInstruction,
-        message::{VersionedMessage, v0::LoadedAddresses},
+        message::{v0::LoadedAddresses, VersionedMessage},
     },
     solana_pubkey::Pubkey,
     solana_transaction_context::TransactionReturnData,
     solana_transaction_status::{
-        InnerInstruction, InnerInstructions, Reward, TransactionStatusMeta,
-        TransactionTokenBalance, UiInstruction, UiLoadedAddresses, UiTransactionStatusMeta,
-        option_serializer::OptionSerializer,
+        option_serializer::OptionSerializer, InnerInstruction, InnerInstructions, Reward,
+        TransactionStatusMeta, TransactionTokenBalance, UiInstruction, UiLoadedAddresses,
+        UiTransactionStatusMeta,
     },
     std::{collections::HashSet, str::FromStr, sync::Arc},
 };
@@ -79,59 +79,34 @@ pub fn extract_instructions_with_metadata(
 
     let message = &transaction_update.transaction.message;
     let meta = &transaction_update.meta;
-    let mut instructions_with_metadata = Vec::with_capacity(32);
-
-    match message {
-        VersionedMessage::Legacy(legacy) => {
-            process_instructions(
-                &legacy.account_keys,
-                &legacy.instructions,
-                &meta.inner_instructions,
-                transaction_metadata,
-                &mut instructions_with_metadata,
-                |_, idx| legacy.is_maybe_writable(idx, None),
-                |_, idx| legacy.is_signer(idx),
-            );
+    let mut result = Vec::with_capacity(32);
+    let account_keys = transaction_metadata.account_keys();
+    // Outer instructions come from the wire SDK and inner instructions
+    // from the RPC status SDK. Both index the same resolved account list.
+    let build_instruction = |program_id_index: u8, indices: &[u8], data: &[u8]| {
+        let program_id = account_keys
+            .get(program_id_index as usize)
+            .copied()
+            .unwrap_or_default();
+        let accounts = indices
+            .iter()
+            .filter_map(|&index| {
+                let index = index as usize;
+                account_keys.get(index).map(|key| AccountMeta {
+                    pubkey: *key,
+                    is_writable: message
+                        .is_maybe_writable_with_reserved_addresses(index, None::<&HashSet<_>>),
+                    is_signer: message.is_signer(index),
+                })
+            })
+            .collect();
+        solana_instruction::Instruction {
+            program_id,
+            accounts,
+            data: data.to_vec(),
         }
-        VersionedMessage::V0(v0) => {
-            let mut account_keys: Vec<Pubkey> = Vec::with_capacity(
-                v0.account_keys.len()
-                    + meta.loaded_addresses.writable.len()
-                    + meta.loaded_addresses.readonly.len(),
-            );
-
-            account_keys.extend_from_slice(&v0.account_keys);
-            account_keys.extend_from_slice(&meta.loaded_addresses.writable);
-            account_keys.extend_from_slice(&meta.loaded_addresses.readonly);
-
-            process_instructions(
-                &account_keys,
-                &v0.instructions,
-                &meta.inner_instructions,
-                transaction_metadata,
-                &mut instructions_with_metadata,
-                |key, _| meta.loaded_addresses.writable.contains(key),
-                |_, idx| idx < v0.header.num_required_signatures as usize,
-            );
-        }
-    }
-
-    Ok(instructions_with_metadata)
-}
-
-fn process_instructions<F1, F2>(
-    account_keys: &[Pubkey],
-    instructions: &[CompiledInstruction],
-    inner: &Option<Vec<InnerInstructions>>,
-    transaction_metadata: &Arc<TransactionMetadata>,
-    result: &mut Vec<(InstructionMetadata, solana_instruction::Instruction)>,
-    is_writable: F1,
-    is_signer: F2,
-) where
-    F1: Fn(&Pubkey, usize) -> bool,
-    F2: Fn(&Pubkey, usize) -> bool,
-{
-    for (i, compiled_instruction) in instructions.iter().enumerate() {
+    };
+    for (i, ix) in message.instructions().iter().enumerate() {
         result.push((
             InstructionMetadata {
                 transaction_metadata: transaction_metadata.clone(),
@@ -139,10 +114,10 @@ fn process_instructions<F1, F2>(
                 index: i as u32,
                 absolute_path: vec![i as u8],
             },
-            build_instruction(account_keys, compiled_instruction, &is_writable, &is_signer),
+            build_instruction(ix.program_id_index, &ix.accounts, &ix.data),
         ));
 
-        if let Some(inner_instructions) = inner {
+        if let Some(inner_instructions) = &meta.inner_instructions {
             for inner_tx in inner_instructions {
                 if inner_tx.index as usize == i {
                     let mut path_stack = [0; MAX_INSTRUCTION_STACK_DEPTH];
@@ -157,6 +132,7 @@ fn process_instructions<F1, F2>(
                             path_stack[stack_height - 1] += 1;
                         }
 
+                        let ix = &inner_inst.instruction;
                         result.push((
                             InstructionMetadata {
                                 transaction_metadata: transaction_metadata.clone(),
@@ -164,12 +140,7 @@ fn process_instructions<F1, F2>(
                                 index: inner_tx.index as u32,
                                 absolute_path: path_stack[..stack_height].into(),
                             },
-                            build_instruction(
-                                account_keys,
-                                &inner_inst.instruction,
-                                &is_writable,
-                                &is_signer,
-                            ),
+                            build_instruction(ix.program_id_index, &ix.accounts, &ix.data),
                         ));
 
                         prev_height = stack_height;
@@ -178,41 +149,7 @@ fn process_instructions<F1, F2>(
             }
         }
     }
-}
-
-fn build_instruction<F1, F2>(
-    account_keys: &[Pubkey],
-    instruction: &CompiledInstruction,
-    is_writable: &F1,
-    is_signer: &F2,
-) -> solana_instruction::Instruction
-where
-    F1: Fn(&Pubkey, usize) -> bool,
-    F2: Fn(&Pubkey, usize) -> bool,
-{
-    let program_id = *account_keys
-        .get(instruction.program_id_index as usize)
-        .unwrap_or(&Pubkey::default());
-
-    let accounts = instruction
-        .accounts
-        .iter()
-        .filter_map(|account_idx| {
-            account_keys
-                .get(*account_idx as usize)
-                .map(|key| AccountMeta {
-                    pubkey: *key,
-                    is_writable: is_writable(key, *account_idx as usize),
-                    is_signer: is_signer(key, *account_idx as usize),
-                })
-        })
-        .collect();
-
-    solana_instruction::Instruction {
-        program_id,
-        accounts,
-        data: instruction.data.clone(),
-    }
+    Ok(result)
 }
 
 /// Extracts account metadata from a compiled instruction and transaction
@@ -353,52 +290,40 @@ pub fn transaction_metadata_from_original_meta(
         fee: meta_original.fee,
         pre_balances: meta_original.pre_balances,
         post_balances: meta_original.post_balances,
-        inner_instructions: Some(
-            meta_original
-                .inner_instructions
-                .unwrap_or_else(std::vec::Vec::new)
-                .iter()
-                .map(|inner_instruction_group| InnerInstructions {
-                    index: inner_instruction_group.index,
-                    instructions: inner_instruction_group
-                        .instructions
-                        .iter()
-                        .map(|ui_instruction| match ui_instruction {
-                            UiInstruction::Compiled(compiled_ui_instruction) => {
-                                let decoded_data =
-                                    bs58::decode(compiled_ui_instruction.data.clone())
-                                        .into_vec()
-                                        .unwrap_or_else(|_| vec![]);
-                                InnerInstruction {
-                                    instruction: CompiledInstruction {
-                                        program_id_index: compiled_ui_instruction.program_id_index,
-                                        accounts: compiled_ui_instruction.accounts.clone(),
-                                        data: decoded_data,
-                                    },
-                                    stack_height: compiled_ui_instruction.stack_height,
-                                }
-                            }
-                            _ => {
-                                log::error!("Unsupported instruction type encountered");
-                                InnerInstruction {
-                                    instruction: CompiledInstruction {
-                                        program_id_index: 0,
-                                        accounts: vec![],
-                                        data: vec![],
-                                    },
-                                    stack_height: None,
-                                }
-                            }
-                        })
-                        .collect::<Vec<InnerInstruction>>(),
-                })
-                .collect::<Vec<InnerInstructions>>(),
-        ),
-        log_messages: Some(
-            meta_original
-                .log_messages
-                .unwrap_or_else(std::vec::Vec::new),
-        ),
+        // Missing recordings must remain distinguishable from an empty
+        // list so that replay can detect an incomplete transaction.
+        inner_instructions: meta_original
+            .inner_instructions
+            .map(|groups| {
+                let mut inner = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let mut instructions = Vec::with_capacity(group.instructions.len());
+                    for instruction in group.instructions {
+                        let UiInstruction::Compiled(ix) = instruction else {
+                            return Err(Error::Custom(
+                                "expected a compiled inner instruction".into(),
+                            ));
+                        };
+                        instructions.push(InnerInstruction {
+                            instruction: CompiledInstruction {
+                                program_id_index: ix.program_id_index,
+                                accounts: ix.accounts,
+                                data: bs58::decode(ix.data).into_vec().map_err(|e| {
+                                    Error::Custom(format!("invalid inner instruction data: {e}"))
+                                })?,
+                            },
+                            stack_height: ix.stack_height,
+                        });
+                    }
+                    inner.push(InnerInstructions {
+                        index: group.index,
+                        instructions,
+                    });
+                }
+                Ok(inner)
+            })
+            .transpose()?,
+        log_messages: meta_original.log_messages.into(),
         pre_token_balances: Some(
             meta_original
                 .pre_token_balances
@@ -466,17 +391,17 @@ pub fn transaction_metadata_from_original_meta(
                     writable: vec![],
                     readonly: vec![],
                 });
+            let parse_addresses = |keys: Vec<String>| {
+                keys.iter()
+                    .map(|key| {
+                        Pubkey::from_str(key)
+                            .map_err(|e| Error::Custom(format!("invalid loaded address: {e}")))
+                    })
+                    .collect::<CarbonResult<Vec<_>>>()
+            };
             LoadedAddresses {
-                writable: loaded
-                    .writable
-                    .iter()
-                    .map(|w| Pubkey::from_str(w).unwrap_or_default())
-                    .collect::<Vec<Pubkey>>(),
-                readonly: loaded
-                    .readonly
-                    .iter()
-                    .map(|r| Pubkey::from_str(r).unwrap_or_default())
-                    .collect::<Vec<Pubkey>>(),
+                writable: parse_addresses(loaded.writable)?,
+                readonly: parse_addresses(loaded.readonly)?,
             }
         },
         return_data: meta_original
@@ -501,9 +426,10 @@ mod tests {
         solana_account_decoder_client_types::token::UiTokenAmount,
         solana_hash::Hash,
         solana_message::{
-            MessageHeader,
+            compiled_instruction::CompiledInstruction as OuterInstruction,
             legacy::Message,
             v0::{self, MessageAddressTableLookup},
+            Address, MessageHeader, VersionedMessage,
         },
         solana_signature::Signature,
         solana_transaction::versioned::VersionedTransaction,
@@ -693,40 +619,40 @@ mod tests {
         let transaction_update = TransactionUpdate {
             signature: Signature::default(),
             transaction: VersionedTransaction {
-                signatures: vec![Signature::default()],
+                signatures: vec![Default::default()],
                 message: VersionedMessage::Legacy(Message {
                     header: MessageHeader::default(),
                     account_keys: vec![
-                        Pubkey::from_str_const("Ezug1uk7oTEULvBcXCngdZuJDmZ8Ed2TKY4oov4GmLLm"),
-                        Pubkey::from_str_const("5Zg9kJdzYFKwS4hLzF1QvvNBYyUNpn9YWxYp6HVMknJt"),
-                        Pubkey::from_str_const("3udvfL24waJcLhskRAsStNMoNUvtyXdxrWQz4hgi953N"),
-                        Pubkey::from_str_const("4CYhuDhT4c9ATZpJceoQG8Du4vCjf5ZKvxsyXpJoVub4"),
-                        Pubkey::from_str_const("5K5RtTWzzLp4P8Npi84ocf7F1vBsAu29N1irG4iiUnzt"),
-                        Pubkey::from_str_const("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
-                        Pubkey::from_str_const("6FqNPPA4W1nuvL1BHGhusSHjdNa4qJBoXyRKggAh9pb9"),
-                        Pubkey::from_str_const("11111111111111111111111111111111"),
-                        Pubkey::from_str_const("MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG"),
-                        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111"),
-                        Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
-                        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
-                        Pubkey::from_str_const("36Eru7v11oU5Pfrojyn5oY3nETA1a1iqsw2WUu6afkM9"),
-                        Pubkey::from_str_const("3cBFsM1wosTJi9yun6kcHhYHyJcut1MNQY28zjC4moon"),
+                        Address::from_str_const("Ezug1uk7oTEULvBcXCngdZuJDmZ8Ed2TKY4oov4GmLLm"),
+                        Address::from_str_const("5Zg9kJdzYFKwS4hLzF1QvvNBYyUNpn9YWxYp6HVMknJt"),
+                        Address::from_str_const("3udvfL24waJcLhskRAsStNMoNUvtyXdxrWQz4hgi953N"),
+                        Address::from_str_const("4CYhuDhT4c9ATZpJceoQG8Du4vCjf5ZKvxsyXpJoVub4"),
+                        Address::from_str_const("5K5RtTWzzLp4P8Npi84ocf7F1vBsAu29N1irG4iiUnzt"),
+                        Address::from_str_const("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
+                        Address::from_str_const("6FqNPPA4W1nuvL1BHGhusSHjdNa4qJBoXyRKggAh9pb9"),
+                        Address::from_str_const("11111111111111111111111111111111"),
+                        Address::from_str_const("MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG"),
+                        Address::from_str_const("ComputeBudget111111111111111111111111111111"),
+                        Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+                        Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                        Address::from_str_const("36Eru7v11oU5Pfrojyn5oY3nETA1a1iqsw2WUu6afkM9"),
+                        Address::from_str_const("3cBFsM1wosTJi9yun6kcHhYHyJcut1MNQY28zjC4moon"),
                     ],
-                    recent_blockhash: Hash::default(),
+                    recent_blockhash: Default::default(),
                     instructions: vec![
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 9,
                             accounts: vec![],
                             data: base58_deserialize::ix_data("3GAG5eogvTjV"),
                         },
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 8,
                             accounts: vec![0, 6, 3, 1, 2, 4, 5, 12, 11, 10, 7],
                             data: base58_deserialize::ix_data(
                                 "XJqfG9ATWCDptdf7vx8UxGEDKxSPzetbnXg1wZsUpasa7",
                             ),
                         },
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 7,
                             accounts: vec![],
                             data: base58_deserialize::ix_data("3GAG5eogvTjV"),
@@ -1094,49 +1020,49 @@ mod tests {
         let transaction_update = TransactionUpdate {
             signature: Signature::default(),
             transaction: VersionedTransaction {
-                signatures: vec![Signature::default()],
+                signatures: vec![Default::default()],
                 message: VersionedMessage::V0(v0::Message {
                     header: MessageHeader::default(),
                     account_keys: vec![
-                        Pubkey::from_str_const("7Z2QzVa3q7r7m84nuez9eRn2u3oCUeg9D1bzdRvNFdxN"),
-                        Pubkey::from_str_const("6VRWsRGxnJFg7y4ck3NBsBPQ5SLkCtkH3tTioJkEby3b"),
-                        Pubkey::from_str_const("AADrz4o64xxynMr8tochpqAYevmySvsEhjAgKEXNcjnd"),
-                        Pubkey::from_str_const("EuGVLjHv1K1YVxmcukLYMBjGB7YXy5hxbJ2z4LeDLUfQ"),
-                        Pubkey::from_str_const("FDxb6WnUHrSsz9zwKqneC5JXVmrRgPySBjf6WfNfFyrM"),
-                        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111"),
-                        Pubkey::from_str_const("6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma"),
-                        Pubkey::from_str_const("7i5KKsX2weiTkry7jA4ZwSuXGhs5eJBEjY8vVxR4pfRx"),
-                        Pubkey::from_str_const("AFbX8oGjGpmVFywbVouvhQSRmiW2aR1mohfahi4Y2AdB"),
-                        Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
-                        Pubkey::from_str_const("12QvTU4Z7XdxT16mSYU8rE2n9CpXpvunHiZrfySaf7h8"),
-                        Pubkey::from_str_const("76TaSYC4LuopNGf5apJUXMG2MDfcQMHiw6SMX93VYQGp"),
-                        Pubkey::from_str_const("7q4JPakWqK7UrjRsTNoYXMNeBYKP3WKawNcHYzidTaav"),
-                        Pubkey::from_str_const("BMCheVSdKZ6rxsoJ1MChA5HQRtk5pz4QkCLs7MXFkvZJ"),
-                        Pubkey::from_str_const("GqXFYwijuNaKRQgtrVrJkDGXorPcZwX7Vyd4jDsuxW9J"),
-                        Pubkey::from_str_const("JBbKXBC4yBco9BfChDaf5GHd8hyLbjASeLxFCwGCH99a"),
-                        Pubkey::from_str_const("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"),
-                        Pubkey::from_str_const("11111111111111111111111111111111"),
-                        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
-                        Pubkey::from_str_const("D1ZN9Wj1fRSUQfCjhvnu1hqDMT7hzjzBBpi12nVniYD6"),
+                        Address::from_str_const("7Z2QzVa3q7r7m84nuez9eRn2u3oCUeg9D1bzdRvNFdxN"),
+                        Address::from_str_const("6VRWsRGxnJFg7y4ck3NBsBPQ5SLkCtkH3tTioJkEby3b"),
+                        Address::from_str_const("AADrz4o64xxynMr8tochpqAYevmySvsEhjAgKEXNcjnd"),
+                        Address::from_str_const("EuGVLjHv1K1YVxmcukLYMBjGB7YXy5hxbJ2z4LeDLUfQ"),
+                        Address::from_str_const("FDxb6WnUHrSsz9zwKqneC5JXVmrRgPySBjf6WfNfFyrM"),
+                        Address::from_str_const("ComputeBudget111111111111111111111111111111"),
+                        Address::from_str_const("6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma"),
+                        Address::from_str_const("7i5KKsX2weiTkry7jA4ZwSuXGhs5eJBEjY8vVxR4pfRx"),
+                        Address::from_str_const("AFbX8oGjGpmVFywbVouvhQSRmiW2aR1mohfahi4Y2AdB"),
+                        Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+                        Address::from_str_const("12QvTU4Z7XdxT16mSYU8rE2n9CpXpvunHiZrfySaf7h8"),
+                        Address::from_str_const("76TaSYC4LuopNGf5apJUXMG2MDfcQMHiw6SMX93VYQGp"),
+                        Address::from_str_const("7q4JPakWqK7UrjRsTNoYXMNeBYKP3WKawNcHYzidTaav"),
+                        Address::from_str_const("BMCheVSdKZ6rxsoJ1MChA5HQRtk5pz4QkCLs7MXFkvZJ"),
+                        Address::from_str_const("GqXFYwijuNaKRQgtrVrJkDGXorPcZwX7Vyd4jDsuxW9J"),
+                        Address::from_str_const("JBbKXBC4yBco9BfChDaf5GHd8hyLbjASeLxFCwGCH99a"),
+                        Address::from_str_const("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"),
+                        Address::from_str_const("11111111111111111111111111111111"),
+                        Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                        Address::from_str_const("D1ZN9Wj1fRSUQfCjhvnu1hqDMT7hzjzBBpi12nVniYD6"),
                     ],
-                    recent_blockhash: Hash::default(),
+                    recent_blockhash: Default::default(),
                     instructions: vec![
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 5,
                             accounts: vec![],
                             data: base58_deserialize::ix_data("3GAG5eogvTjV"),
                         },
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 5,
                             accounts: vec![],
                             data: base58_deserialize::ix_data("3GAG5eogvTjV"),
                         },
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 9,
                             accounts: vec![],
                             data: base58_deserialize::ix_data("3GAG5eogvTjV"),
                         },
-                        CompiledInstruction {
+                        OuterInstruction {
                             program_id_index: 8,
                             accounts: vec![],
                             data: base58_deserialize::ix_data(
@@ -1146,14 +1072,14 @@ mod tests {
                     ],
                     address_table_lookups: vec![
                         MessageAddressTableLookup {
-                            account_key: Pubkey::from_str_const(
+                            account_key: Address::from_str_const(
                                 "FfMiwAdZeeSZyuApu5fsCuPzvyAyKdEbNcmEVEEhgJAW",
                             ),
                             writable_indexes: vec![0, 1, 2, 3, 4, 5],
                             readonly_indexes: vec![],
                         },
                         MessageAddressTableLookup {
-                            account_key: Pubkey::from_str_const(
+                            account_key: Address::from_str_const(
                                 "EDDSpjZHrsFKYTMJDcBqXAjkLcu9EKdvrQR4XnqsXErH",
                             ),
                             writable_indexes: vec![0],

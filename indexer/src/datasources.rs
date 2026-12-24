@@ -6,7 +6,7 @@ use {
         },
         error::CarbonResult,
         metrics::MetricsCollection,
-        transformers::transaction_metadata_from_original_meta,
+        wire::MAX_TRANSACTION_VERSION,
     },
     carbon_helius_atlas_ws_datasource::{Filters, HeliusWebsocket},
     carbon_rpc_transaction_crawler_datasource::{
@@ -30,7 +30,7 @@ use {
         EncodedConfirmedTransactionWithStatusMeta, TransactionDetails, UiTransactionEncoding,
     },
     std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration},
-    tokio::sync::{RwLock, mpsc::Sender},
+    tokio::sync::{mpsc::Sender, RwLock},
     tokio_util::sync::CancellationToken,
 };
 
@@ -53,7 +53,7 @@ pub fn create_helius_datasource(api_key: &str, program_id: Pubkey) -> HeliusWebs
                 encoding: Some(UiEnhancedTransactionEncoding::Base64),
                 transaction_details: Some(HeliusTransactionDetails::Full),
                 show_rewards: None,
-                max_supported_transaction_version: Some(0),
+                max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
             },
         }),
     };
@@ -90,7 +90,7 @@ async fn get_slot_for_block(rpc_url: &str, block_number: u64) -> Option<u64> {
                 transaction_details: Some(TransactionDetails::Full),
                 rewards: Some(false),
                 commitment: Some(CommitmentConfig::confirmed()),
-                max_supported_transaction_version: Some(0),
+                max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
             },
         )
         .await
@@ -418,54 +418,19 @@ fn build_transaction_update(
     signature: Signature,
     fetched_transaction: EncodedConfirmedTransactionWithStatusMeta,
 ) -> Option<Update> {
-    let slot = fetched_transaction.slot;
-    let block_time = fetched_transaction.block_time;
-    let transaction = fetched_transaction.transaction;
-
-    let meta_original = match transaction.clone().meta {
-        Some(meta) => meta,
-        None => {
-            log::warn!(
-                "Backfill: meta is malformed for transaction: {:?}",
-                signature
-            );
-            return None;
-        }
-    };
-
-    // Skip failed transactions; they never produced state changes to index.
-    if meta_original.status.is_err() {
-        return None;
-    }
-
-    let decoded_transaction = match transaction.transaction.decode() {
-        Some(decoded) => decoded,
-        None => {
-            log::error!("Backfill: failed to decode transaction: {:?}", signature);
-            return None;
-        }
-    };
-
-    let meta_needed = match transaction_metadata_from_original_meta(meta_original) {
-        Ok(meta) => meta,
-        Err(e) => {
-            log::error!(
-                "Backfill: error getting metadata from original meta: {:?}",
-                e
-            );
-            return None;
-        }
-    };
-
-    Some(Update::Transaction(Box::new(TransactionUpdate {
+    match TransactionUpdate::from_encoded(
         signature,
-        transaction: decoded_transaction,
-        meta: meta_needed,
-        is_vote: false,
-        slot,
-        block_time,
-        block_hash: None,
-    })))
+        fetched_transaction.slot,
+        fetched_transaction.block_time,
+        fetched_transaction.transaction,
+    ) {
+        Ok(update) if update.meta.status.is_ok() => Some(Update::Transaction(Box::new(update))),
+        Ok(_) => None,
+        Err(error) => {
+            log::error!("Backfill: failed to decode transaction {signature}: {error}");
+            None
+        }
+    }
 }
 
 #[async_trait]
@@ -573,7 +538,7 @@ impl Datasource for OrderedBackfillDatasource {
                         RpcTransactionConfig {
                             encoding: Some(UiTransactionEncoding::Base64),
                             commitment: Some(commitment),
-                            max_supported_transaction_version: Some(0),
+                            max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
                         },
                     )
                     .await;

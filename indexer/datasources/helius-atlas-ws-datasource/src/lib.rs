@@ -10,28 +10,21 @@ use {
     },
     futures::StreamExt,
     helius::{
-        Helius,
         types::{Cluster, RpcTransactionsConfig},
         websocket::EnhancedWebsocket,
+        Helius,
     },
     solana_account::Account,
     solana_clock::Clock,
-    solana_program::{instruction::CompiledInstruction, message::v0::LoadedAddresses},
     solana_pubkey::Pubkey,
     solana_signature::Signature,
-    solana_transaction_context::TransactionReturnData,
-    solana_transaction_status::{
-        InnerInstruction, InnerInstructions, Reward, TransactionStatusMeta,
-        TransactionTokenBalance, UiInstruction, UiLoadedAddresses,
-        option_serializer::OptionSerializer,
-    },
     std::{
         collections::HashSet,
         str::FromStr,
         sync::Arc,
         time::{Duration, Instant},
     },
-    tokio::sync::{RwLock, mpsc::Sender},
+    tokio::sync::{mpsc::Sender, RwLock},
     tokio_util::sync::CancellationToken,
 };
 
@@ -420,194 +413,24 @@ impl Datasource for HeliusWebsocket {
                                     match event_result {
                                         Some(tx_event) => {
                                             let start_time = std::time::Instant::now();
-                                            let encoded_transaction_with_status_meta = tx_event.transaction;
-                                            let signature_str = tx_event.signature;
-                                            let Ok(signature) = Signature::from_str(&signature_str) else {
-                                                log::error!("Error getting Signature from string");
+                                            let Ok(signature) = Signature::from_str(&tx_event.signature) else {
+                                                log::error!("Invalid Helius transaction signature");
                                                 continue;
                                             };
-
-                                            let meta_original = if let Some(meta) = encoded_transaction_with_status_meta.clone().meta {
-                                                meta
-                                            } else {
-                                                log::warn!("Meta is malformed for transaction: {:?}", signature_str);
-                                                continue;
+                                            let mut transaction = match TransactionUpdate::from_encoded(
+                                                signature, tx_event.slot, None, tx_event.transaction,
+                                            ) {
+                                                Ok(update) => update,
+                                                Err(error) => {
+                                                    log::error!("Failed to decode Helius transaction {signature}: {error}");
+                                                    continue;
+                                                }
                                             };
-
-                                            if meta_original.status.is_err() {
+                                            if transaction.meta.status.is_err() {
                                                 continue;
                                             }
-
-                                            let Some(decoded_transaction) = encoded_transaction_with_status_meta.transaction.decode() else {
-                                                log::error!("Failed to decode transaction: {:?}", encoded_transaction_with_status_meta);
-                                                continue;
-                                            };
-
-                                            let meta_needed = TransactionStatusMeta {
-                                                status: meta_original.status,
-                                                fee: meta_original.fee,
-                                                pre_balances: meta_original.pre_balances,
-                                                post_balances: meta_original.post_balances,
-                                                inner_instructions: Some(
-                                                    meta_original
-                                                        .inner_instructions
-                                                        .unwrap_or_else(std::vec::Vec::new)
-                                                        .iter()
-                                                        .map(|inner_instruction_group| InnerInstructions {
-                                                            index: inner_instruction_group.index,
-                                                            instructions: inner_instruction_group
-                                                                .instructions
-                                                                .iter()
-                                                                .map(|ui_instruction| match ui_instruction {
-                                                                    UiInstruction::Compiled(compiled_ui_instruction) => {
-                                                                        let decoded_data = bs58::decode(
-                                                                            compiled_ui_instruction.data.clone(),
-                                                                        )
-                                                                        .into_vec()
-                                                                        .unwrap_or_else(|_| vec![]);
-                                                                        InnerInstruction {
-                                                                            instruction: CompiledInstruction {
-                                                                                program_id_index: compiled_ui_instruction
-                                                                                    .program_id_index,
-                                                                                accounts: compiled_ui_instruction
-                                                                                    .accounts
-                                                                                    .clone(),
-                                                                                data: decoded_data,
-                                                                            },
-                                                                            stack_height: compiled_ui_instruction
-                                                                                .stack_height,
-                                                                        }
-                                                                    }
-                                                                    _ => {
-                                                                        log::error!(
-                                                                            "Unsupported instruction type encountered"
-                                                                        );
-                                                                        InnerInstruction {
-                                                                            instruction: CompiledInstruction {
-                                                                                program_id_index: 0,
-                                                                                accounts: vec![],
-                                                                                data: vec![],
-                                                                            },
-                                                                            stack_height: None,
-                                                                        }
-                                                                    }
-                                                                })
-                                                                .collect::<Vec<InnerInstruction>>(),
-                                                        })
-                                                        .collect::<Vec<InnerInstructions>>(),
-                                                ),
-                                                log_messages: Some(meta_original.log_messages.unwrap_or_else(std::vec::Vec::new)),
-                                                pre_token_balances: Some(
-                                                    meta_original
-                                                        .pre_token_balances
-                                                        .unwrap_or_else(std::vec::Vec::new)
-                                                        .iter()
-                                                        .filter_map(|transaction_token_balance| {
-                                                            if let (
-                                                                OptionSerializer::Some(owner),
-                                                                OptionSerializer::Some(program_id),
-                                                            ) = (
-                                                                transaction_token_balance.owner.as_ref(),
-                                                                transaction_token_balance.program_id.as_ref(),
-                                                            ) {
-                                                                Some(TransactionTokenBalance {
-                                                                    account_index: transaction_token_balance.account_index,
-                                                                    mint: transaction_token_balance.mint.clone(),
-                                                                    ui_token_amount: transaction_token_balance
-                                                                        .ui_token_amount
-                                                                        .clone(),
-                                                                    owner: owner.to_string(),
-                                                                    program_id: program_id.to_string(),
-                                                                })
-                                                            } else {
-                                                                None
-                                                            }
-                                                        })
-                                                        .collect::<Vec<TransactionTokenBalance>>(),
-                                                ),
-                                                post_token_balances: Some(
-                                                    meta_original
-                                                        .post_token_balances
-                                                        .unwrap_or_else(std::vec::Vec::new)
-                                                        .iter()
-                                                        .filter_map(|transaction_token_balance| {
-                                                            if let (
-                                                                OptionSerializer::Some(owner),
-                                                                OptionSerializer::Some(program_id),
-                                                            ) = (
-                                                                transaction_token_balance.owner.as_ref(),
-                                                                transaction_token_balance.program_id.as_ref(),
-                                                            ) {
-                                                                Some(TransactionTokenBalance {
-                                                                    account_index: transaction_token_balance.account_index,
-                                                                    mint: transaction_token_balance.mint.clone(),
-                                                                    ui_token_amount: transaction_token_balance
-                                                                        .ui_token_amount
-                                                                        .clone(),
-                                                                    owner: owner.to_string(),
-                                                                    program_id: program_id.to_string(),
-                                                                })
-                                                            } else {
-                                                                None
-                                                            }
-                                                        })
-                                                        .collect::<Vec<TransactionTokenBalance>>(),
-                                                ),
-                                                rewards: Some(
-                                                    meta_original
-                                                        .rewards
-                                                        .unwrap_or_else(std::vec::Vec::new)
-                                                        .iter()
-                                                        .map(|rewards| Reward {
-                                                            pubkey: rewards.pubkey.clone(),
-                                                            lamports: rewards.lamports,
-                                                            post_balance: rewards.post_balance,
-                                                            reward_type: rewards.reward_type,
-                                                            commission: rewards.commission,
-                                                        })
-                                                        .collect::<Vec<Reward>>(),
-                                                ),
-                                                loaded_addresses: {
-                                                    let loaded = meta_original.loaded_addresses.unwrap_or_else(|| {
-                                                        UiLoadedAddresses {
-                                                            writable: vec![],
-                                                            readonly: vec![],
-                                                        }
-                                                    });
-                                                    LoadedAddresses {
-                                                        writable: loaded
-                                                            .writable
-                                                            .iter()
-                                                            .map(|w| Pubkey::from_str(w).unwrap_or_default())
-                                                            .collect::<Vec<Pubkey>>(),
-                                                        readonly: loaded
-                                                            .readonly
-                                                            .iter()
-                                                            .map(|r| Pubkey::from_str(r).unwrap_or_default())
-                                                            .collect::<Vec<Pubkey>>(),
-                                                    }
-                                                },
-                                                return_data: meta_original.return_data.map(|return_data| {
-                                                    TransactionReturnData {
-                                                        program_id: return_data.program_id.parse().unwrap_or_default(),
-                                                        data: return_data.data.0.as_bytes().to_vec(),
-                                                    }
-                                                }),
-                                                compute_units_consumed: meta_original
-                                                    .compute_units_consumed
-                                                    .map(|compute_unit_consumed| compute_unit_consumed)
-                                                    .or(None),
-                                            };
-
-                                            let update = Update::Transaction(Box::new(TransactionUpdate {
-                                                signature,
-                                                transaction: decoded_transaction.clone(),
-                                                meta: meta_needed,
-                                                is_vote: config.filter.vote.is_some_and(|is_vote| is_vote),
-                                                slot: tx_event.slot,
-                                                block_time: None,
-                                                block_hash: None,
-                                            }));
+                                            transaction.is_vote = config.filter.vote.unwrap_or(false);
+                                            let update = Update::Transaction(Box::new(transaction));
 
                                             metrics
                                                     .record_histogram(

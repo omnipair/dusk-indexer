@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createPublicKey,verify } from 'node:crypto';
 import { BorshCoder,utils } from '@coral-xyz/anchor';
 import type { Idl } from '@coral-xyz/anchor';
-import { PublicKey,VersionedTransaction } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
+import { getCompiledTransactionMessageDecoder, getTransactionDecoder } from '@solana/kit';
 import { canonicalJson,sha256 } from '../config/duskProtocol';
 
 export interface RetirementReceiptManifest {
@@ -12,7 +13,7 @@ export interface RetirementReceiptManifest {
 }
 export interface RetirementTransactionObservation {
   signature:string;
-  transaction:{slot:number;blockTime:number;version:0|'legacy';transaction:[string,'base64'];meta:{err:unknown;
+  transaction:{slot:number;blockTime:number;version:0|1|'legacy';transaction:[string,'base64'];meta:{err:unknown;
     loadedAddresses?:{writable:string[];readonly:string[]};innerInstructions:{index:number;instructions:{programIdIndex:number;accounts:number[];data:string;stackHeight:number|null}[]}[]|null}};
   block:{blockhash:string;parentSlot:number;blockTime:number;signatures:string[]};
 }
@@ -41,17 +42,35 @@ export function validateRetirementReceipts(observations:RetirementTransactionObs
     assert.ok(new PublicKey(block.blockhash).toBase58()===block.blockhash&&Number.isSafeInteger(block.parentSlot)&&block.parentSlot<record.slot,'Invalid receipt block');
     assert.equal(record.transaction[1],'base64');
     const serialized=Buffer.from(record.transaction[0],'base64');assert.equal(serialized.toString('base64'),record.transaction[0]);
-    const tx=VersionedTransaction.deserialize(serialized),message=Buffer.from(tx.message.serialize());
-    assert.equal(tx.signatures.length,tx.message.header.numRequiredSignatures);
-    const staticKeys=tx.message.staticAccountKeys;
-    for(let i=0;i<tx.signatures.length;i++)assert.ok(verify(null,message,createPublicKey({format:'der',type:'spki',key:Buffer.concat([
-      Buffer.from('302a300506032b6570032100','hex'),staticKeys[i].toBuffer()])}),tx.signatures[i]),'Receipt signature is invalid');
-    assert.equal(utils.bytes.bs58.encode(Buffer.from(tx.signatures[0])),signature,'Receipt transaction signature differs');
+    // Kit retains the signed message bytes for both signature-first (legacy/v0)
+    // and message-first (v1) transactions. Verify before considering any CPI.
+    const tx = getTransactionDecoder().decode(serialized);
+    const [message, end] = getCompiledTransactionMessageDecoder().read(tx.messageBytes, 0);
+    assert.equal(end, tx.messageBytes.length, 'Unexpected trailing message data');
+    assert.equal(message.version, record.version, 'Receipt transaction version differs');
+    const signerCount = message.header.numSignerAccounts;
+    assert.ok(signerCount > 0 && signerCount <= message.staticAccounts.length);
+    assert.equal(Object.keys(tx.signatures).length, signerCount);
+    const staticKeys = message.staticAccounts.map(address => new PublicKey(address));
+    for (let i = 0; i < signerCount; i++) {
+      const bytes = tx.signatures[message.staticAccounts[i]];
+      assert.ok(bytes, 'Missing receipt signature');
+      const key = createPublicKey({ format: 'der', type: 'spki', key: Buffer.concat([
+        Buffer.from('302a300506032b6570032100','hex'), staticKeys[i].toBuffer()
+      ]) });
+      assert.ok(verify(null, Buffer.from(tx.messageBytes), key, Buffer.from(bytes)), 'Receipt signature is invalid');
+      if (i === 0) assert.equal(utils.bytes.bs58.encode(Buffer.from(bytes)), signature, 'Receipt transaction signature differs');
+    }
+    const instructionCount = message.version === 1 ? message.numInstructions : message.instructions.length;
     // Failed transactions are retained as observations, never counted as payments.
     if(record.meta.err!==null)continue;
-    const keys=[...staticKeys,...(record.meta.loadedAddresses?.writable??[]).map(value=>new PublicKey(value)),...(record.meta.loadedAddresses?.readonly??[]).map(value=>new PublicKey(value))];
+    const { writable, readonly } = record.meta.loadedAddresses ?? { writable: [], readonly: [] };
+    const tables = message.version === 0 ? message.addressTableLookups ?? [] : [];
+    assert.equal(writable.length, tables.reduce((count, table) => count + table.writableIndexes.length, 0), 'Receipt writable address count differs');
+    assert.equal(readonly.length, tables.reduce((count, table) => count + table.readonlyIndexes.length, 0), 'Receipt readonly address count differs');
+    const keys = [...staticKeys, ...[...writable, ...readonly].map(value => new PublicKey(value))];
     for(const group of record.meta.innerInstructions??[]){
-      assert.ok(Number.isSafeInteger(group.index)&&group.index>=0&&group.index<tx.message.compiledInstructions.length,'Invalid outer instruction index');
+      assert.ok(Number.isSafeInteger(group.index)&&group.index>=0&&group.index<instructionCount,'Invalid outer instruction index');
       for(const [index,inner] of group.instructions.entries()){
         assert.ok(Number.isInteger(inner.programIdIndex)&&inner.programIdIndex>=0&&inner.programIdIndex<keys.length,'Invalid CPI program index');
         const raw=Buffer.from(utils.bytes.bs58.decode(inner.data));

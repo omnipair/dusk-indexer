@@ -78,3 +78,35 @@ test('the shared JavaScript/Rust archive-seal fixture retains its exact canonica
   const fixture=JSON.parse(readFileSync(resolve(__dirname,'../../src/tests/fixtures/retirement-json-seal-v2.json'),'utf8'));
   assert.equal(sha256(canonicalJson(fixture.payload)),fixture.sha256);
 });
+
+test('v1 retirement receipts verify the original message and trailing signature alongside v0', async () => {
+  const kit = await import('@solana/kit');
+  const { observations, manifest } = fixture();
+  const signer = await kit.createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(32).fill(9));
+  const message = kit.pipe(
+    kit.createTransactionMessage({ version: 1 }),
+    m => kit.setTransactionMessageFeePayerSigner(signer, m),
+    m => kit.setTransactionMessageLifetimeUsingBlockhash({
+      blockhash: kit.blockhash(key(10).publicKey.toBase58()), lastValidBlockHeight: 1000n
+    }, m),
+    m => kit.appendTransactionMessageInstruction({
+      programAddress: kit.address(program.toBase58()), data: new Uint8Array([0])
+    }, m),
+  );
+  const tx = await kit.signTransactionMessageWithSigners(message);
+  const first = observations[0];
+  first.signature = kit.getSignatureFromTransaction(tx);
+  first.block.signatures = [first.signature];
+  first.transaction.version = 1;
+  first.transaction.transaction[0] = kit.getBase64EncodedWireTransaction(tx);
+  assert.equal(validateRetirementReceipts(observations, idl, manifest, 10).events.length, 15);
+
+  first.transaction.meta.loadedAddresses = { writable: [], readonly: [program.toBase58()] };
+  assert.throws(() => validateRetirementReceipts(observations, idl, manifest, 10), /address count differs/);
+  delete first.transaction.meta.loadedAddresses;
+
+  const corrupt = Buffer.from(first.transaction.transaction[0], 'base64');
+  corrupt[corrupt.length - 1] ^= 1;
+  first.transaction.transaction[0] = corrupt.toString('base64');
+  assert.throws(() => validateRetirementReceipts(observations, idl, manifest, 10), /signature is invalid/);
+});
