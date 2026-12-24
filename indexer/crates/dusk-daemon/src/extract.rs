@@ -2,6 +2,7 @@
 
 use {
     anyhow::{bail, Context as _, Result},
+    carbon_core::transaction::TransactionMetadata,
     dusk_indexer_foundation::{
         decoder::{
             DecodedEventEnvelope, EventDecodeStatus, PinnedIdlDecoder, PinnedProgram,
@@ -10,8 +11,8 @@ use {
         Commitment,
     },
     solana_transaction_status::{
-        option_serializer::OptionSerializer, EncodedConfirmedTransactionWithStatusMeta,
-        EncodedTransaction, UiInstruction, UiMessage,
+        option_serializer::OptionSerializer, UiCompiledInstruction, UiInstruction,
+        UiTransactionStatusMeta,
     },
 };
 
@@ -56,8 +57,7 @@ pub struct ObservationSource<'a> {
 /// correct if that ever changes, since event keys deduplicate downstream.
 pub fn decode_transaction(
     decoder: &PinnedIdlDecoder,
-    signature: &str,
-    transaction: &EncodedConfirmedTransactionWithStatusMeta,
+    transaction: &TransactionMetadata,
     observed: &ObservationSource,
 ) -> Result<ObservedTransaction> {
     // The decoder's own addresses: the live pin, or the retired program for
@@ -72,45 +72,23 @@ pub fn decode_transaction(
         bail!("transaction and block times differ");
     }
     let block_time = transaction.block_time.or(observed.block_time);
-    let meta = transaction
-        .transaction
-        .meta
-        .as_ref()
-        .context("transaction has no meta")?;
-
-    if meta.err.is_some() {
+    let signature = transaction.signature.to_string();
+    let message = &transaction.message;
+    if transaction.meta.status.is_err() {
         bail!("refusing event projection from a failed transaction");
     }
+    // The signed message stays in its original version. Only the status
+    // metadata needs the RPC shape shared by the CPI and program-log readers.
+    let meta = UiTransactionStatusMeta::from(transaction.meta.clone());
     require_complete_transports(&meta.inner_instructions, &meta.log_messages)?;
-
-    let EncodedTransaction::Json(ui_transaction) = &transaction.transaction.transaction else {
-        bail!("expected JSON-encoded transaction");
-    };
-    if ui_transaction.signatures.first().map(String::as_str) != Some(signature) {
-        bail!("transaction signature mismatch");
-    }
-    let UiMessage::Raw(message) = &ui_transaction.message else {
-        bail!("expected raw (non-parsed) transaction message");
-    };
-    if message
-        .address_table_lookups
-        .as_ref()
-        .is_some_and(|tables| !tables.is_empty())
-        && !matches!(meta.loaded_addresses, OptionSerializer::Some(_))
-    {
-        bail!("loaded account addresses missing for versioned transaction");
-    }
-
-    // The full key space: static keys, then the lookup-table loads in the
-    // order the runtime appends them (writable before readonly).
-    let mut account_keys: Vec<String> = message.account_keys.clone();
-    if let OptionSerializer::Some(loaded) = &meta.loaded_addresses {
-        account_keys.extend(loaded.writable.iter().cloned());
-        account_keys.extend(loaded.readonly.iter().cloned());
-    }
+    let account_keys: Vec<String> = transaction
+        .account_keys()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
 
     let context = TransactionObservationContext {
-        transaction_signature: signature.to_owned(),
+        transaction_signature: signature.clone(),
         slot,
         blockhash: observed.blockhash.to_owned(),
         parent_slot: observed.parent_slot,
@@ -122,7 +100,7 @@ pub fn decode_transaction(
     let mut events = Vec::new();
     let mut orders = Vec::new();
     let programs = message
-        .instructions
+        .instructions()
         .iter()
         .map(|instruction| {
             account_keys
@@ -136,7 +114,7 @@ pub fn decode_transaction(
     };
     let outer_indices = root_instruction_indices(logs, &programs)?;
     let outcomes = invocation_outcomes(logs, &outer_indices)?;
-    for (index, instruction) in message.instructions.iter().enumerate() {
+    for (index, instruction) in message.instructions().iter().enumerate() {
         let program = account_keys
             .get(instruction.program_id_index as usize)
             .context("invalid instruction program index")?;
@@ -145,7 +123,12 @@ pub fn decode_transaction(
         {
             if let Some(order) = crate::orders::decode(
                 decoder,
-                instruction,
+                &UiCompiledInstruction {
+                    program_id_index: instruction.program_id_index,
+                    accounts: instruction.accounts.clone(),
+                    data: bs58::encode(&instruction.data).into_string(),
+                    stack_height: None,
+                },
                 &account_keys,
                 vec![u16::try_from(index)?],
             )? {
@@ -199,20 +182,6 @@ pub fn decode_transaction(
 
     // `Program data:` logs. Top-level invokes map 1:1 to message instructions.
     if let OptionSerializer::Some(logs) = &meta.log_messages {
-        // Compute-budget/precompile instructions may emit no invocation logs.
-        // Match each root invocation to the ordered message program ids instead
-        // of treating the nth log root as the nth transaction instruction.
-        let programs: Vec<&str> = message
-            .instructions
-            .iter()
-            .map(|instruction| {
-                account_keys
-                    .get(instruction.program_id_index as usize)
-                    .map(String::as_str)
-                    .context("invalid outer instruction program index")
-            })
-            .collect::<Result<_>>()?;
-        let outer_indices = root_instruction_indices(logs, &programs)?;
         let mut required_roots: Vec<u16> = programs
             .iter()
             .enumerate()

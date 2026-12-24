@@ -21,7 +21,7 @@ sqlx = { version = "0.6", features = ["runtime-tokio-rustls", "postgres", "chron
 solana-client = { workspace = true }
 solana-instruction = { workspace = true }
 solana-account-decoder-client-types = { workspace = true }
-solana-transaction = { workspace = true }
+solana-transaction = { workspace = true, features = ["verify"] }
 solana-transaction-status = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-signature = { workspace = true }

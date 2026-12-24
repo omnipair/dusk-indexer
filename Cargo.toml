@@ -72,11 +72,13 @@ solana-client = "~2.2"
 solana-clock = "~2.2"
 solana-hash = "~2.2"
 solana-instruction = { version = "~2.2", default-features = false }
-solana-message = "~2.2"
+solana-message = "6"
 solana-program = "~2.2"
 solana-pubkey = { version = "~2.2", features = ["serde", "borsh", "curve25519"] }
 solana-signature = { version = "~2.2", features = ["rand"] }
 solana-sha256-hasher = "~2.2"
-solana-transaction = "~2.2"
+# Helius and the RPC client still expose 2.2 status metadata. Decode the
+# signed bytes separately with the SDK that knows the v1 wire format.
+solana-transaction = { version = "6", features = ["wincode"] }
 solana-transaction-context = "~2.2"
 solana-transaction-status = "~2.2"

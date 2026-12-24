@@ -1,8 +1,5 @@
-//! Streamed transactions to persisted events and orders.
-//!
-//! Each transaction is decoded whole with the pinned IDL — event-CPI inner
-//! instructions and `Program data:` logs — so the processor re-encodes
-//! Carbon's transaction into the RPC shape that decoder reads.
+//! Streamed and replayed transactions share the same native versioned message,
+//! status metadata, pinned IDL decoder and persistence path.
 
 use {
     crate::{
@@ -10,10 +7,11 @@ use {
         identity::PinnedDeployments,
         orders, persist,
     },
-    anyhow::{anyhow, Context as _, Result},
+    anyhow::Result,
     async_trait::async_trait,
     carbon_core::{
         collection::InstructionDecoderCollection,
+        datasource::TransactionUpdate,
         error::CarbonResult,
         instruction::DecodedInstruction,
         metrics::MetricsCollection,
@@ -22,11 +20,8 @@ use {
     },
     chrono::{DateTime, TimeZone, Utc},
     dusk_indexer_foundation::{decoder::PinnedIdlDecoder, Commitment},
-    solana_transaction::versioned::VersionedTransaction,
-    solana_transaction_status::{
-        EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding,
-        VersionedTransactionWithStatusMeta,
-    },
+    solana_signature::Signature,
+    solana_transaction_status::EncodedConfirmedTransactionWithStatusMeta,
     sqlx::PgPool,
     std::{sync::Arc, time::Duration},
     tokio::sync::Mutex,
@@ -96,9 +91,7 @@ impl DuskTransactionProcessor {
         &self,
         transaction: &TransactionMetadata,
     ) -> Option<solana_pubkey::Pubkey> {
-        let loaded = &transaction.meta.loaded_addresses;
-        let mut keys = transaction.message.static_account_keys().to_vec();
-        keys.extend(loaded.writable.iter().chain(&loaded.readonly));
+        let keys = transaction.account_keys();
         let top = transaction
             .message
             .instructions()
@@ -137,8 +130,7 @@ impl DuskTransactionProcessor {
         let signature = transaction.signature.to_string();
         let observed = extract::decode_transaction(
             &self.decoder,
-            &signature,
-            &encode_transaction(transaction)?,
+            transaction,
             &ObservationSource {
                 blockhash: STREAM_BLOCKHASH,
                 parent_slot: None,
@@ -267,62 +259,18 @@ fn event_time(block_time: Option<i64>, arrived: DateTime<Utc>) -> DateTime<Utc> 
         .unwrap_or(arrived)
 }
 
-/// An RPC transaction (base64) in Carbon's form, converted as the Helius
-/// datasource converts a streamed one.
-pub fn metadata_from_rpc(
-    fetched: &EncodedConfirmedTransactionWithStatusMeta,
-) -> Result<TransactionMetadata> {
-    let transaction = fetched
-        .transaction
-        .transaction
-        .decode()
-        .context("transaction is not binary-encoded")?;
-    let meta = carbon_core::transformers::transaction_metadata_from_original_meta(
-        fetched
-            .transaction
-            .meta
-            .clone()
-            .context("transaction has no meta")?,
-    )
-    .map_err(|error| anyhow!("converting transaction meta: {error:?}"))?;
-    Ok(TransactionMetadata {
-        slot: fetched.slot,
-        signature: *transaction
-            .signatures
-            .first()
-            .context("transaction has no signature")?,
-        fee_payer: *transaction
-            .message
-            .static_account_keys()
-            .first()
-            .context("transaction has no fee payer")?,
-        meta,
-        message: transaction.message.clone(),
-        block_time: fetched.block_time,
-        block_hash: None,
-    })
-}
-
-/// Carbon's decoded transaction back to the JSON RPC form the pinned decoder
-/// reads. Only the first signature is kept; the decoder checks exactly that
-/// one.
-pub fn encode_transaction(
-    transaction: &TransactionMetadata,
-) -> Result<EncodedConfirmedTransactionWithStatusMeta> {
-    let encoded = VersionedTransactionWithStatusMeta {
-        transaction: VersionedTransaction {
-            signatures: vec![transaction.signature],
-            message: transaction.message.clone(),
-        },
-        meta: transaction.meta.clone(),
-    }
-    .encode(UiTransactionEncoding::Json, Some(0), false)
-    .map_err(|error| anyhow!("encoding streamed transaction: {error:?}"))?;
-    Ok(EncodedConfirmedTransactionWithStatusMeta {
-        slot: transaction.slot,
-        transaction: encoded,
-        block_time: transaction.block_time,
-    })
+/// Check the signature requested from RPC against the signed transaction
+/// before handing it to the same Carbon conversion used by the stream.
+pub fn update_from_rpc(
+    signature: Signature,
+    fetched: EncodedConfirmedTransactionWithStatusMeta,
+) -> Result<TransactionUpdate> {
+    Ok(TransactionUpdate::from_encoded(
+        signature,
+        fetched.slot,
+        fetched.block_time,
+        fetched.transaction,
+    )?)
 }
 
 #[cfg(test)]
@@ -380,11 +328,18 @@ mod tests {
             serde_json::from_value(source).unwrap();
         let mut streamed = TransactionMetadata {
             block_time: None,
-            ..metadata_from_rpc(&fixture).unwrap()
+            ..update_from_rpc(
+                expected["signature"].as_str().unwrap().parse().unwrap(),
+                fixture,
+            )
+            .unwrap()
+            .try_into()
+            .unwrap()
         };
         let keys = match &mut streamed.message {
             solana_message::VersionedMessage::Legacy(message) => &mut message.account_keys,
             solana_message::VersionedMessage::V0(message) => &mut message.account_keys,
+            solana_message::VersionedMessage::V1(message) => &mut message.account_keys,
         };
         for key in keys {
             if key.to_string() == original_id {
@@ -400,8 +355,7 @@ mod tests {
         let decoder = PinnedIdlDecoder::new("mainnet-beta").unwrap();
         let observed = extract::decode_transaction(
             &decoder,
-            &signature,
-            &encode_transaction(&streamed).unwrap(),
+            &streamed,
             &ObservationSource {
                 blockhash: STREAM_BLOCKHASH,
                 parent_slot: None,

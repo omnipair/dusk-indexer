@@ -70,9 +70,22 @@ pub struct TransactionMetadata {
     pub signature: Signature,
     pub fee_payer: Pubkey,
     pub meta: solana_transaction_status::TransactionStatusMeta,
-    pub message: solana_program::message::VersionedMessage,
+    pub message: solana_message::VersionedMessage,
     pub block_time: Option<i64>,
     pub block_hash: Option<Hash>,
+}
+
+impl TransactionMetadata {
+    /// Static keys followed by the runtime's writable and readonly v0 loads.
+    pub fn account_keys(&self) -> Vec<Pubkey> {
+        let loaded = &self.meta.loaded_addresses;
+        self.message
+            .static_account_keys()
+            .iter()
+            .map(|key| Pubkey::new_from_array(key.to_bytes()))
+            .chain(loaded.writable.iter().chain(&loaded.readonly).copied())
+            .collect()
+    }
 }
 
 /// Tries convert transaction update into the metadata.
@@ -105,11 +118,12 @@ impl TryFrom<crate::datasource::TransactionUpdate> for TransactionMetadata {
         Ok(TransactionMetadata {
             slot: value.slot,
             signature: value.signature,
-            fee_payer: *accounts
+            fee_payer: accounts
                 .first()
+                .map(|address| Pubkey::new_from_array(address.to_bytes()))
                 .ok_or(crate::error::Error::MissingFeePayer)?,
-            meta: value.meta.clone(),
-            message: value.transaction.message.clone(),
+            meta: value.meta,
+            message: value.transaction.message,
             block_time: value.block_time,
             block_hash: value.block_hash,
         })
@@ -181,9 +195,9 @@ impl<T: InstructionDecoderCollection, U> TransactionPipe<T, U> {
     pub fn new(
         schema: Option<TransactionSchema<T>>,
         processor: impl Processor<InputType = TransactionProcessorInputType<T, U>>
-        + Send
-        + Sync
-        + 'static,
+            + Send
+            + Sync
+            + 'static,
         filters: Vec<Box<dyn Filter + Send + Sync + 'static>>,
     ) -> Self {
         log::trace!(

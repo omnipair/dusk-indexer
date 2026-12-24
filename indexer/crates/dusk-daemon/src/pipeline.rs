@@ -7,7 +7,10 @@ use {
         processors::{DuskInstructions, DuskTransactionProcessor},
     },
     anyhow::{bail, Result},
-    carbon_core::pipeline::{Pipeline, ShutdownStrategy},
+    carbon_core::{
+        pipeline::{Pipeline, ShutdownStrategy},
+        wire::MAX_TRANSACTION_VERSION,
+    },
     carbon_helius_atlas_ws_datasource::{Filters, HeliusWebsocket},
     carbon_log_metrics::LogMetrics,
     carbon_prometheus_metrics::PrometheusMetrics,
@@ -47,7 +50,7 @@ pub fn helius_datasource(api_key: &str, cluster: &str) -> Result<HeliusWebsocket
                 encoding: Some(UiEnhancedTransactionEncoding::Base64),
                 transaction_details: Some(TransactionDetails::Full),
                 show_rewards: None,
-                max_supported_transaction_version: Some(0),
+                max_supported_transaction_version: Some(MAX_TRANSACTION_VERSION),
             },
         }),
     };
