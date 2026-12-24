@@ -5,20 +5,20 @@
  * The band edges come from `concentrated_curve_cache` (sqrt prices, squared
  * back to prices). The center moves toward `price_ema_e18` one controller step
  * at a time, and only when the protected recenter reserve funds that step;
- * `deferred_controller_target` names the pending step. `last_adjustment_slot`
- * is written only when the center moves.
+ * `deferred_controller_target` names the pending step. The account does not
+ * say when the center last moved: `last_adjustment_slot` is written by every
+ * decision, refused ones included. The move is dated from the surcharges the
+ * reserve kept since (duskRecenterMove).
  *
  * What the reserve must hold for a step is the program's own rule. It is not
  * re-derived here: `funding` comes from running the program on a captured bank
  * (duskRecenterFunding), and stays null until such a run answers.
  */
-import type { Connection } from '@solana/web3.js';
 import { cache } from '../utils/cache';
-import { oracleReportAccounts } from './duskOraclePolicy';
-import type { IndexedOraclePolicy } from './duskOraclePolicy';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
-import type { RecenterFunding } from './duskRecenterFunding';
-import type { FrozenRecenterFunding, RecenterFundingSelection } from './duskRecenterFundingEngine';
+import type { RecenterFunding, RecenterFundingSelection } from './duskRecenterFunding';
+import type { FrozenRecenterFunding } from './duskRecenterFundingEngine';
+import type { RecenterMove } from './duskRecenterMove';
 import { PRICE_SCALE, priceE18Field, priceNadFromE18 } from './duskPriceScale';
 
 const NAD = 1_000_000_000n;
@@ -35,6 +35,7 @@ export interface ConcentratedCurveProjection {
   centerPriceE18: string;
   centerTargetPriceE18: string;
   lastTradePriceE18: string;
+  /** The center's last funded move; 0 and null while no record dates it. */
   lastRecenterSlot: number;
   lastRecenterAt: string | null;
   band: {
@@ -94,7 +95,6 @@ export function projectConcentratedCurve(marketAccount: unknown, sourceSlot: num
   const target = priceE18Field(amm, 'priceEma', 'price_ema') ?? 0n;
   const lastTrade = priceE18Field(amm, 'lastTradePrice', 'last_trade_price') ?? 0n;
   if (center === 0n || target === 0n || lastTrade === 0n) return null;
-  const lastRecenterSlot = Number(integer(field(amm, 'lastAdjustmentSlot', 'last_adjustment_slot'), 'last_adjustment_slot'));
   const pending = field(amm, 'deferredControllerTarget', 'deferred_controller_target');
   const reserve = (side: 'base' | 'quote') => integer(
     field(field(field(marketAccount, `${side}Side`, `${side}_side`), 'reserves'), 'protectedRecenterReserve', 'protected_recenter_reserve'),
@@ -109,7 +109,7 @@ export function projectConcentratedCurve(marketAccount: unknown, sourceSlot: num
     centerPriceE18: center.toString(),
     centerTargetPriceE18: target.toString(),
     lastTradePriceE18: lastTrade.toString(),
-    lastRecenterSlot,
+    lastRecenterSlot: 0,
     lastRecenterAt: null,
     band: {
       coreLowerPriceNad: priceNadFromE18(coreLower).toString(),
@@ -137,20 +137,30 @@ export function projectConcentratedCurve(marketAccount: unknown, sourceSlot: num
   };
 }
 
-type BlockTimeSource = Pick<Connection, 'getBlockTime'>;
+const moves = new Map<string, RecenterMove & { center: string }>();
 
-/** When the center last moved. A slot's time never changes, so it is cached
- * for the process; a lookup that fails leaves the time unknown, never the read. */
-export async function withRecenterTime<T extends Record<string, unknown>>(payload: T, rpc: () => BlockTimeSource): Promise<T> {
+/** Dates the center's last funded move. A center keeps its move until it moves
+ * again, so an answer is kept per center; until one is found it is looked up at
+ * most once a minute. A lookup that fails leaves it unknown, never the read. */
+export async function withRecenterMove<T extends Record<string, unknown>>(payload: T,
+  read?: (market: string, reserve: ConcentratedCurveProjection['recenterReserve']) => Promise<RecenterMove | null>): Promise<T> {
   const curve = payload.concentratedCurve as ConcentratedCurveProjection | null | undefined;
-  if (!curve || curve.lastRecenterSlot <= 0) return payload;
-  const seconds = await cache.getOrSet(`dusk:block_time:${curve.lastRecenterSlot}`, 7 * 24 * 60 * 60 * 1000,
-    () => rpc().getBlockTime(curve.lastRecenterSlot)).catch(() => null);
-  if (seconds === null || !Number.isSafeInteger(seconds) || seconds <= 0) return payload;
-  return { ...payload, concentratedCurve: { ...curve, lastRecenterAt: new Date(seconds * 1000).toISOString() } };
+  if (!curve) return payload;
+  const market = String(payload.marketAddress), center = curve.centerPriceE18;
+  let move: RecenterMove | null | undefined = moves.get(market)?.center === center ? moves.get(market) : null;
+  if (!move) {
+    // Wrapped, because the cache keeps no bare null and "not found" must wait its minute too.
+    const looked = await cache.getOrSet(`dusk:recenter_move:${market}:${center}`, 60_000, async () => ({
+      move: await (read ?? (await import('./duskRecenterMove')).readLastFundedRecenter)(market, curve.recenterReserve)
+        .catch((error: unknown) => { console.warn('Recenter move read failed', error instanceof Error ? error.message : error); return null; }) }));
+    move = looked.move;
+    if (!move) return payload;
+    moves.set(market, { ...move, center });
+  }
+  return { ...payload, concentratedCurve: { ...curve, lastRecenterSlot: move.slot, lastRecenterAt: move.at } };
 }
 
-type CaptureFunding = (selection: Omit<RecenterFundingSelection, 'payer'>, minimumSourceSlot: number,
+type CaptureFunding = (market: Omit<RecenterFundingSelection, 'payer'>, minimumSourceSlot: number,
   deployment: DuskDeploymentEnvelope) => Promise<FrozenRecenterFunding>;
 
 /** A program search walks up to 64 steps, so each market runs one at most once a minute. */
@@ -164,7 +174,7 @@ const running = new Set<string>();
  * this placement shows, and starts a fresh search in the background when the
  * last one is a minute old. A read never waits for, or fails on, a search.
  */
-export function withRecenterFunding<T extends Record<string, unknown>>(payload: T, deployment: () => Promise<DuskDeploymentEnvelope>,
+export function withRecenterFunding<T extends Record<string, unknown>>(payload: T, marketAccount: unknown, deployment: () => Promise<DuskDeploymentEnvelope>,
   capture?: CaptureFunding, now: () => number = Date.now): T {
   const curve = payload.concentratedCurve as ConcentratedCurveProjection | null | undefined;
   if (!curve || (curve.nextStep === null && curve.centerPriceE18 === curve.centerTargetPriceE18)) return payload;
@@ -172,21 +182,26 @@ export function withRecenterFunding<T extends Record<string, unknown>>(payload: 
   if (!running.has(market) && now() - (attempts.get(market) ?? -Infinity) >= FUNDING_REFRESH_MS) {
     running.add(market);
     attempts.set(market, now());
-    const selection = { market, baseMint: String(payload.baseMint), quoteMint: String(payload.quoteMint),
-      oracleAccounts: oracleReportAccounts((payload.oraclePolicy ?? null) as IndexedOraclePolicy | null) };
+    const side = (name: 'base' | 'quote') => field(marketAccount, `${name}Side`, `${name}_side`);
+    const vault = (name: 'base' | 'quote') => String(field(field(marketAccount, `${name}HlpVault`, `${name}_hlp_vault`), 'srlpVault', 'srlp_vault'));
+    const selection = { market, baseMint: String(field(side('base'), 'assetMint', 'asset_mint')), quoteMint: String(field(side('quote'), 'assetMint', 'asset_mint')),
+      baseVault: String(field(side('base'), 'reserveVault', 'reserve_vault')), quoteVault: String(field(side('quote'), 'reserveVault', 'reserve_vault')),
+      srlpMint: String(field(marketAccount, 'srlpMint', 'srlp_mint')), baseHlpSrlpVault: vault('base'), quoteHlpSrlpVault: vault('quote') };
     void (async () => {
       const search = capture ?? (await import('./duskRecenterFundingCapture')).captureRecenterFunding;
       const result = await search(selection, curve.sourceSlot, await deployment());
       if (result.market === market) fundings.set(market, result);
-    })().catch(() => undefined).finally(() => running.delete(market));
+    })().catch((error: unknown) => console.warn('Recenter funding search failed', error instanceof Error ? error.message : error))
+      .finally(() => running.delete(market));
   }
   const known = fundings.get(market);
   if (!known?.funding || known.centerPriceE18 !== curve.centerPriceE18) return payload;
   return { ...payload, concentratedCurve: { ...curve, funding: { ...known.funding, sourceSlot: known.slot } } };
 }
 
-/** Test seam: forget every search. */
+/** Test seam: forget every search and move. */
 export function resetRecenterFunding() {
+  moves.clear();
   fundings.clear();
   attempts.clear();
   running.clear();

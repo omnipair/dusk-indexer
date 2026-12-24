@@ -1,5 +1,5 @@
 import { projectBorrowController } from './duskBorrowController';
-import { projectConcentratedCurve, withRecenterFunding, withRecenterTime } from './duskConcentratedCurve';
+import { projectConcentratedCurve, withRecenterFunding, withRecenterMove } from './duskConcentratedCurve';
 import { withBorrowRateOutlook } from './duskBorrowRateOutlook';
 import { marketAccountLayout, marketLayoutVersion } from './duskProtocolSchema';
 import { projectOraclePolicy, oracleReportAccounts } from './duskOraclePolicy';
@@ -549,7 +549,7 @@ export async function marketPayload(
     process.env.DUSK_PREVIEW_PAYER?.trim() || envelope.programUpgradeAuthority);
   const projected = await withProviderDisplayPrices(projectMarketSnapshot(snapshot,undefined,capacities),envelope.deploymentIdentitySha256);
   const fullEnvelope = async () => ('programBinarySha256' in envelope ? envelope as DuskDeploymentEnvelope : deploymentEnvelope());
-  const placed = withRecenterFunding(await withRecenterTime(projected,() => initializeRuntime().connection),fullEnvelope);
+  const placed = withRecenterFunding(await withRecenterMove(projected),marketAccount,fullEnvelope);
   const outlooked = withBorrowRateOutlook(placed,marketAccount,fullEnvelope);
   const withHlp = await withHlpRates(outlooked,envelope.deploymentIdentitySha256);
   const { withTrancheRates } = await import('./duskTrancheRates');

@@ -12,8 +12,24 @@
  */
 import type { Idl } from '@coral-xyz/anchor';
 import { BorshCoder } from '@coral-xyz/anchor';
+import { PublicKey } from '@solana/web3.js';
 
 export type RecenterAsset = 'base' | 'quote';
+
+/** The market's own accounts a swap names, and the read-only key that trades. */
+export interface RecenterFundingSelection {
+  market: string; baseMint: string; quoteMint: string; baseVault: string; quoteVault: string;
+  srlpMint: string; baseHlpSrlpVault: string; quoteHlpSrlpVault: string; payer: string;
+}
+
+/** Every account the run reads from the chain. */
+export function recenterRunAccounts(selection: RecenterFundingSelection, programId: string): string[] {
+  return [selection.market, futarchyAuthority(programId), selection.baseMint, selection.quoteMint, selection.baseVault,
+    selection.quoteVault, selection.srlpMint, selection.baseHlpSrlpVault, selection.quoteHlpSrlpVault];
+}
+export const programAddress = (seed: string, programId: string) =>
+  PublicKey.findProgramAddressSync([Buffer.from(seed)], new PublicKey(programId))[0].toBase58();
+export const futarchyAuthority = (programId: string) => programAddress('futarchy_authority', programId);
 
 /** Byte offsets of the fields a run reads and writes, discriminator included. */
 export interface RecenterFieldOffsets {

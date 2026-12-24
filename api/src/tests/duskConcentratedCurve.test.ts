@@ -5,7 +5,7 @@ import { BorshCoder,BN } from '@coral-xyz/anchor';
 import type { Market } from '@omnipair/dusk-sdk';
 import { portfolioFixture } from './duskPortfolioFixtures';
 import { duskRawIdl } from '../services/duskMarketSimulation';
-import { projectConcentratedCurve, resetRecenterFunding, withRecenterFunding, withRecenterTime } from '../services/duskConcentratedCurve';
+import { projectConcentratedCurve, resetRecenterFunding, withRecenterFunding, withRecenterMove } from '../services/duskConcentratedCurve';
 import { cache } from '../utils/cache';
 
 const n = (value: string|number) => new BN(String(value));
@@ -44,7 +44,8 @@ test('places the band, center, target and pending step from the account',() => {
     centerPriceE18: '136654049000000000',
     centerTargetPriceE18: '91171309000000000',
     lastTradePriceE18: '89271834000000000',
-    lastRecenterSlot: 475348439,
+    // The account's last decision slot is not a move, so it is never reported as one.
+    lastRecenterSlot: 0,
     lastRecenterAt: null,
     // sqrt² / 1e18, as the curve uses them, and that floored to NAD
     band: { coreLowerPriceNad: '133321023',coreUpperPriceNad: '140070399',
@@ -88,33 +89,41 @@ test('places nothing before the curve is built',() => {
   assert.equal(projectConcentratedCurve(unbuilt,1),null);
 });
 
-test('dates the last recenter from its slot, once, and never fails the read on it',async () => {
+test('dates the last funded move once per center, and never fails the read on it',async () => {
+  resetRecenterFunding();
   const curve = projectConcentratedCurve(stranded(),1)!;
-  cache.delete(`dusk:block_time:${curve.lastRecenterSlot}`);
-  let calls = 0;
-  const rpc = () => ({ getBlockTime: async (slot: number) => {
-    calls++;
-    assert.equal(slot,475348439);
-    return 1795953222;
-  } });
-  const first = await withRecenterTime({ concentratedCurve: curve },rpc);
-  assert.equal((first.concentratedCurve as typeof curve).lastRecenterAt,'2026-11-29T11:53:42.000Z');
-  await withRecenterTime({ concentratedCurve: curve },rpc);
-  assert.equal(calls,1);
-  const failing = { ...curve,lastRecenterSlot: 475348440 };
-  const unknown = await withRecenterTime({ concentratedCurve: failing },() => ({ getBlockTime: async () => {
-    throw new Error('slot not available');
-  } }));
-  assert.equal((unknown.concentratedCurve as typeof curve).lastRecenterAt,null);
+  const at = (market: string,center = curve.centerPriceE18) => ({ marketAddress: market,concentratedCurve: { ...curve,centerPriceE18: center } });
+  const placed = (payload: { concentratedCurve: unknown }) => {
+    const { lastRecenterSlot,lastRecenterAt } = payload.concentratedCurve as typeof curve;
+    return [lastRecenterSlot,lastRecenterAt];
+  };
+  const calls: unknown[][] = [];
+  const read = async (...args: unknown[]) => { calls.push(args); return { slot: 475348439,at: '2026-11-29T11:53:42.000Z' }; };
+  assert.deepEqual(placed(await withRecenterMove(at('dated'),read)),[475348439,'2026-11-29T11:53:42.000Z']);
+  assert.deepEqual(calls,[['dated',{ baseRaw: '186',quoteRaw: '248593' }]]);
+  // The reserve keeps filling at the same center: the move stays, with no second lookup.
+  await withRecenterMove(at('dated'),read);
+  assert.equal(calls.length,1);
+  // A new center is a new move.
+  await withRecenterMove(at('dated','131884453000000000'),read);
+  assert.equal(calls.length,2);
+  let missed = 0;
+  const unmatched = async () => { missed++; return null; };
+  assert.deepEqual(placed(await withRecenterMove(at('unmatched'),unmatched)),[0,null]);
+  await withRecenterMove(at('unmatched'),unmatched);
+  assert.equal(missed,1);
+  assert.deepEqual(placed(await withRecenterMove(at('failing'),async () => { throw new Error('database unavailable'); })),[0,null]);
   const cpmm = { concentratedCurve: null };
-  assert.equal(await withRecenterTime(cpmm,rpc),cpmm);
+  assert.equal(await withRecenterMove(cpmm,read),cpmm);
 });
 
 test('attaches the program search for the same center, refreshing at most once a minute in the background',async () => {
   resetRecenterFunding();
   const curve = projectConcentratedCurve(stranded(),477449114)!;
-  const payload = { marketAddress: 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795',baseMint: 'base-mint',quoteMint: 'quote-mint',
-    oraclePolicy: null,concentratedCurve: curve };
+  const payload = { marketAddress: 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795',concentratedCurve: curve };
+  // Raw decodes are snake_case and SDK decodes camelCase; both name the swap's accounts.
+  const account = { srlp_mint: 'srlp',base_side: { asset_mint: 'base-mint',reserve_vault: 'base-vault' },
+    quoteSide: { assetMint: 'quote-mint',reserveVault: 'quote-vault' },base_hlp_vault: { srlp_vault: 'base-hlp' },quoteHlpVault: { srlpVault: 'quote-hlp' } };
   const deployment = async () => ({ programId: 'program' }) as never;
   const funding = { asset: 'quote' as const,nextStepRaw: '3973840',walkSteps: 26,walkRaw: '35209021',
     walkEndCenterPriceNad: '91181179',walkEndCenterPriceE18: '91181179000000000',complete: true };
@@ -129,18 +138,19 @@ test('attaches the program search for the same center, refreshing at most once a
   let clock = 1_000_000;
   const now = () => clock;
   // The first read never waits for the search.
-  assert.equal(withRecenterFunding(payload,deployment,capture,now),payload);
+  assert.equal(withRecenterFunding(payload,account,deployment,capture,now),payload);
   await settled;
   await new Promise((done) => setImmediate(done));
-  assert.deepEqual(calls[0].slice(0,2),[{ market: payload.marketAddress,baseMint: 'base-mint',quoteMint: 'quote-mint',oracleAccounts: [] },477449114]);
-  const attached = withRecenterFunding(payload,deployment,capture,now);
+  assert.deepEqual(calls[0].slice(0,2),[{ market: payload.marketAddress,baseMint: 'base-mint',quoteMint: 'quote-mint',
+    baseVault: 'base-vault',quoteVault: 'quote-vault',srlpMint: 'srlp',baseHlpSrlpVault: 'base-hlp',quoteHlpSrlpVault: 'quote-hlp' },477449114]);
+  const attached = withRecenterFunding(payload,account,deployment,capture,now);
   assert.deepEqual((attached.concentratedCurve as typeof curve).funding,{ ...funding,sourceSlot: 477449120 });
   assert.equal(calls.length,1);
   // Another center: that search answers a different step.
   const moved = { ...payload,concentratedCurve: { ...curve,centerPriceNad: '131884453',centerPriceE18: '131884453000000000' } };
-  assert.equal((withRecenterFunding(moved,deployment,capture,now).concentratedCurve as typeof curve).funding,null);
+  assert.equal((withRecenterFunding(moved,account,deployment,capture,now).concentratedCurve as typeof curve).funding,null);
   clock += 60_000;
-  withRecenterFunding(payload,deployment,capture,now);
+  withRecenterFunding(payload,account,deployment,capture,now);
   await new Promise((done) => setImmediate(done));
   assert.equal(calls.length,2);
 });
@@ -148,16 +158,16 @@ test('attaches the program search for the same center, refreshing at most once a
 test('a failed search leaves funding unknown and waits a minute to retry; a market on target is never searched',async () => {
   resetRecenterFunding();
   const curve = projectConcentratedCurve(stranded(),1)!;
-  const payload = { marketAddress: 'market',baseMint: 'b',quoteMint: 'q',oraclePolicy: null,concentratedCurve: curve };
+  const payload = { marketAddress: 'market',concentratedCurve: curve };
   let calls = 0,clock = 0;
   const failing = async () => { calls++; throw new Error('bank unavailable'); };
-  withRecenterFunding(payload,async () => ({}) as never,failing,() => clock);
+  withRecenterFunding(payload,{},async () => ({}) as never,failing,() => clock);
   await new Promise((done) => setImmediate(done));
-  assert.equal((withRecenterFunding(payload,async () => ({}) as never,failing,() => clock).concentratedCurve as typeof curve).funding,null);
+  assert.equal((withRecenterFunding(payload,{},async () => ({}) as never,failing,() => clock).concentratedCurve as typeof curve).funding,null);
   assert.equal(calls,1);
   const settled = { ...payload,marketAddress: 'settled',concentratedCurve: { ...curve,nextStep: null,
     centerTargetPriceNad: curve.centerPriceNad,centerTargetPriceE18: curve.centerPriceE18 } };
-  withRecenterFunding(settled,async () => ({}) as never,failing,() => clock);
+  withRecenterFunding(settled,{},async () => ({}) as never,failing,() => clock);
   await new Promise((done) => setImmediate(done));
   assert.equal(calls,1);
 });
