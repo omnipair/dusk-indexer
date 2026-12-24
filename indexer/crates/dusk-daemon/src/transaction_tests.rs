@@ -19,7 +19,7 @@ use {
 
 const SWAP: &str = include_str!("../fixtures/swap-mainnet-v1.json");
 const SIGNATURE: &str =
-    "4hrY3AYau4npu4vCTT3SeMr1J5r6YPmYx22S2NE9ETTZF9N4uedadp3yjDdZe2TALqSWSGYfRiHF7pRw3YX8KWd7";
+    "2pzYoAe9zi7z4H9RnNQDcoe4xe8T6EszcgV9miU6A4VQoMBHaRMcTTDy8f9qW2hngL3Tee4S7mRNthksexQFTmw7";
 
 #[test]
 fn mainnet_v1_swap_has_identical_stream_and_replay_events() {
@@ -43,12 +43,12 @@ fn mainnet_v1_swap_has_identical_stream_and_replay_events() {
     live.transaction.verify_and_hash_message().unwrap();
     let streamed = Arc::new(TransactionMetadata::try_from(live.clone()).unwrap());
     let instructions = extract_instructions_with_metadata(&streamed, &live).unwrap();
-    assert_eq!(instructions.len(), 19);
+    assert_eq!(instructions.len(), 16);
     let replay = processors::update_from_rpc(SIGNATURE.parse().unwrap(), rpc).unwrap();
     let replayed = TransactionMetadata::try_from(replay).unwrap();
     assert_eq!(streamed.message, replayed.message);
     assert_eq!(streamed.block_time, None);
-    assert_eq!(replayed.block_time, Some(1797879732));
+    assert_eq!(replayed.block_time, Some(1798083111));
 
     let decoder = PinnedIdlDecoder::new("mainnet-beta").unwrap();
     let decode = |tx: &TransactionMetadata| {
@@ -73,7 +73,6 @@ fn mainnet_v1_swap_has_identical_stream_and_replay_events() {
             "BorrowInterestAccrued",
             "BorrowInterestAccrued",
             "BorrowInterestPaid",
-            "BorrowInterestPaid",
             "HlpRebalanced",
             "SwapExecuted",
         ]
@@ -84,20 +83,20 @@ fn mainnet_v1_swap_has_identical_stream_and_replay_events() {
         .events
         .iter()
         .zip(&recovered.events)
-        .zip([0, 1, 3, 5, 8, 9])
+        .zip([0, 1, 3, 6, 7])
     {
         let key = &event.observation.key;
-        assert_eq!(event.observation.slot, 484310002);
+        assert_eq!(event.observation.slot, 485249363);
         assert_eq!(key.transaction_signature, SIGNATURE);
-        assert_eq!(key.instruction_path, [0, 1, child]);
+        assert_eq!(key.instruction_path, [1, 0, child]);
         assert_eq!(key.event_ordinal, 0);
         assert_eq!(key, &replay.observation.key);
         assert_eq!(event.raw_event, replay.raw_event);
         assert_eq!(event.decoded_fields, replay.decoded_fields);
     }
     assert_eq!(
-        observed.events[5].decoded_fields.as_ref().unwrap()["amount_in"],
-        "3887014"
+        observed.events[4].decoded_fields.as_ref().unwrap()["amount_in"],
+        "1033723"
     );
 }
 
