@@ -33,11 +33,17 @@ test('the last funded move is the swap the reserve has been filling since',{ ski
   await swap(900_500_012,0,'6');
   await swap(900_500_013,1,'9007199254740993');
   await swap(900_500_014,1,'999',key(240));
-  const at = (baseRaw: string,quoteRaw: string,of = market) => readLastFundedRecenter(of,{ baseRaw,quoteRaw },client);
+  const at = (baseRaw: string,quoteRaw: string,of = market,slot = 900_500_100) => readLastFundedRecenter(of,{ baseRaw,quoteRaw },slot,client);
+  const move = { slot: 900_500_010,at: '2026-12-24T00:00:10.000Z' };
 
-  assert.deepEqual(await at('6','9007199254741018'),{ slot: 900_500_010,at: '2026-12-24T00:00:10.000Z' });
-  // A stream still catching up, or a reserve filled another way: unknown, not a guess.
-  assert.equal(await at('6','9007199254741019'),null);
+  assert.deepEqual(await at('6','9007199254741018'),move);
+  // Swaps after the read's slot are not in its reserve.
+  assert.deepEqual(await at('6','25',market,900_500_012),move);
+  // The stream dropped a swap: its share of the reserve is missing, up to one percent.
+  assert.deepEqual(await at('6','9098181065394967'),move);
+  // More than that, on either side, is a stream catching up or a reserve filled another way: unknown, not a guess.
+  assert.equal(await at('6','9098181065395000'),null);
+  assert.equal(await at('7','9007199254741018'),null);
   // A reserve nothing has emptied since the first swap has never funded a move.
   assert.equal(await at('76','9007199254741418'),null);
   assert.equal(await at('0','999',key(240)),null);

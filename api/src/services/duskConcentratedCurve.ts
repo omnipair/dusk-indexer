@@ -143,7 +143,7 @@ const moves = new Map<string, RecenterMove & { center: string }>();
  * again, so an answer is kept per center; until one is found it is looked up at
  * most once a minute. A lookup that fails leaves it unknown, never the read. */
 export async function withRecenterMove<T extends Record<string, unknown>>(payload: T,
-  read?: (market: string, reserve: ConcentratedCurveProjection['recenterReserve']) => Promise<RecenterMove | null>): Promise<T> {
+  read?: (market: string, reserve: ConcentratedCurveProjection['recenterReserve'], sourceSlot: number) => Promise<RecenterMove | null>): Promise<T> {
   const curve = payload.concentratedCurve as ConcentratedCurveProjection | null | undefined;
   if (!curve) return payload;
   const market = String(payload.marketAddress), center = curve.centerPriceE18;
@@ -151,7 +151,7 @@ export async function withRecenterMove<T extends Record<string, unknown>>(payloa
   if (!move) {
     // Wrapped, because the cache keeps no bare null and "not found" must wait its minute too.
     const looked = await cache.getOrSet(`dusk:recenter_move:${market}:${center}`, 60_000, async () => ({
-      move: await (read ?? (await import('./duskRecenterMove')).readLastFundedRecenter)(market, curve.recenterReserve)
+      move: await (read ?? (await import('./duskRecenterMove')).readLastFundedRecenter)(market, curve.recenterReserve, curve.sourceSlot)
         .catch((error: unknown) => { console.warn('Recenter move read failed', error instanceof Error ? error.message : error); return null; }) }));
     move = looked.move;
     if (!move) return payload;

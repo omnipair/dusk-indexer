@@ -100,7 +100,7 @@ test('dates the last funded move once per center, and never fails the read on it
   const calls: unknown[][] = [];
   const read = async (...args: unknown[]) => { calls.push(args); return { slot: 475348439,at: '2026-11-29T11:53:42.000Z' }; };
   assert.deepEqual(placed(await withRecenterMove(at('dated'),read)),[475348439,'2026-11-29T11:53:42.000Z']);
-  assert.deepEqual(calls,[['dated',{ baseRaw: '186',quoteRaw: '248593' }]]);
+  assert.deepEqual(calls,[['dated',{ baseRaw: '186',quoteRaw: '248593' },curve.sourceSlot]]);
   // The reserve keeps filling at the same center: the move stays, with no second lookup.
   await withRecenterMove(at('dated'),read);
   assert.equal(calls.length,1);
