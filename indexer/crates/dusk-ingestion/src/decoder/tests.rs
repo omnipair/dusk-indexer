@@ -1899,8 +1899,7 @@ fn parked_payout_withdrawals_and_parked_leverage_closes_decode() {
     for key in [market, position, owner, debt_mint, collateral_mint] {
         payload.extend_from_slice(key.as_ref());
     }
-    // debt_repaid, interest_paid, collateral_sold, closeout_value, residual,
-    // parked
+    // debt_repaid, interest_paid, collateral_sold, closeout_value, residual, parked
     for value in [1_u64, 2, 3, 4, 5, 6_000_000_000_000] {
         payload.extend_from_slice(&value.to_le_bytes());
     }
