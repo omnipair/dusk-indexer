@@ -37,7 +37,7 @@ export async function readObservedPriceHistory(client: PoolClient,options: Price
       source: `dusk-observed.v1:${market}:${projected.referenceHash}:${row.slot}`,
       sourceTime: row.time.toISOString(),observedAt: row.time.toISOString(),
       evidence: { eventKey: row.event_key,market,sourceSlot: row.slot,payloadHash: row.payload_hash,referenceHash: projected.referenceHash,
-        reference: price.reference,spotPriceNad: price.spotPriceNad,rounding: 'down-36-decimals',basis: 'market-observed.v1' },
+        reference: price.reference,spotPriceNad: price.spotPriceNad,spotPriceE18: price.spotPriceE18,rounding: 'down-36-decimals',basis: 'market-observed.v1' },
       provenance: { cluster: active[0],programId: active[1],idlSha256: active[2],protocolRevision: active[3],commitment: 'confirmed' as const } }));
   });
   return { observations,

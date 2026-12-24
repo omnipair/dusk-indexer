@@ -21,5 +21,12 @@ export async function timedClientQuery<T extends QueryResultRow = any>(
 ): Promise<QueryResult<T>> {
   const startedAt = performance.now();
   try { return await client.query<T>(queryText, params); }
-  finally { perfMetrics.recordDbQuery(queryName, performance.now() - startedAt); }
+  finally {
+    const elapsed = performance.now() - startedAt;
+    perfMetrics.recordDbQuery(queryName, elapsed);
+    // Fixed operation labels only. Never send query text or parameters to logs.
+    if (elapsed >= 1_000) console.warn(JSON.stringify({
+      event: 'slow_query', operation: queryName, durationMs: Math.round(elapsed),
+    }));
+  }
 }

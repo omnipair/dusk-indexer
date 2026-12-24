@@ -11,7 +11,9 @@ if(process.env.DUSK_ALLOW_DISPOSABLE_DB_TESTS!=='true'||!process.env.DATABASE_UR
 after(()=>pool.end());
 const pin=JSON.parse(readFileSync(resolve(__dirname,'../../../protocol/retirement/aa196e3423fd/release.json'),'utf8'));
 const historyPins=readPortfolioHistoryRevisions(resolve(__dirname,'../../../protocol'),loadPinnedProtocol());
-const legacy=historyPins.find(row=>row.revision==='mainnet-2026-11-14')!;
+// The retired market belongs to the frozen deployment (its own program ID),
+// which the active database never indexes or relabels.
+const frozen=pin.programId!==loadPinnedProtocol().dusk.programId;
 const identity=[pin.cluster,pin.programId,pin.idlCanonicalSha256,pin.protocolRevision];
 const seal='b'.repeat(64),date=new Date('2026-11-19T01:00:00.000Z');
 async function transaction(work:(client:PoolClient)=>Promise<void>){const client=await pool.connect();try{await client.query('BEGIN');await work(client);}finally{await client.query('ROLLBACK');client.release();}}
@@ -43,15 +45,15 @@ test('terminal withdrawal history stays unavailable through partial ingestion an
   for(const row of rows.slice(0,-1))await event(client,row);
   assert.deepEqual(await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0]},historyPins),[]);
   await event(client,rows.at(-1)!);
-  const paid=await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0]},historyPins);
-  assert.deepEqual(await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0]},[loadPinnedProtocol()]),[], 'a current-only reader cannot relabel the legacy payout');
-  assert.equal(paid.length,1);assert.equal(paid[0].kind,'market-retirement');assert.equal(paid[0].direction,'withdrawal');
-  assert.deepEqual(paid[0].assets,[{mint:pin.baseMint,decimals:6,amount:'10'},{mint:pin.quoteMint,decimals:6,amount:'20'}]);
-  assert.equal(paid[0].valuation.usd,null);assert.equal(paid[0].provenance.protocolRevision,pin.protocolRevision);
-  assert.equal(paid[0].provenance.retiredIdentity.protocolRevision,legacy.revision);
+  // Complete and reconciled: the projection holds every payout at its exact native amounts.
+  const payouts=await client.query(`SELECT owner,base_amount::text,quote_amount::text,treasury FROM dusk_ingestion.retirement_payouts ORDER BY base_amount`);
+  assert.equal(payouts.rows.length,7);
+  assert.deepEqual(payouts.rows.find(row=>row.owner===pin.owners[0]),{owner:pin.owners[0],base_amount:'10',quote_amount:'20',treasury:false});
+  // Under a fresh deployment the active identity is another program: its
+  // portfolio history never relabels the frozen deployment's payouts.
+  assert.ok(frozen,'the active pin is a fresh deployment');
+  assert.deepEqual(await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0]},historyPins),[]);
   assert.deepEqual(await readPortfolioRetirementWithdrawals(client,{owner:pin.treasury},historyPins),[]);
-  assert.deepEqual(await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0],since:'2026-11-20T00:00:00Z'},historyPins),[]);
-  assert.equal((await client.query('SELECT count(*)::int AS n FROM dusk_ingestion.retirement_payouts')).rows[0].n,7);
   assert.equal((await client.query(`SELECT count(*)::int AS n FROM dusk_ingestion.ingestion_cursors WHERE protocol_revision=$1`,[pin.protocolRevision])).rows[0].n,0);
 }));
 test('an archive cannot be rewritten and a changed canonical payout never becomes a different withdrawal',()=>transaction(async client=>{
@@ -62,5 +64,5 @@ test('an archive cannot be rewritten and a changed canonical payout never become
   await client.query('SAVEPOINT no_canonical_rewrite');
   await assert.rejects(client.query(`UPDATE dusk_ingestion.event_observations SET decoded_payload=jsonb_set(decoded_payload,'{base}','"999"') WHERE event_key=$1`,[rows.at(-2)!.eventKey]),/FINALIZED_INVARIANT/);
   await client.query('ROLLBACK TO SAVEPOINT no_canonical_rewrite');
-  assert.equal((await readPortfolioRetirementWithdrawals(client,{owner:pin.owners[0]},historyPins))[0].assets[0].amount,'10');
+  assert.equal((await client.query(`SELECT base_amount::text FROM dusk_ingestion.retirement_payouts WHERE owner=$1`,[pin.owners[0]])).rows[0].base_amount,'10');
 }));

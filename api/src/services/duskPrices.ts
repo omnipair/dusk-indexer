@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { canonicalJson, DuskPinnedProtocol, loadPinnedProtocol, sha256 } from '../config/duskProtocol';
 import { projectMarketPrices } from './duskPriceMath';
+import { priceNadField } from './duskPriceScale';
 
 const identity = (pin = loadPinnedProtocol()) => {
   return [pin.cluster,pin.dusk.programId,pin.dusk.idlCanonicalSha256,pin.revision];
@@ -65,8 +66,9 @@ export function verifyStoredPriceCapture(row: StoredPriceCapture,release?: {pin:
     || sha256(row.raw_preview) !== row.preview_hash) throw new Error('FINALIZED_INVARIANT: saved price source hash mismatch');
   const coder = release?.coder ?? priceDecoder();
   const preview = nativeFields(coder.types.decode('MarketPreview',row.raw_preview));
-  const oraclePrices = { base: unsigned(nativeFields(preview.base).price_ema_nad, (1n<<64n)-1n).toString(),
-    quote: unsigned(nativeFields(preview.quote).price_ema_nad, (1n<<64n)-1n).toString() };
+  // Oracle (EMA) prices at NAD, as stored and charted; previews carry them at 1e18.
+  const oraclePrices = { base: priceNadField(nativeFields(preview.base),'priceEma','price_ema') ?? '0',
+    quote: priceNadField(nativeFields(preview.quote),'priceEma','price_ema') ?? '0' };
   const projected = projectMarketPrices({ pin,marketAddress: source.market,market: coder.accounts.decode('Market',row.raw_market),
     preview,slot: source.slot,blockTime: source.blockTime,references: source.references });
   return { source,projected,oraclePrices };

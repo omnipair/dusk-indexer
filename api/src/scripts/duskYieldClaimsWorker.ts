@@ -1,8 +1,11 @@
+import { assertServableProtocol } from '../config/duskProtocol';
 import pool from '../config/database';
 import { drainOnEvents } from '../services/duskEventDrain';
 import { projectFinalizedYieldClaims } from '../services/duskYieldClaims';
 
 async function main() {
+  // Never project from or for a protocol pin whose programs are not verified on chain.
+  assertServableProtocol();
   if (!process.env.DATABASE_URL?.trim()) throw new Error('DATABASE_URL is required');
   // Projects each streamed claim as it lands. --once drains the available
   // backlog, including historical replay, in bounded transactions. Any

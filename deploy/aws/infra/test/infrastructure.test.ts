@@ -7,7 +7,8 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
-import { loadParity, validateConfig, type ReleaseConfig } from '../lib/config.js';
+import { FRESH_DATABASE, FRESH_KEEPER_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.js';
+import { assertDeployableProtocol, browserOriginsFor, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8')) as ReleaseConfig;
 const context = JSON.parse(readFileSync(new URL('../cdk.context.json', import.meta.url), 'utf8'));
@@ -31,10 +32,12 @@ test('service parity, immutable images, network boundaries and isolated signer p
   const mainSecrets = new RuntimeSecretsStack(app, 'Secrets', { ...common, env: primaryEnv, services: mainSpecs });
   const westSecrets = new RuntimeSecretsStack(app, 'WestSecrets', { ...common, env: westEnv, services: westSpecs });
   const browserOrigins = ['https://beta.omnipair.fi', 'https://dusk-webapp-git-feat-test-omnipair.vercel.app'];
+  const expectedOrigins = [...browserOrigins, 'https://v2.omnipair.fi'].join(',');
   const hlpRecoveryMarket = 'GWrmPqBcmBgX3fcE3GPA6xgCUP3Cbd4DRvXHyfwu1795';
   const partnerOrigins = { 'https://partner.example': 16 };
-  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true });
-  const indexer = new ServicesStack(app, 'Indexer', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: westSpecs, parity, config, primary: false });
+  const protocol = loadProtocolIdentity();
+  const fleet = new ServicesStack(app, 'Fleet', { ...common, env: primaryEnv, network: primary, registry, runtimeSecrets: mainSecrets, specs: mainSpecs, parity, config: { ...config, browserOrigins, partnerOrigins, hlpRecoveryMarket }, primary: true, protocol });
+  const indexer = new ServicesStack(app, 'Indexer', { ...common, env: westEnv, network: west, registry, runtimeSecrets: westSecrets, specs: westSpecs, parity, config, primary: false, protocol });
   app.synth();
   const fleetTemplate = Template.fromStack(fleet);
   const indexerTemplate = Template.fromStack(indexer);
@@ -52,8 +55,8 @@ test('service parity, immutable images, network boundaries and isolated signer p
     if (container.Name === 'dusk-hlp-recovery') assert.equal(market?.Value,hlpRecoveryMarket);
     else assert.equal(market,undefined,'hLP market selection must not leak to another profile');
   }
-  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, browserOrigins.join(','));
-  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, browserOrigins.join(','));
+  assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'CORS_ORIGIN').Value, expectedOrigins);
+  assert.equal(grpcTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'ALLOWED_ORIGINS').Value, expectedOrigins);
   assert.equal(apiTask.Properties.ContainerDefinitions[0].Environment.find((entry: any) => entry.Name === 'DUSK_PARTNER_ORIGINS').Value, 'https://partner.example=16');
   for (const task of fleetTasks) {
     const environment = task.Properties.ContainerDefinitions[0].Environment as any[];
@@ -95,7 +98,11 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.ok(!fleetSerialized.includes('"Privileged":true'));
   const webTargets = Object.entries(fleetTemplate.findResources('AWS::ElasticLoadBalancingV2::TargetGroup')) as [string, any][];
   const apiTarget = webTargets.find(([, resource]) => resource.Properties.Port === 3000);
+  // Every live image serves the status route; /healthz exists only in images
+  // built from this change, so the probe moves in a later change.
   assert.equal(apiTarget?.[1].Properties.HealthCheckPath, '/api/dusk/v1/status');
+  const apiApp = readFileSync(new URL('../../../../api/src/app.ts', import.meta.url), 'utf8');
+  assert.match(apiApp, /app\.get\('\/healthz'/);
   const apiRoutes = readFileSync(new URL('../../../../api/src/routes/v1/duskRoutes.ts', import.meta.url), 'utf8');
   assert.match(apiRoutes, /router\.get\(\s*'\/status'/, 'ALB probe must be a registered readiness route');
   const webTarget = webTargets.find(([, resource]) => resource.Properties.Port === 50051 && resource.Properties.ProtocolVersion === 'HTTP1');
@@ -113,6 +120,10 @@ test('service parity, immutable images, network boundaries and isolated signer p
       const container = task.Properties.ContainerDefinitions[0];
       assert.equal(container.Image['Fn::Join'][0], '@');
       assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_CLUSTER').Value, 'mainnet-beta');
+      // Every task runs exactly the vendored lock's identity, never a literal.
+      for (const [name, value] of [['DUSK_PROTOCOL_REVISION', protocol.revision], ['DUSK_PROGRAM_ID', protocol.programId], ['DUSK_IDL_HASH', protocol.idlHash]])
+        assert.equal(container.Environment.find((e: any) => e.Name === name).Value, value);
+      assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_ALLOW_CANDIDATE_PROTOCOL'), undefined, 'production never admits a candidate pin');
       assert.equal(container.Environment.find((e: any) => e.Name === 'DUSK_DEVNET_MOCK_ORACLE_ENABLED').Value, 'false');
       const profile = container.Environment.find((e: any) => e.Name === 'KEEPER_PROFILE');
       if (profile) {
@@ -193,6 +204,15 @@ test('service parity, immutable images, network boundaries and isolated signer p
   assert.deepEqual(subjects.sort(), ['repo:omnipair@205608207/dusk-indexer@1335315149:ref:refs/heads/main', 'repo:omnipair@205608207/dusk-keepers@1335315268:ref:refs/heads/main']);
 });
 
+test('include V2 exactly once by default and when reusing an existing release list', () => {
+  const v2 = 'https://v2.omnipair.fi';
+  assert.deepEqual(browserOriginsFor({}), ['https://beta.omnipair.fi', v2]);
+  const browserOrigins = [v2, 'https://preview.omnipair.fi'];
+  assert.deepEqual(browserOriginsFor({ browserOrigins }), browserOrigins);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: [] }), /Invalid existing browser origins/);
+  assert.throws(() => validateConfig({ ...config, browserOrigins: ['https://beta.omnipair.fi'], partnerOrigins: { [v2]: 16 } }), /Partner origins/);
+});
+
 test('configuration rejects shared wallets, extra signers and mismatched geography', () => {
   const copy = () => structuredClone(config) as any;
   const shared = copy(); shared.kms.leverage = shared.kms.lending;
@@ -205,7 +225,7 @@ test('configuration rejects shared wallets, extra signers and mismatched geograp
     const invalid = copy(); invalid.browserOrigins = [origin];
     assert.throws(() => validateConfig(invalid), /exact HTTPS/);
   }
-  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi']) {
+  for (const origin of ['*', 'http://partner.example', 'https://partner.example/', 'https://beta.omnipair.fi', 'https://v2.omnipair.fi']) {
     const invalid = copy(); invalid.partnerOrigins = { [origin]: 16 };
     assert.throws(() => validateConfig(invalid), /Partner origins/);
   }
@@ -236,4 +256,145 @@ test('approved budget and notification destinations stay separate from source ma
   Template.fromStack(stack).resourceCountIs('AWS::Budgets::Budget', 0);
   const policy = JSON.parse(readFileSync(new URL('../bootstrap-execution-policy.json', import.meta.url), 'utf8'));
   assert.ok(policy.Statement.some((s: any) => s.Effect === 'Deny' && s.Action.includes('kms:Sign') && s.Action.includes('kms:ScheduleKeyDeletion')));
+});
+
+test('services deploy only a release verified on chain; a candidate synthesizes only on request', () => {
+  const protocol = loadProtocolIdentity();
+  assert.ok(['candidate', 'deployed'].includes(protocol.status));
+  assert.doesNotThrow(() => assertDeployableProtocol({ ...protocol, status: 'deployed' }, false));
+  assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, false), /is candidate; its programs are not verified on chain/);
+  assert.throws(() => assertDeployableProtocol({ ...protocol, status: 'unknown' }, false), /not verified/);
+  assert.doesNotThrow(() => assertDeployableProtocol({ ...protocol, status: 'candidate' }, true));
+});
+
+test('the fresh fleet runs beside the original one: own namespace, hostnames, certificate and origins, no keepers', () => {
+  const app = new App({ context });
+  const parity = loadParity();
+  const env = { account: config.account, region: config.primaryRegion };
+  const network = new NetworkStack(app, 'Primary', { env, primary: true });
+  const registry = new RegistryStack(app, 'Registry', { env });
+  const specs = parity.services.filter(s => !['timescaledb', 'dusk-indexer'].includes(s.name) && !s.sourcePublicSettings.KEEPER_PROFILE);
+  const runtimeSecrets = new RuntimeSecretsStack(app, 'FreshSecrets', { env, services: specs });
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  const fresh = new ServicesStack(app, 'Fresh', { env, network, registry, runtimeSecrets, specs, parity, config, primary: true,
+    protocol: loadProtocolIdentity(), fleet: { namespace: FRESH_FLEET_NAMESPACE, apiHostname: 'api.v2.dusk.omnipair.fi',
+      grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn, browserOrigins: ['https://v2.omnipair.fi'] } });
+  const template = Template.fromStack(fresh), text = JSON.stringify(template.toJSON());
+  assert.ok(!text.includes('dusk-mainnet.internal') && !text.includes('"api.dusk.omnipair.fi"') && !text.includes('"grpc.dusk.omnipair.fi"'),
+    'nothing of the original fleet is named');
+  assert.ok(text.includes('dusk-v2.internal') && text.includes('api.v2.dusk.omnipair.fi') && text.includes('grpc.v2.dusk.omnipair.fi') && text.includes(certificateArn));
+  const tasks = Object.values(template.findResources('AWS::ECS::TaskDefinition')) as any[];
+  const environments = tasks.map(task => Object.fromEntries(task.Properties.ContainerDefinitions[0].Environment.map((e: any) => [e.Name, e.Value])));
+  assert.ok(environments.every(e => !e.KEEPER_PROFILE), 'keepers move with their own release');
+  assert.ok(environments.every(e => e.DUSK_PROGRAM_ID === loadProtocolIdentity().programId));
+  assert.equal(environments.find(e => e.ALLOWED_ORIGINS)!.DUSK_API_URL, 'http://api.dusk-v2.internal:3000');
+  assert.equal(environments.find(e => e.CORS_ORIGIN)!.CORS_ORIGIN, 'https://v2.omnipair.fi');
+  // Its pools fit the 30 sessions of dusk_mainnet_v2 beside the indexer's 5 and its migration session.
+  const pools = environments.map(e => Number(e.DUSK_DB_POOL_MAX ?? 0));
+  assert.equal(environments.filter(e => e.DUSK_DB_POOL_MAX).length, 6);
+  assert.ok(pools.reduce((a, b) => a + b, 0) + 5 <= 30);
+  const probes = (Object.values(template.findResources('AWS::ElasticLoadBalancingV2::TargetGroup')) as any[]).filter(t => t.Properties.Port === 3000);
+  assert.deepEqual(probes.map(t => t.Properties.HealthCheckPath), ['/healthz']);
+});
+
+test('the original fleet keeps the frozen identity it was released with', () => {
+  const frozen = loadProtocolIdentity(FROZEN_PROTOCOL_LOCK), active = loadProtocolIdentity();
+  assert.deepEqual([frozen.status, frozen.revision, frozen.programId], ['deployed', 'mainnet-2026-11-19', 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj']);
+  assert.notEqual(frozen.programId, active.programId);
+});
+
+test('a fresh fleet needs its own hostnames and a certificate of this account and region', () => {
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  const fresh = { apiHostname: 'api.v2.dusk.omnipair.fi', grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn };
+  validateConfig({ ...config, freshFleet: fresh });
+  for (const bad of [{ apiHostname: 'api.dusk.omnipair.fi' }, { grpcHostname: 'api.v2.dusk.omnipair.fi' }, { apiHostname: 'https://x.y' },
+    { certificateArn: certificateArn.replace(config.primaryRegion, 'us-east-1') }, { browserOrigins: ['http://v2.omnipair.fi'] }])
+    assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, ...bad } }));
+});
+
+test('the fresh fleet copies runtime settings and names only its own database', () => {
+  const original = JSON.stringify({ DATABASE_URL: 'postgresql://dusk_app:secret@db.dusk.omnipair.fi:5432/dusk_mainnet?sslmode=verify-full', DUSK_RPC_URL: 'https://rpc.example', JUPITER_API_KEY: 'k' });
+  const fresh = JSON.parse(freshRuntimeSecret(original));
+  assert.equal(new URL(fresh.DATABASE_URL).pathname, `/${FRESH_DATABASE}`);
+  assert.equal(new URL(fresh.DATABASE_URL).searchParams.get('sslmode'), 'verify-full');
+  assert.equal(fresh.DUSK_RPC_URL, 'https://rpc.example');
+  assert.equal(fresh.JUPITER_API_KEY, 'k');
+  assert.throws(() => freshRuntimeSecret(JSON.stringify({ DATABASE_URL: 'postgresql://u@h:5432/dusk_keeper_mainnet' })), /another database/);
+  assert.equal(freshRuntimeSecret(JSON.stringify({ SOLANA_RPC_HTTP_URL: 'x' })), JSON.stringify({ SOLANA_RPC_HTTP_URL: 'x' }));
+});
+
+const freshKms = Object.fromEntries(['lending', 'leverage', 'hlp-recovery', 'auction-arbitrage', 'lifecycle'].map((profile, i) => [profile, {
+  keyArn: `arn:aws:kms:us-east-1:${config.account}:key/00000000-0000-4000-8000-00000000000${i + 1}`,
+  publicKey: `${'Fresh'.padEnd(31, 'A')}${i + 1}`,
+}]));
+const freshMarket = 'NewMarket1111111111111111111111111111111111';
+
+function freshKeeperFleet(fleetKms?: typeof freshKms) {
+  const app = new App({ context });
+  const parity = loadParity();
+  const env = { account: config.account, region: config.primaryRegion };
+  const network = new NetworkStack(app, 'Primary', { env, primary: true });
+  const registry = new RegistryStack(app, 'Registry', { env });
+  const specs = parity.services.filter(s => !['timescaledb', 'dusk-indexer'].includes(s.name));
+  const runtimeSecrets = new RuntimeSecretsStack(app, 'FreshSecrets', { env, services: specs });
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  return new ServicesStack(app, 'Fresh', { env, network, registry, runtimeSecrets, specs, parity, config, primary: true,
+    protocol: loadProtocolIdentity(), fleet: { namespace: FRESH_FLEET_NAMESPACE, apiHostname: 'api.v2.dusk.omnipair.fi',
+      grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn, browserOrigins: ['https://v2.omnipair.fi'], kms: fleetKms, hlpRecoveryMarket: freshMarket } });
+}
+
+test('fresh fleet keepers sign only with their own wallets, each profile switched on its own', () => {
+  const template = Template.fromStack(freshKeeperFleet(freshKms)), text = JSON.stringify(template.toJSON());
+  for (const identity of Object.values(config.kms))
+    assert.ok(!text.includes(identity.keyArn) && !text.includes(identity.publicKey), 'never an original keeper wallet');
+  if (config.hlpRecoveryMarket) assert.ok(!text.includes(config.hlpRecoveryMarket), 'never the original hLP market');
+  const tasks = Object.values(template.findResources('AWS::ECS::TaskDefinition')) as any[];
+  const keepers = tasks.map(task => task.Properties.ContainerDefinitions[0].Environment)
+    .map((env: any[]) => ({ values: Object.fromEntries(env.map(e => [e.Name, e.Value])) }))
+    .filter(k => k.values.KEEPER_PROFILE);
+  assert.equal(keepers.length, 6);
+  const parameters = template.toJSON().Parameters;
+  assert.equal(parameters.KeeperMode, undefined, 'no shared switch');
+  for (const { values } of keepers) {
+    const profile = values.KEEPER_PROFILE;
+    const id = `KeeperMode${profile.split('-').map((p: string) => p[0].toUpperCase() + p.slice(1)).join('')}`;
+    assert.equal(parameters[id].Default, 'shadow');
+    assert.deepEqual(values.KEEPER_MODE, { Ref: id });
+    assert.equal(values.DUSK_PROGRAM_ID, loadProtocolIdentity().programId);
+    // The keeper reads its lock, contracts and layouts only from its image.
+    for (const name of ['DUSK_PROTOCOL_LOCK', 'DUSK_INSTRUCTION_CONTRACT', 'DUSK_ACCOUNT_LAYOUT', 'DUSK_ACCOUNT_RESOLUTION', 'DUSK_ORDER_LAYOUT', 'KEEPER_LIQUIDATION_LOOKUP_TABLE'])
+      assert.equal(values[name], undefined, `${profile} must not set ${name}`);
+    if (profile === 'sentinel') { assert.equal(values.SIGNER_KEY_ID, undefined); continue; }
+    assert.equal(values.SIGNER_KEY_ID, freshKms[profile].keyArn);
+    assert.equal(values.KEEPER_SIGNER_PUBLIC_KEY, freshKms[profile].publicKey);
+    if (profile === 'hlp-recovery') assert.equal(values.KEEPER_HLP_MARKET, freshMarket);
+  }
+  const signing = (Object.values(template.findResources('AWS::IAM::Policy')) as any[])
+    .flatMap(policy => policy.Properties.PolicyDocument.Statement)
+    .filter((s: any) => [s.Action].flat().some((a: string) => a.startsWith('kms:')));
+  assert.equal(signing.length, 10, 'GetPublicKey and Sign for each of five signers');
+  assert.ok(signing.every((s: any) => Object.values(freshKms).some(identity => s.Resource === identity.keyArn)), 'each on one fresh key');
+});
+
+test('fresh fleet keepers never fall back to the original wallets', () => {
+  assert.throws(() => freshKeeperFleet(undefined), /Missing KMS identity/);
+});
+
+test('the fresh fleet keepers need their own keys, wallets and market', () => {
+  const certificateArn = `arn:aws:acm:${config.primaryRegion}:${config.account}:certificate/00000000-0000-4000-8000-000000000000`;
+  const fresh = { apiHostname: 'api.v2.dusk.omnipair.fi', grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn };
+  validateConfig({ ...config, freshFleet: { ...fresh, kms: freshKms, hlpRecoveryMarket: freshMarket } });
+  assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, kms: config.kms } }), /their own KMS keys/);
+  assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, kms: { ...freshKms, lending: config.kms.lending } } }), /their own KMS keys/);
+  assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, kms: { ...freshKms, lending: { ...freshKms.lending, publicKey: config.kms.lending.publicKey } } } }), /their own KMS keys/);
+  assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, kms: { ...freshKms, lending: freshKms.leverage } } }), /distinct/);
+  assert.throws(() => validateConfig({ ...config, freshFleet: { ...fresh, hlpRecoveryMarket: 'https://x' } }), /hLP recovery market/);
+});
+
+test('fresh fleet keepers journal in their own database', () => {
+  const original = JSON.stringify({ DATABASE_URL: 'postgresql://keeper_writer:s@db.dusk.omnipair.fi:5432/dusk_keeper_mainnet?sslmode=verify-full', SOLANA_RPC_HTTP_URL: 'r' });
+  const fresh = JSON.parse(freshRuntimeSecret(original, true));
+  assert.equal(new URL(fresh.DATABASE_URL).pathname, `/${FRESH_KEEPER_DATABASE}`);
+  assert.equal(fresh.SOLANA_RPC_HTTP_URL, 'r');
+  assert.throws(() => freshRuntimeSecret(JSON.stringify({ DATABASE_URL: 'postgresql://u@h:5432/dusk_mainnet' }), true), /another database/);
 });

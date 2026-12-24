@@ -1,7 +1,7 @@
 import { marketAccountLayout } from '../services/duskProtocolSchema';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BN } from '@coral-xyz/anchor';
+import { BN, BorshInstructionCoder } from '@coral-xyz/anchor';
 import { IdlCoder } from '@coral-xyz/anchor/dist/cjs/coder/borsh/idl';
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { displayFixture, displayKey } from './duskDisplayStateFixtures';
@@ -12,7 +12,8 @@ import {
   deriveLeverageOrderAddress,
 } from '../services/virtualBook/native';
 import { readDuskOrders } from '../services/duskOrderCapture';
-import { previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
+import { duskEntryReached, previewDuskEntryOrder } from '../services/duskEntryOrderPreview';
+import { previewDuskExitOrderMark } from '../services/duskExitOrderMark';
 import {
   captureWalletSnapshot,
   walletCaptureDependencies,
@@ -307,17 +308,17 @@ async function exitFixture(debtAssets = [1,1]) {
 
 test('same-bank TP and SL share one successful exit mark without renewing its age, but each capture reads again',async()=>{
   const f=await exitFixture();let calls=0;
-  const dependencies={exitMark:async()=>{calls++;return {slot:1010,observedAt:123,priceNad:42n};}};
+  const dependencies={exitMark:async()=>{calls++;return {slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};}};
   const first=await f.capture(dependencies);
   assert.equal(first.exit.length,2);assert.equal(calls,1);
-  assert.deepEqual(first.exit.map(row=>row.exitMark),[{slot:1010,observedAt:123,priceNad:42n},{slot:1010,observedAt:123,priceNad:42n}]);
+  assert.deepEqual(first.exit.map(row=>row.exitMark),[{slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n},{slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n}]);
   assert.notEqual(first.exit[0].exitMark,first.exit[1].exitMark);
   await f.capture(dependencies);assert.equal(calls,2);
 });
 
 test('a failed exit mark never suppresses the next order mark or hides either order',async()=>{
   const f=await exitFixture();let calls=0;
-  const result=await f.capture({exitMark:async()=>{if(++calls===1)throw Error('temporary RPC failure');return {slot:1010,observedAt:123,priceNad:42n};}});
+  const result=await f.capture({exitMark:async()=>{if(++calls===1)throw Error('temporary RPC failure');return {slot:1010,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};}});
   assert.equal(calls,2);assert.equal(result.exit.length,2);
   assert.equal(result.exit[0].exitMark,null);assert.equal(result.exit[1].exitMark?.priceNad,42n);
 });
@@ -325,7 +326,7 @@ test('a failed exit mark never suppresses the next order mark or hides either or
 test('an intervening newer-bank mark invalidates an older cached exit mark',async()=>{
   const f=await exitFixture([0,1,0]);const reads:number[]=[];
   const result=await f.capture({exitMark:async(_dusk,_market,_native,_asset,_payer,minimumSlot)=>{
-    reads.push(minimumSlot);return {slot:reads.length===1?1010:1011,observedAt:123,priceNad:42n};
+    reads.push(minimumSlot);return {slot:reads.length===1?1010:1011,observedAt:123,priceNad:42n,priceE18:42_000_000_000n};
   }});
   assert.deepEqual(reads,[1010,1010,1011]);assert.equal(result.exit.length,3);
   assert.equal(result.exit[2].exitMark?.slot,1011);assert.equal(result.slot,1011);
@@ -363,6 +364,57 @@ test('entry preview uses the delegated position and the order as funding authori
     ];
   assert.equal(key('owner').toBase58(), row.address);
   assert.equal(key('leveragePosition').toBase58(), row.account.position.toBase58());
+  // The mark is the current open: neither the order's limit nor its minimum
+  // collateral may reject the simulation that measures it.
+  const args = (new BorshInstructionCoder(f.dusk.program.idl).decode(Buffer.from(open.data))?.data as {
+    args: { minCollateralOut: BN; limitPriceE18: BN };
+  }).args;
+  assert.equal(args.minCollateralOut.toString(), '0');
+  assert.equal(args.limitPriceE18.toString(), '0');
+});
+
+test('entry and exit marks retry a simulation replica that is behind the order read', async () => {
+  const f = await fixture();
+  const { entry } = await readDuskOrders({
+    dusk: f.dusk, boundary: f.boundary, deployment: f.deployment,
+    owner: f.selection.owner, kinds: ['leverageEntryOrder'],
+  });
+  const [row] = entry;
+  f.accounts.set(row.account.market.toBase58(), f.marketInfo);
+  row.account.debtMint = f.market.quoteSide.assetMint;
+  row.account.collateralMint = f.market.baseSide.assetMint;
+  row.account.expiryUnixTimestamp = new BN(2_000_000);
+  f.state.err = 'simulation stopped';
+  const connection = f.dusk.program.provider.connection;
+  const simulate = connection.simulateTransaction.bind(connection);
+  let calls = 0;
+  connection.simulateTransaction = (async (...args: Parameters<typeof simulate>) => {
+    if (++calls % 2 === 1)
+      throw new Error('failed to simulate transaction: Minimum context slot has not been reached');
+    return simulate(...args);
+  }) as typeof connection.simulateTransaction;
+  // A lagging replica used to surface as a missing mark; now it is read again.
+  assert.equal(await previewDuskEntryOrder(f.dusk, row, displayKey(80).toBase58(), row.slot), null);
+  assert.equal(calls, 2);
+  assert.equal(f.state.simulations.length, 1);
+  assert.equal(
+    await previewDuskExitOrderMark(f.dusk, row.account.market, f.market, 1, displayKey(80).toBase58(), row.slot),
+    null,
+  );
+  assert.equal(calls, 4);
+  assert.equal(f.state.simulations.length, 2);
+});
+
+test('an entry order is reached only when its limit and its minimum collateral both hold', () => {
+  const e18 = 10n ** 18n;
+  // Long (quote debt): the price must be at or below the limit.
+  assert.equal(duskEntryReached(1, 1_911n * e18 / 1000n, 1_852n * e18 / 1000n, 11_871_592n, 11_940_000n), false);
+  assert.equal(duskEntryReached(1, 1_852n * e18 / 1000n, 1_852n * e18 / 1000n, 11_940_000n, 11_940_000n), true);
+  assert.equal(duskEntryReached(1, 1_800n * e18 / 1000n, 1_852n * e18 / 1000n, 11_939_999n, 11_940_000n), false);
+  // Short (base debt): the price must be at or above the limit.
+  assert.equal(duskEntryReached(0, 2_000n * e18 / 1000n, 1_950n * e18 / 1000n, 5n, 5n), true);
+  assert.equal(duskEntryReached(0, 1_900n * e18 / 1000n, 1_950n * e18 / 1000n, 5n, 5n), false);
+  assert.throws(() => duskEntryReached(2, e18, e18, 1n, 1n));
 });
 
 test('a selected entry preview reads only the requested delegate address', async () => {

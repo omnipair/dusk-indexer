@@ -22,6 +22,7 @@ import type { BorrowPosition, BorrowPositionPreview, Dusk, Market } from '@omnip
 import pool from '../config/database';
 import { readAtWalletSlot } from './duskWalletRpc';
 import { loadPinnedProtocol } from '../config/duskProtocol';
+import { priceE18String, priceNadField } from './duskPriceScale';
 import { readStreamCursor } from './duskHistoryCoverage';
 import {
   decodePreviewBorrowPositionReturnData,
@@ -41,7 +42,9 @@ export interface BorrowDebtSide {
   healthBps: string;
   maxCfBps: number;
   liquidationCfBps: number;
+  /** `liquidationReferencePriceE18` floored to NAD. */
   liquidationReferencePriceNad: string;
+  liquidationReferencePriceE18: string;
   liquidationHealthBps: string;
   isLiquidatable: boolean;
   maxRepayAmount: string;
@@ -118,7 +121,8 @@ function side(preview: BorrowPositionPreview['baseDebt']): BorrowDebtSide {
     healthBps: preview.healthBps.toString(),
     maxCfBps: preview.maxCfBps,
     liquidationCfBps: preview.liquidationCfBps,
-    liquidationReferencePriceNad: preview.liquidationReferencePriceNad.toString(),
+    liquidationReferencePriceNad: priceNadField(preview, 'liquidationReferencePrice', 'liquidation_reference_price') ?? '0',
+    liquidationReferencePriceE18: priceE18String(preview, 'liquidationReferencePrice', 'liquidation_reference_price') ?? '0',
     liquidationHealthBps: preview.liquidationHealthBps.toString(),
     isLiquidatable: preview.isLiquidatable,
     maxRepayAmount: preview.maxRepayAmount.toString(),

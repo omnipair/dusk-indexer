@@ -8,11 +8,18 @@ import { BorshInstructionCoder, BN } from '@coral-xyz/anchor';
 import { convertIdlToCamelCase } from '@coral-xyz/anchor/dist/cjs/idl';
 import { ComputeBudgetProgram, Connection, PublicKey, SYSVAR_CLOCK_PUBKEY, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { captureLeverageQuoteBank, quoteRpcFetch, runLeverageMaximumProcess } from '../services/duskLeverageMaximum';
-import { FrozenLeverageBank, LeverageMaximumInput, parseLeverageMaximumInput, quoteRuntimeBytes, searchFrozenLeverageMaximum, searchFrozenLeverageSize, quoteFrozenLeverageEntry } from '../services/duskLeverageMaximumEngine';
+import { sbfSkip, unlessSkipped } from './duskQuoteRuntimeGate';
+import type * as LeverageEngine from '../services/duskLeverageMaximumEngine';
+import { FrozenLeverageBank, LeverageMaximumInput, parseLeverageMaximumInput, quoteRuntimeBytes } from '../services/duskLeverageMaximumInput';
 // These historical capacity receipts retain the SBF/IDL they were produced
 // under. Current-revision live parity belongs to its own fixture suite.
 const legacyProtocol = resolve(__dirname,'../../../protocol/archive/devnet-2026-10-26-cd6f1ec');
 process.env.DUSK_PROTOCOL_DIR = legacyProtocol;
+// Tests that execute the archived runtime vendored with this lock skip
+// explicitly; parser and capture tests that never load LiteSVM always run.
+const skip = sbfSkip(legacyProtocol);
+const { searchFrozenLeverageMaximum,searchFrozenLeverageSize,quoteFrozenLeverageEntry } =
+  unlessSkipped(skip, (): typeof LeverageEngine => require('../services/duskLeverageMaximumEngine'));
 const idl = JSON.parse(readFileSync(resolve(legacyProtocol,'idl/dusk.json'),'utf8'));
 const pin = JSON.parse(readFileSync(resolve(legacyProtocol,'compatible-deployment.json'),'utf8'));
 const fixture = () => JSON.parse(gunzipSync(readFileSync(resolve(__dirname,'../../src/tests/fixtures/leverage-maximum-devnet.json.gz'))).toString()) as {
@@ -23,14 +30,14 @@ function altered(change: (tx: VersionedTransaction) => void) {
   const { input } = fixture(),tx = VersionedTransaction.deserialize(Buffer.from(input.transaction,'base64'));
   change(tx); return { ...input,transaction: Buffer.from(tx.serialize()).toString('base64') };
 }
-test('exact pinned SBF searches one coherent concentrated bank without committing any candidate',() => {
+test('exact pinned SBF searches one coherent concentrated bank without committing any candidate', { skip }, () => {
   const f = fixture(),hash = createHash('sha256').update(JSON.stringify(f.bank)).digest('hex');
   assert.deepEqual(searchFrozenLeverageMaximum(f.input,f.bank,idl,binary()),f.expected);
   assert.deepEqual(searchFrozenLeverageMaximum(f.input,f.bank,idl,binary()),f.expected);
   assert.equal(hash,createHash('sha256').update(JSON.stringify(f.bank)).digest('hex'));
   assert.equal(f.expected.multiplierBps,'52200'); assert.ok(f.expected.candidates < 13);
 });
-test('parser binds the full unsigned preview to owner, margin, market, debt side and floor',() => {
+test('parser binds the full unsigned preview to owner, margin, market, debt side and floor', () => {
   const f = fixture(); assert.equal(parseLeverageMaximumInput(f.input,idl).parsed.entryIndex,2);
   for (const changes of [{ owner: PublicKey.default.toBase58() },{ market: PublicKey.default.toBase58() },{ marginAmount: '100000001' },{ debtAsset: 'base' },{ minimumSourceSlot: -1 },{ transaction: f.input.transaction+'=' }])
     assert.throws(() => parseLeverageMaximumInput({ ...f.input,...changes },idl));
@@ -43,7 +50,7 @@ test('parser binds the full unsigned preview to owner, margin, market, debt side
     ix.data = coder.encode('openLeverage',{ args: { ...args,multiplierBps: new BN(10200) } });
   }),idl),/selection/);
 });
-test('regressed or mixed clock banks, missing executable bytes and a wrong binary pin fail closed',() => {
+test('regressed or mixed clock banks, missing executable bytes and a wrong binary pin fail closed', { skip }, () => {
   const f = fixture();
   assert.throws(() => searchFrozenLeverageMaximum({ ...f.input,minimumSourceSlot: f.bank.slot+1 },f.bank,idl,binary()),/Regressed/);
   const mixed = fixture(); mixed.bank.slot++;
@@ -52,11 +59,11 @@ test('regressed or mixed clock banks, missing executable bytes and a wrong binar
   assert.throws(() => searchFrozenLeverageMaximum(missing.input,missing.bank,idl,binary()),/executable/);
   assert.throws(() => quoteRuntimeBytes(idl.address,'0'.repeat(64)),/differs/);
 });
-test('unrelated transaction failures never become a market-capacity answer',() => {
+test('unrelated transaction failures never become a market-capacity answer', { skip }, () => {
   const f = fixture(); f.bank.accounts.find((a) => a.address === f.input.owner)!.account!.lamports = 0;
   assert.throws(() => searchFrozenLeverageMaximum(f.input,f.bank,idl,binary()),/execution unavailable/);
 });
-test('read-only capture keeps the owner unchanged and validates the exact snapshot clock',async () => {
+test('read-only capture keeps the owner unchanged and validates the exact snapshot clock', async () => {
   const f = fixture(),addresses = [new PublicKey(f.input.owner),SYSVAR_CLOCK_PUBKEY]; let calls = 0;
   const rpc = { simulateTransaction: async (tx: VersionedTransaction,config: { accounts: { addresses: string[] } }) => {
     calls++; assert.notEqual(tx.message.staticAccountKeys[0].toBase58(),f.input.owner);
@@ -69,7 +76,7 @@ test('read-only capture keeps the owner unchanged and validates the exact snapsh
   const bank = await captureLeverageQuoteBank(f.input,addresses,'FJWRK3XJeVD8njSvTFXyHwP2jkatvBqeVwcNAFe5zVfJ',rpc);
   assert.equal(calls,1); assert.deepEqual(bank.accounts[0],f.bank.accounts.find((a) => a.address === f.input.owner));
 });
-test('payer-owner collision uses a bounded coherent batch retry without simulated fee deductions',async () => {
+test('payer-owner collision uses a bounded coherent batch retry without simulated fee deductions', async () => {
   const f = fixture(); let calls = 0;
   const rpc = { getMultipleAccountsInfoAndContext: async (keys: PublicKey[]) => ({ context: { slot: ++calls === 1 ? f.bank.slot-1 : f.bank.slot },value: keys.map((key) => {
     const a = f.bank.accounts.find((r) => r.address === key.toBase58())!.account!;
@@ -83,7 +90,7 @@ test('payer-owner collision uses a bounded coherent batch retry without simulate
   } } as unknown as Connection;
   await assert.rejects(captureLeverageQuoteBank(f.input,[new PublicKey(f.input.owner)],f.input.owner,bad),/clock/); assert.equal(calls,3);
 });
-test('RPC account response memory is bounded before JSON decoding',async () => {
+test('RPC account response memory is bounded before JSON decoding', async () => {
   const original = globalThis.fetch;
   try {
     globalThis.fetch = async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(25*1024*1024)); controller.close(); } }));
@@ -91,7 +98,7 @@ test('RPC account response memory is bounded before JSON decoding',async () => {
   } finally { globalThis.fetch = original; }
 });
 
-test('the shipped isolated evaluator returns the native result and observes cancellation',async () => {
+test('the shipped isolated evaluator returns the native result and observes cancellation', { skip }, async () => {
   const f = fixture();
   const result = await runLeverageMaximumProcess(f.input,f.bank,idl,idl.address,pin.binarySha256);
   assert.equal(result.kind,'maximum'); assert.equal(result.multiplierBps,f.expected.multiplierBps);
@@ -99,7 +106,7 @@ test('the shipped isolated evaluator returns the native result and observes canc
   const pending = runLeverageMaximumProcess(f.input,f.bank,idl,idl.address,pin.binarySha256,controller.signal);
   controller.abort(); await assert.rejects(pending,/cancelled/);
 });
-test('economic capacity matches the independent protocol runtime with both hLP vaults, concentration, compounding and transfer fees',() => {
+test('economic capacity matches the independent protocol runtime with both hLP vaults, concentration, compounding and transfer fees', { skip }, () => {
   const suite = JSON.parse(gunzipSync(readFileSync(resolve(__dirname,'../../src/tests/fixtures/leverage-maximum-parity.json.gz'))).toString()) as {
     commonAccounts: FrozenLeverageBank['accounts']; fixtures: { name: string; input: LeverageMaximumInput; bank: FrozenLeverageBank; expected: { multiplierBps: string; candidates: number } }[];
   };
@@ -116,7 +123,7 @@ function sizeInput(input: LeverageMaximumInput, amount: string,kind: 'collateral
   tx.message.compiledInstructions[parsed.entryIndex].data = coder.encode('openLeverage',{ args: { ...parsed.args,multiplierBps: new BN(multiplierBps) } });
   return { ...input,transaction: Buffer.from(tx.serialize()).toString('base64'),size: { amount,kind,multiplierBps } };
 }
-test('fixed leverage size inversion finds the minimum raw margin, accounting for concentrated execution',() => {
+test('fixed leverage size inversion finds the minimum raw margin, accounting for concentrated execution', { skip }, () => {
   const f = fixture(),input = sizeInput(f.input,'1000000000','collateral');
   const result = searchFrozenLeverageSize(input,f.bank,idl,binary());
   assert.equal(result.multiplierBps,'35000'); assert.equal(result.marginAmount,'76517341');
@@ -126,7 +133,7 @@ test('fixed leverage size inversion finds the minimum raw margin, accounting for
   assert.throws(() => parseLeverageMaximumInput({ ...input,size: { ...input.size,multiplierBps: '35001' } },idl));
   assert.throws(() => parseLeverageMaximumInput({ ...input,size: { ...input.size,amount: '18446744073709551616' } },idl));
 });
-test('size inversion preserves both debt directions, Token-2022 fees, concentration and both hLP vaults',() => {
+test('size inversion preserves both debt directions, Token-2022 fees, concentration and both hLP vaults', { skip }, () => {
   const suite = JSON.parse(gunzipSync(readFileSync(resolve(__dirname,'../../src/tests/fixtures/leverage-maximum-parity.json.gz'))).toString());
   for (const f of suite.fixtures as { name: string; input: LeverageMaximumInput; bank: FrozenLeverageBank }[]) {
     const bank = { ...f.bank,accounts: [...f.bank.accounts,...suite.commonAccounts] };
@@ -140,7 +147,7 @@ test('size inversion preserves both debt directions, Token-2022 fees, concentrat
     }
   }
 });
-test('unreachable size remains a capacity rejection and never silently reduces leverage',() => {
+test('unreachable size remains a capacity rejection and never silently reduces leverage', { skip }, () => {
   const f = fixture(),input = sizeInput(f.input,'100000000000','collateral','50000');
   assert.throws(() => searchFrozenLeverageSize(input,f.bank,idl,binary()),(error: Error) => error.constructor.name === 'NativeLeverageRejection');
 });

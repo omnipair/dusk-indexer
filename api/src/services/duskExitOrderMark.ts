@@ -1,7 +1,8 @@
 import { ComputeBudgetProgram, PublicKey, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { Dusk, Market } from '@omnipair/dusk-sdk';
-import { boundedDuskRpcRead } from './virtualBook/native';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { marketLayoutVersion } from './duskProtocolSchema';
+import { priceE18Field, priceNadFromE18 } from './duskPriceScale';
 
 /** Preview the current-slot risk EMA used by the delegate. No transaction is sent. */
 export async function previewDuskExitOrderMark(
@@ -15,10 +16,13 @@ export async function previewDuskExitOrderMark(
     instructions: [ComputeBudgetProgram.requestHeapFrame({ bytes: 256 * 1024 }),
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction],
   }).compileToV0Message());
-  const result = await boundedDuskRpcRead(() => dusk.program.provider.connection.simulateTransaction(tx, {
-    commitment: 'confirmed', minContextSlot: floor, sigVerify: false, replaceRecentBlockhash: true,
-    accounts: { encoding: 'base64', addresses: [address.toBase58()] },
-  }), signal);
+  // A simulation replica a slot behind the order's read is retried, not a missing mark.
+  const result = await readAtWalletSlot(
+    { readKind: 'exit-simulation', rpcMethod: 'simulateTransaction', minimumSlot: floor },
+    () => dusk.program.provider.connection.simulateTransaction(tx, {
+      commitment: 'confirmed', minContextSlot: floor, sigVerify: false, replaceRecentBlockhash: true,
+      accounts: { encoding: 'base64', addresses: [address.toBase58()] },
+    }), signal);
   if (!Number.isSafeInteger(result.context.slot) || result.context.slot < floor)
     throw new Error('Exit EMA preview is behind its order');
   if (result.value.err) return null;
@@ -35,7 +39,10 @@ export async function previewDuskExitOrderMark(
       Buffer.from(market.paramsHash).compare(Buffer.from(expected.paramsHash)) !== 0 ||
       market.risk.lastSnapshotSlot.toString() !== String(result.context.slot))
     throw new Error('Exit EMA identity or snapshot changed');
-  const priceNad = BigInt(market.risk[debtAsset === 0 ? 'quotePriceEmaNad' : 'basePriceEmaNad'].toString());
-  if (priceNad <= 0n) return null;
-  return { slot: result.context.slot, observedAt: Date.now(), priceNad };
+  // The delegate compares this EMA with the order trigger, both at 1e18.
+  const priceE18 = debtAsset === 0
+    ? priceE18Field(market.risk, 'quotePriceEma', 'quote_price_ema')
+    : priceE18Field(market.risk, 'basePriceEma', 'base_price_ema');
+  if (priceE18 === null || priceE18 <= 0n) return null;
+  return { slot: result.context.slot, observedAt: Date.now(), priceNad: priceNadFromE18(priceE18), priceE18 };
 }

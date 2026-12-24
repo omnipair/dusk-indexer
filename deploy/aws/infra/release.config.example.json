@@ -25,5 +25,35 @@
       "keyArn": "arn:aws:kms:us-east-1:009853298730:key/57b6043b-d82b-49e7-b890-641023cdc0f4",
       "publicKey": "D7V9MGmMTUhVFkVjtVtp327iypFhuspdNU4dFdcBiFPT"
     }
+  },
+  "freshFleet": {
+    "apiHostname": "api.v2.dusk.omnipair.fi",
+    "grpcHostname": "grpc.v2.dusk.omnipair.fi",
+    "certificateArn": "arn:aws:acm:ap-southeast-1:009853298730:certificate/dd382812-168e-4303-aa02-4d738812b979",
+    "browserOrigins": [
+      "https://v2.omnipair.fi", "https://dusk-webapp.vercel.app"
+    ],
+    "kms": {
+      "lending": {
+        "keyArn": "arn:aws:kms:us-east-1:009853298730:key/bf2ede7a-5429-4479-afe8-30e19284da9a",
+        "publicKey": "9jqLXNMQXLY2JEQe1BgQ3Bu4VRWCCzPMe3z5eAqYKZee"
+      },
+      "leverage": {
+        "keyArn": "arn:aws:kms:us-east-1:009853298730:key/472a5942-df03-47ea-b684-8c5af78b202e",
+        "publicKey": "2PoEmwBsjAskQYV2Wxc42AhnRyfAfCqQ9fNwuNB1pcgS"
+      },
+      "hlp-recovery": {
+        "keyArn": "arn:aws:kms:us-east-1:009853298730:key/a52e7b96-63a2-46a8-a5d3-811005e45919",
+        "publicKey": "8bWxBotXnCguRjzBsZUcJ4G3vxDrt3nErrg4Yx8ygJWW"
+      },
+      "auction-arbitrage": {
+        "keyArn": "arn:aws:kms:us-east-1:009853298730:key/a1a49cee-7696-4933-bc95-b0d43d0d9168",
+        "publicKey": "6dMhpDs8W9EMnUwywAXH7M4FtMz4WNo6KXDcg6DrVNLs"
+      },
+      "lifecycle": {
+        "keyArn": "arn:aws:kms:us-east-1:009853298730:key/bcf7d5de-82ee-4f62-afbd-86359ceb2d5e",
+        "publicKey": "AQMTZNujZXZS7MMeTgNgzLr7WsGCzExMt6fj3Uw2hKZ"
+      }
+    }
   }
 }

@@ -7,18 +7,28 @@ import pool from './config/database';
 import { startActivityInvalidationListener, stopActivityInvalidationListener } from './services/activityInvalidationService';
 import { startPoolInvalidationListener, stopPoolInvalidationListener } from './services/poolInvalidationService';
 import { perfMetrics } from './utils/perfMetrics';
+import { assertServableProtocol } from './config/duskProtocol';
 import { startDuskInvalidationListener, stopDuskInvalidationListener } from './services/duskInvalidationService';
 
 if (!process.env.DATABASE_URL?.trim()) throw new Error('DATABASE_URL is required');
+// Refuse to start before listening, so a candidate pin never takes traffic.
+assertServableProtocol();
 
 const PORT = process.env.PORT || 3000;
 
 const server = createServer(app);
 const socketServer = createDuskSocketServer(server);
 
+const poolMetrics = setInterval(() => {
+  console.log(JSON.stringify({ event: 'db_pool', total: pool.totalCount,
+    idle: pool.idleCount, waiting: pool.waitingCount, max: pool.options.max }));
+}, 30_000);
+poolMetrics.unref();
+
 // Graceful shutdown function
 const gracefulShutdown = async (signal: string) => {
   console.log(`${signal} received, shutting down gracefully`);
+  clearInterval(poolMetrics);
   perfMetrics.stopReporting();
   socketServer.disconnectSockets(true);
   socketServer.engine.close();

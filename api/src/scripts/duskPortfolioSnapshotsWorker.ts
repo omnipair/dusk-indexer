@@ -1,8 +1,11 @@
+import { assertServableProtocol } from '../config/duskProtocol';
 import pool from '../config/database';
 import { captureDuskPortfolioSnapshots, replayPortfolioCaptures } from '../services/duskPortfolioSnapshots';
 import { failureReason, runPortfolioCaptures } from '../services/duskPortfolioWorker';
 
 async function main() {
+  // Never project from or for a protocol pin whose programs are not verified on chain.
+  assertServableProtocol();
   if (!process.env.DATABASE_URL?.trim()) throw new Error('DATABASE_URL is required');
   const interval = Number(process.env.DUSK_PORTFOLIO_INTERVAL_MS ?? 60_000);
   if (!Number.isSafeInteger(interval) || interval<1000) throw new Error('Invalid portfolio capture interval');

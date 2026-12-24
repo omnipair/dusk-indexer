@@ -3,6 +3,7 @@ import { PublicKey } from '@solana/web3.js';
 import { DuskPinnedProtocol } from '../config/duskProtocol';
 import { priceMarketBindings, projectMarketPrices } from './duskPriceMath';
 import { unsigned } from './duskYieldAccounting';
+import { PRICE_SCALE, priceE18Field } from './duskPriceScale';
 import { withDisplayPriceObservations, DisplayPriceObservation } from './duskDisplayPrices';
 
 const NAD = 1_000_000_000n,U64 = (1n<<64n)-1n,U128 = (1n<<128n)-1n,USD_SCALE = 10n**36n;
@@ -69,17 +70,23 @@ function shareSupply(market: Record<string,unknown>): bigint {
   if (base !== unsigned(nativeFields(sideOf(market,'quote').shares).srlp_supply,U64)) throw new Error('Inconsistent srLP share ledgers');
   return base;
 }
-/** PreviewMarket mutates only the simulated account; it must agree with its return data. */
+/** PreviewMarket updates the market in memory (interest, AMM time state) and
+ * returns that, but its market account is read-only: the simulated account is
+ * the stored state of the same bank, not the updated one, so reserves, shares
+ * and the borrow index may all differ from the preview. Both come from one
+ * simulation. What still holds: the stored share ledgers agree, and accrual
+ * never moves the borrow index back. Debt is valued at the preview's index. */
 export function assertPortfolioPreviewState(market: Record<string,unknown>,preview: Record<string,unknown>): void {
   shareSupply(market);
   for (const side of ['base','quote'] as const) {
-    const raw = sideOf(market,side),observed = nativeFields(preview[side]),reserves = nativeFields(raw.reserves);
-    for (const name of ['live_reserve','cash_reserve'] as const)
-      if (unsigned(reserves[name],name === 'live_reserve' ? U128 : U64) !== unsigned(observed[name],name === 'live_reserve' ? U128 : U64)) throw new Error('Simulated portfolio reserves differ from the preview');
-    if (unsigned(nativeFields(raw.shares).srlp_supply,U64) !== unsigned(observed.srlp_supply,U64) || indexOf(market,side) !== unsigned(observed.borrow_index_nad))
-      throw new Error('Simulated portfolio shares/index differ from the preview');
+    const observed = nativeFields(preview[side]);
+    unsigned(observed.live_reserve,U128); unsigned(observed.cash_reserve,U64); unsigned(observed.srlp_supply,U64);
+    if (previewIndex(preview,side) < indexOf(market,side))
+      throw new Error('Simulated portfolio borrow index is behind the stored market');
   }
 }
+/** The borrow index the preview accrued to its slot: what debt is worth now. */
+function previewIndex(preview: Record<string,unknown>,side: 'base'|'quote') { return unsigned(nativeFields(preview[side]).borrow_index_nad); }
 /** The program's `curve_reserve`, the LP principal backing junior and hLP
  * shares: live reserve plus recognized hLP funding interest and the recorded
  * deficit, less interest credited to holders and the protocol's unpaid share,
@@ -100,12 +107,12 @@ export function hlpPortfolioPrincipal(market: Record<string,unknown>,preview: Re
   const oppositeDecimals = Number(unsigned(sideOf(market,opposite).asset_decimals,255n));
   const scale = Math.max(MIN_AMOUNT_DECIMALS,targetDecimals,oppositeDecimals);
   const underlying = (side: 'base'|'quote') => srlp === 0n ? 0n : unsigned(multiplyDivide(srlp,curveReserve(market,side),srlpSupply),U64);
-  const borrowed = unsigned(indexedPortfolioDebt(vault.debt_shares,indexOf(market,opposite)),U64);
-  const basePrice = unsigned(nativeFields(preview.base).spot_price_nad,U64);
+  const borrowed = unsigned(indexedPortfolioDebt(vault.debt_shares,previewIndex(preview,opposite)),U64);
+  // Prices are at 1e18 (`spot_price_e18`). The program derives the reciprocal
+  // from this same base price (`PriceMath::invert`, never below one unit).
+  const basePrice = unsigned(priceE18Field(nativeFields(preview.base),'spotPrice','spot_price') ?? 0n,U128);
   if (basePrice === 0n) throw new Error('hLP valuation has no executable price');
-  // The program derives the reciprocal from this same base price.
-  const quotePrice = unsigned(NAD*NAD/basePrice,U64);
-  if (quotePrice === 0n) throw new Error('hLP reciprocal price underflow');
+  const inverted = PRICE_SCALE*PRICE_SCALE/basePrice,quotePrice = inverted>0n ? inverted : 1n;
   const normalize = (amount: bigint,decimals: number) => checked(amount*10n**BigInt(scale-decimals));
   const oppositePrice = opposite === 'base' ? basePrice : quotePrice;
   // Interest a frozen vault holds for its creditors is the vault's, not its
@@ -113,8 +120,8 @@ export function hlpPortfolioPrincipal(market: Record<string,unknown>,preview: Re
   // an unfreeze publishes it to holders.
   const held = (side: 'base'|'quote') => unsigned(vault[`held_${side}_interest`],U64);
   const targetValue = normalize(underlying(target)+held(target),targetDecimals);
-  const oppositeValue = multiplyDivide(normalize(underlying(opposite)+held(opposite),oppositeDecimals),oppositePrice,NAD);
-  const debtValue = multiplyDivide(normalize(borrowed,oppositeDecimals),oppositePrice,NAD);
+  const oppositeValue = multiplyDivide(normalize(underlying(opposite)+held(opposite),oppositeDecimals),oppositePrice,PRICE_SCALE);
+  const debtValue = multiplyDivide(normalize(borrowed,oppositeDecimals),oppositePrice,PRICE_SCALE);
   const signedNav = checked(targetValue+oppositeValue)-debtValue;
   const principal = signedNav>0n && holding>0n ? multiplyDivide(signedNav,holding,supply)/10n**BigInt(scale-targetDecimals) : 0n;
   return { amount: unsigned(principal,U64),signedVaultNav: signedNav.toString(),quantityDecimals: scale,underwater: signedNav<0n };
@@ -167,13 +174,19 @@ export function projectPortfolioComponent(input: PortfolioPriceSource & {
   if (input.kind === 'borrow') {
     add('base',unsigned(state.base_collateral,U64),'asset'); add('quote',unsigned(state.quote_collateral,U64),'asset');
     if (preview) {
-      add('base',indexedPortfolioDebt(state.fixed_base_shares,indexOf(market,'base')),'debt');
-      add('quote',indexedPortfolioDebt(state.fixed_quote_shares,indexOf(market,'quote')),'debt');
+      add('base',indexedPortfolioDebt(state.fixed_base_shares,previewIndex(preview,'base')),'debt');
+      add('quote',indexedPortfolioDebt(state.fixed_quote_shares,previewIndex(preview,'quote')),'debt');
     }
   } else if (input.kind === 'leverage') {
     const debtSide = unsigned(state.debt_asset,1n) === 0n ? 'base' : 'quote';
     add(debtSide === 'base' ? 'quote' : 'base',unsigned(state.collateral_amount,U64),'asset');
-    if (preview) add(debtSide,unsigned(indexedPortfolioDebt(state.debt_shares,indexOf(market,debtSide)),U64),'debt');
+    if (preview) add(debtSide,unsigned(indexedPortfolioDebt(state.debt_shares,previewIndex(preview,debtSide)),U64),'debt');
+    // A payout the outflow breaker parked is owed to the owner in the debt
+    // token until withdrawn; a fully closed position may hold only that.
+    if (state.parked_payout !== undefined && state.parked_payout !== null) {
+      const parked = unsigned(state.parked_payout,U64);
+      if (parked > 0n) add(debtSide,parked,'asset');
+    }
     // margin_amount and open_notional are cost-basis fields, not extra assets.
   } else {
     const holding = unsigned(state.amount,U64),mint = nativeKey(state.mint);

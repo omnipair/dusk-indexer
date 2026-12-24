@@ -6,9 +6,10 @@ import { captureLiveMarketSimulation, duskRawIdl } from './duskMarketSimulation'
 import { assertPortfolioPreviewState, indexedPortfolioDebt, nativeFields } from './duskPortfolioMath';
 import { priceMarketBindings } from './duskPriceMath';
 import { unsigned } from './duskYieldAccounting';
+import { PRICE_SCALE, priceE18Field, priceNadFromE18 } from './duskPriceScale';
 import type { DuskDeploymentEnvelope } from './duskDeploymentService';
 
-const NAD = 1_000_000_000n, U64 = (1n << 64n) - 1n, U128 = (1n << 128n) - 1n;
+const U64 = (1n << 64n) - 1n, U128 = (1n << 128n) - 1n;
 const checked = (n: bigint) => unsigned(n, U128);
 
 /** Equity at the symmetric risk EMA. The legacy `pnlRaw` is only the delta from
@@ -18,7 +19,9 @@ const checked = (n: bigint) => unsigned(n, U128);
  * Match the program's normalization and aggregate debt-share burn rounding. */
 export function oraclePositionValue(input: {
   collateralRaw: string; marginRaw: string; debtShares: string;
-  aggregateShares: string; borrowIndexNad: string; oraclePriceNad: string;
+  aggregateShares: string; borrowIndexNad: string;
+  /** The collateral's risk EMA at 1e18 (`price_ema_e18`). */
+  oraclePriceE18: string;
   collateralDecimals: number; debtDecimals: number;
 }) {
   const { collateralDecimals: cd, debtDecimals: dd } = input;
@@ -26,13 +29,13 @@ export function oraclePositionValue(input: {
     throw new Error('Invalid oracle valuation decimals');
   const collateral = unsigned(input.collateralRaw, U64), margin = unsigned(input.marginRaw, U64);
   const shares = unsigned(input.debtShares), aggregate = unsigned(input.aggregateShares);
-  const oracle = unsigned(input.oraclePriceNad, U64);
+  const oracle = unsigned(input.oraclePriceE18, U128);
   if (!oracle || !shares || shares > aggregate) throw new Error('Invalid oracle valuation state');
   const debt = indexedPortfolioDebt(aggregate, input.borrowIndexNad)
     - indexedPortfolioDebt(aggregate - shares, input.borrowIndexNad);
   const scale = Math.max(MIN_AMOUNT_DECIMALS, cd, dd);
   const normalized = checked(collateral * 10n ** BigInt(scale - cd));
-  const valueInMarketUnits = checked(normalized * oracle / NAD);
+  const valueInMarketUnits = checked(normalized * oracle / PRICE_SCALE);
   const value = unsigned(valueInMarketUnits / 10n ** BigInt(scale - dd), U64);
   const equity = value - debt;
   return { collateralValueRaw: value.toString(), debtRaw: debt.toString(),
@@ -87,8 +90,9 @@ export async function captureOracleValuations(
         const debtIsQuote = p.debtAsset === 1;
         const collateral = nativeFields(preview[debtIsQuote ? 'base' : 'quote']);
         const debt = nativeFields(preview[debtIsQuote ? 'quote' : 'base']);
-        const oraclePriceNad = unsigned(collateral.price_ema_nad, U64).toString();
-        if (oraclePriceNad === '0') {
+        const oracleE18 = priceE18Field(collateral, 'priceEma', 'price_ema') ?? 0n;
+        const oraclePriceE18 = oracleE18.toString(), oraclePriceNad = priceNadFromE18(oracleE18).toString();
+        if (oracleE18 === 0n) {
           result.push({ address: row.address, market, sourceSlot: snapshot.slot,
             status: 'unavailable' as const, reason: 'oracle-unavailable' as const });
           continue;
@@ -97,9 +101,9 @@ export async function captureOracleValuations(
         const debtDecimals = debtIsQuote ? binding.quoteDecimals : binding.baseDecimals;
         const value = oraclePositionValue({ collateralRaw: p.collateralAmount.toString(), marginRaw: p.marginAmount.toString(),
           debtShares: p.debtShares.toString(), aggregateShares: String(debtState[debtIsQuote ? 'isolated_quote_shares' : 'isolated_base_shares']),
-          borrowIndexNad: String(debt.borrow_index_nad), oraclePriceNad, collateralDecimals, debtDecimals });
+          borrowIndexNad: String(debt.borrow_index_nad), oraclePriceE18, collateralDecimals, debtDecimals });
         result.push({ address: row.address, market, sourceSlot: snapshot.slot, status: 'available' as const,
-          basis: 'symmetric-risk-ema.v1' as const, oraclePriceNad, collateralDecimals, debtDecimals, ...value });
+          basis: 'symmetric-risk-ema.v1' as const, oraclePriceNad, oraclePriceE18, collateralDecimals, debtDecimals, ...value });
       }
     }
   }

@@ -17,8 +17,17 @@ export type RecenterAsset = 'base' | 'quote';
 
 /** Byte offsets of the fields a run reads and writes, discriminator included. */
 export interface RecenterFieldOffsets {
-  centerPriceNad: number;
+  /** `amm.center_price_e18` (u128). Layouts before 25 stored `center_price_nad` (u64). */
+  centerPrice: { offset: number; scale: 'e18' | 'nad' };
   reserve: Record<RecenterAsset, number>;
+}
+
+/** The center at 1e18, read from account bytes. */
+export function readCenterPriceE18(market: Buffer, offsets: RecenterFieldOffsets): bigint {
+  const { offset, scale } = offsets.centerPrice;
+  return scale === 'e18'
+    ? market.readBigUInt64LE(offset) | (market.readBigUInt64LE(offset + 8) << 64n)
+    : market.readBigUInt64LE(offset) * 1_000_000_000n;
 }
 
 /** Executes the program's controller once at `slot` on these account bytes:
@@ -33,6 +42,7 @@ export interface RecenterFunding {
   /** What the reserve spends across the walk, each step funded at its minimum. */
   walkRaw: string;
   walkEndCenterPriceNad: string;
+  walkEndCenterPriceE18: string;
   /** False when the step or time budget ended the walk before the target. */
   complete: boolean;
 }
@@ -47,7 +57,7 @@ export function recenterFieldOffsets(idl: Idl): RecenterFieldOffsets {
   const accounts = new BorshCoder(idl).accounts as unknown as { accountLayouts: Map<string, { layout?: Layout } | Layout> };
   const entry = accounts.accountLayouts.get('Market');
   const market = (entry && 'layout' in entry && entry.layout ? entry.layout : entry) as Layout | undefined;
-  const offset = (path: string[]) => {
+  const place = (path: string[], width: number) => {
     let layout = market, at = DISCRIMINATOR;
     for (const name of path) {
       const inner = layout?.fields?.find(field => field.property === name), within = layout?.offsetOf(name);
@@ -55,14 +65,18 @@ export function recenterFieldOffsets(idl: Idl): RecenterFieldOffsets {
       at += within;
       layout = inner;
     }
-    if (layout?.span !== 8) throw new Error(`Market field ${path.join('.')} is not a u64`);
+    if (layout?.span !== width) throw new Error(`Market field ${path.join('.')} is not ${width * 8} bits wide`);
     return at;
   };
+  const amm = market?.fields?.find(field => field.property === 'amm');
+  const e18 = amm?.fields?.some(field => field.property === 'center_price_e18') === true;
   return {
-    centerPriceNad: offset(['amm', 'center_price_nad']),
+    centerPrice: e18
+      ? { offset: place(['amm', 'center_price_e18'], 16), scale: 'e18' }
+      : { offset: place(['amm', 'center_price_nad'], 8), scale: 'nad' },
     reserve: {
-      base: offset(['base_side', 'reserves', 'protected_recenter_reserve']),
-      quote: offset(['quote_side', 'reserves', 'protected_recenter_reserve']),
+      base: place(['base_side', 'reserves', 'protected_recenter_reserve'], 8),
+      quote: place(['quote_side', 'reserves', 'protected_recenter_reserve'], 8),
     },
   };
 }
@@ -76,10 +90,10 @@ function withReserve(market: Buffer, offsets: RecenterFieldOffsets, asset: Recen
 /** The smallest reserve of `asset` whose run moves the center, and that run. */
 function minimumReserve(market: Buffer, slot: number, asset: RecenterAsset, offsets: RecenterFieldOffsets,
   run: RecenterRun, hint = 0n): { need: bigint; after: Buffer } | null {
-  const center = market.readBigUInt64LE(offsets.centerPriceNad);
+  const center = readCenterPriceE18(market, offsets);
   const moves = (value: bigint) => {
     const after = run(withReserve(market, offsets, asset, value), slot);
-    return after && after.readBigUInt64LE(offsets.centerPriceNad) !== center ? after : null;
+    return after && readCenterPriceE18(after, offsets) !== center ? after : null;
   };
   // Bracket: `low` never moves (-1 is "nothing tried"), `high` moves. Start
   // from what the reserve holds, or the previous step's cost when larger.
@@ -108,11 +122,11 @@ export function searchRecenterFunding(market: Buffer, slot: number, offsets: Rec
   if (!first) { asset = 'base'; first = minimumReserve(market, slot, 'base', offsets, run); }
   if (!first) return null;
   let step: { need: bigint; after: Buffer } | null = first, steps = 0, spent = 0n, at = slot;
-  let end = market.readBigUInt64LE(offsets.centerPriceNad);
+  let end = readCenterPriceE18(market, offsets);
   while (step) {
     const left = step.after.readBigUInt64LE(offsets.reserve[asset]);
     spent += step.need > left ? step.need - left : 0n;
-    end = step.after.readBigUInt64LE(offsets.centerPriceNad);
+    end = readCenterPriceE18(step.after, offsets);
     steps += 1;
     // A center moves at most once per slot.
     at += 1;
@@ -120,5 +134,5 @@ export function searchRecenterFunding(market: Buffer, slot: number, offsets: Rec
     step = minimumReserve(step.after, at, asset, offsets, run, step.need);
   }
   return { asset, nextStepRaw: first.need.toString(), walkSteps: steps, walkRaw: spent.toString(),
-    walkEndCenterPriceNad: end.toString(), complete: step === null };
+    walkEndCenterPriceNad: (end / 1_000_000_000n).toString(), walkEndCenterPriceE18: end.toString(), complete: step === null };
 }

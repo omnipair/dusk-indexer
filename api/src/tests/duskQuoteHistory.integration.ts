@@ -80,3 +80,20 @@ test('incremental refresh widens to a late observation\'s bucket and rejects a r
   assert.notEqual(update.revision,first.revision);
   await assert.rejects(readQuoteHistoryRequest(client,query,{ afterRevision: (BigInt(update.revision)+1n).toString(),afterUntil: query.until }),/regressed/);
 }));
+
+test('the revision and candles share a snapshot and invalidate on late arrivals',()=>transaction(async client=>{
+  await observe(client,900_610_020,'2026-09-02T00:02:10Z',2_000_000_000n);
+  let lookups=0;
+  const counted={query:(sql:string,values:unknown[])=>{
+    if (sql.includes('AS revision FROM') || sql.includes('AS revision\n')) lookups++;
+    return client.query(sql,values);
+  }} as unknown as PoolClient;
+  const read=()=>readQuoteHistoryRequest(counted,query,undefined,true);
+  const before=await read();
+  assert.deepEqual(before,await readQuoteHistory(client,query));
+  assert.deepEqual(await read(),before);
+  assert.equal(lookups,1);
+  await observe(client,900_610_019,'2026-09-02T00:00:30Z',2_200_000_000n);
+  assert.deepEqual(await read(),await readQuoteHistory(client,query));
+  assert.equal(lookups,2);
+}));

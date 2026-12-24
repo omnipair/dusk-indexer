@@ -1,6 +1,7 @@
+import { timedClientQuery } from '../utils/dbQuery';
 import { PublicKey } from '@solana/web3.js';
 import { PoolClient } from 'pg';
-import pool from '../config/database';
+import { analyticsRead, snapshotVersion } from './duskAnalytics';
 import { canonicalJson, DuskPinnedProtocol, loadPinnedProtocol, sha256 } from '../config/duskProtocol';
 import { StoredPriceCapture, verifyStoredPriceCapture } from './duskPrices';
 import { QuoteCache } from './duskQuoteCache';
@@ -26,21 +27,27 @@ export function quoteHistorySelection(query: QuoteHistoryQuery) {
   return { market: query.market,side: query.side,since: new Date(since).toISOString(),until: new Date(until).toISOString(),
     resolutionSeconds: query.resolutionSeconds };
 }
+/** A positive NAD price as a decimal string. NAD prices are 1e18 prices
+ * floored, so a quote-side price can exceed u64: up to u128. */
 export function nadPrice(value: string): string {
-  if (!/^(0|[1-9]\d{0,19})$/.test(value) || BigInt(value)>(1n<<64n)-1n || BigInt(value)===0n)
+  if (!/^(0|[1-9]\d{0,38})$/.test(value) || BigInt(value)>(1n<<128n)-1n || BigInt(value)===0n)
     throw new Error('Invalid positive program quote');
   const n = BigInt(value);
   return `${n/1_000_000_000n}.${(n%1_000_000_000n).toString().padStart(9,'0')}`.replace(/0+$/,'').replace(/\.$/,'');
 }
-/** A swap's pre-trade price on `side`, in NAD. `SwapExecuted.start_price_nad`
- * is the base price the swap was quoted at; the program's quote-side price is
- * floor(1e18 / base price). An absent or zero price is unavailable. */
-export function sideStartPriceNad(baseStartNad: string | null, side: 'base' | 'quote'): string | null {
-  if (baseStartNad === null) return null;
-  if (!/^(0|[1-9]\d{0,19})$/.test(baseStartNad) || BigInt(baseStartNad)>(1n<<64n)-1n)
+/** A swap's pre-trade price on `side`, in NAD, from `SwapExecuted.start_price_e18`
+ * (an earlier layout's `start_price_nad` arrives scaled to 1e18): the base
+ * price the swap was quoted at. The quote side is its reciprocal at 1e18
+ * (`PriceMath::invert`, never below one unit), floored to NAD only after
+ * inverting. An absent or zero price is unavailable. */
+export function sideStartPriceNad(baseStartE18: string | null, side: 'base' | 'quote'): string | null {
+  if (baseStartE18 === null) return null;
+  if (!/^(0|[1-9]\d{0,38})$/.test(baseStartE18) || BigInt(baseStartE18)>(1n<<128n)-1n)
     throw new Error('Invalid program start price');
-  const base = BigInt(baseStartNad);
-  const price = base === 0n ? 0n : side === 'base' ? base : 1_000_000_000_000_000_000n/base;
+  const base = BigInt(baseStartE18);
+  if (base === 0n) return null;
+  const inverted = 10n**36n/base;
+  const price = (side === 'base' ? base : inverted > 0n ? inverted : 1n)/1_000_000_000n;
   return price === 0n ? null : price.toString();
 }
 type QuoteProjection = {
@@ -76,12 +83,17 @@ async function verifyWitness(row: StoredPriceCapture) {
 /** Program spot quotes sampled after swaps. Never fill gaps or infer prices
  * from reserves. Each witness is the event observation's id and payload hash. */
 export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQuery) {
+  return buildQuoteHistory(client,query);
+}
+
+async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,revision?: string) {
   const window = quoteHistorySelection(query),pin = loadPinnedProtocol();
   const witness = (value: { id: string; hash: string; price: string; time: string; slot: string }) =>
     ({ captureId: value.id,sourceHash: value.hash,price: nadPrice(value.price),time: new Date(value.time).toISOString(),sourceSlot: value.slot });
-  const selection = await client.query(`WITH selected AS MATERIALIZED (
+  const selection = await timedClientQuery(client,'quotes.candles',`WITH selected AS MATERIALIZED (
     SELECT observation_id,slot,time AS block_time,payload_hash,
-      (payload->$6::text->>'spot_price_nad')::numeric AS price,(payload->$6::text->>'price_ema_nad')::numeric AS oracle,
+      COALESCE(div((payload->$6::text->>'spot_price_e18')::numeric,1000000000),(payload->$6::text->>'spot_price_nad')::numeric) AS price,
+      COALESCE(div((payload->$6::text->>'price_ema_e18')::numeric,1000000000),(payload->$6::text->>'price_ema_nad')::numeric) AS oracle,
       payload->'base'->>'asset_mint' AS base_mint,payload->'quote'->>'asset_mint' AS quote_mint,
       (payload->'base'->>'asset_decimals')::int AS base_decimals,(payload->'quote'->>'asset_decimals')::int AS quote_decimals
     FROM dusk_ingestion.streamed_market_snapshots
@@ -111,10 +123,11 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
       (array_agg(spot ORDER BY price,block_time,slot))[1] AS low
     FROM witnesses GROUP BY 1
   ), candles AS (
-    -- The snapshot payload omits start_price_nad. Read it from the open's own
-    -- observation, one primary-key lookup per bucket.
-    SELECT buckets.*,(SELECT o.decoded_payload->>'start_price_nad' FROM dusk_ingestion.event_observations o
-        WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_nad
+    -- The snapshot payload omits the start price. Read it from the open's own
+    -- observation, one primary-key lookup per bucket (1e18 since layout 25, at NAD floored).
+    SELECT buckets.*,(SELECT COALESCE(o.decoded_payload->>'start_price_e18',
+        ((o.decoded_payload->>'start_price_nad')::numeric*1000000000)::text) FROM dusk_ingestion.event_observations o
+        WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_e18
     FROM buckets
   ) SELECT row_to_json(coverage) AS coverage,row_to_json(counts) AS counts,
       COALESCE((SELECT json_agg(candles ORDER BY time) FROM candles),'[]'::json) AS buckets
@@ -124,9 +137,9 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
   const { coverage,counts,buckets } = selection.rows[0];
   if (coverage.bindings>1) throw new Error('FINALIZED_INVARIANT: market quote bindings changed');
   const candles = (buckets as { time: string; samples: string; first_slot: string; last_slot: string; open: never; high: never;
-    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_nad: string | null }[]).map(row => {
+    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_e18: string | null }[]).map(row => {
     // openStart describes the same capture as open, at the swap's pre-trade price.
-    const open = witness(row.open),start = sideStartPriceNad(row.open_start_nad,query.side);
+    const open = witness(row.open),start = sideStartPriceNad(row.open_start_e18,query.side);
     return { time: Number(row.time),samples: row.samples,firstSourceSlot: row.first_slot,lastSourceSlot: row.last_slot,
       open,openStart: start === null ? null : { ...open,price: nadPrice(start) },
       high: witness(row.high),low: witness(row.low),close: witness(row.close),
@@ -134,7 +147,7 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
   });
   const data = {
     schemaVersion: 'dusk-quote-history.v1',window,binding: coverage.bindings ? coverage.binding : null,candles,
-    revision: await observedQuoteRevision(client,query.market,pin),
+    revision: revision ?? await observedQuoteRevision(client,query.market,pin),
     coverage: { cluster: pin.cluster,programId: pin.dusk.programId,idlSha256: pin.dusk.idlCanonicalSha256,
       protocolRevision: pin.revision,deploymentIdentitySha256: query.deploymentIdentitySha256,commitment: 'confirmed',
       basis: 'sampled-program-spot-quotes.v1',priceScale: 'decimal-normalized-nad',historyRangeComplete: false,
@@ -150,7 +163,7 @@ export async function readQuoteHistory(client: PoolClient, query: QuoteHistoryQu
 /** Every observation arrival advances the revision, including a replayed
  * older one, so a client refresh can widen to its bucket. */
 export async function observedQuoteRevision(client: PoolClient,market: string,pin = loadPinnedProtocol()) {
-  const result = await client.query<{ revision: string }>(`SELECT COALESCE(max(observation_id),0)::text AS revision
+  const result = await timedClientQuery<{ revision: string }>(client,'quotes.revision',`SELECT COALESCE(max(observation_id),0)::text AS revision
     FROM dusk_ingestion.streamed_market_snapshots WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
       AND market=$5`,[...protocolIdentity(pin),market]);
   return result.rows[0].revision;
@@ -248,7 +261,18 @@ export async function readCapturedQuoteHistory(client: PoolClient, query: QuoteH
 
 type QuoteHistory = Awaited<ReturnType<typeof readQuoteHistory>>;
 const historyCache = new QuoteCache<QuoteHistory>(32,15_000);
-export function clearQuoteHistoryCache() { historyCache.clear(); verifiedSources.clear(); }
+const revisions = new QuoteCache<string>(128,15_000);
+export function clearQuoteHistoryCache() { revisions.clear(); historyCache.clear(); verifiedSources.clear(); }
+// A refused request (400, or 429 while analytics are busy) says nothing about
+// the cached history; clearing on it would empty the cache exactly under load.
+export function quoteHistoryFailureClearsCache(error: unknown): boolean {
+  // A statement timeout or a full pool is load, not a sign of stale data.
+  if ((error as { code?: unknown } | null)?.code === '57014') return false;
+  if (error instanceof Error && /timeout exceeded when trying to connect/i.test(error.message)) return false;
+  const status = Number((error as { status?: unknown; statusCode?: unknown } | null)?.status
+    ?? (error as { statusCode?: unknown } | null)?.statusCode);
+  return !(Number.isInteger(status) && status >= 400 && status < 500);
+}
 
 export interface QuoteHistoryRefresh { afterRevision: string; afterUntil: string }
 export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHistoryQuery,refresh?: QuoteHistoryRefresh,useCache=false) {
@@ -257,7 +281,9 @@ export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHis
     || !Number.isFinite(Date.parse(refresh.afterUntil)) || Date.parse(refresh.afterUntil)<=Date.parse(requested.since)
     || Date.parse(refresh.afterUntil)>Date.parse(requested.until))) invalid();
   {
-    const revision = await observedQuoteRevision(client,query.market);
+    const version = useCache ? await snapshotVersion(client,protocolIdentity()) : undefined;
+    const readRevision = () => observedQuoteRevision(client,query.market);
+    const revision = version ? await revisions.get(JSON.stringify([version,query.market]),readRevision) : await readRevision();
     let since = requested.since;
     if (refresh) {
       if (BigInt(refresh.afterRevision)>BigInt(revision)) throw Object.assign(new Error('Quote history revision regressed'),{ status:409 });
@@ -274,21 +300,14 @@ export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHis
         Math.floor(earliest/1000/query.resolutionSeconds)*query.resolutionSeconds*1000)).toISOString();
     }
     const selection = { ...query,since };
-    const key = canonicalJson([query.deploymentIdentitySha256,revision,quoteHistorySelection(selection)]);
-    const load = () => readQuoteHistory(client,selection);
-    const data = useCache ? await historyCache.get(key,load) : await load();
+    const key = canonicalJson([version ?? null,query.deploymentIdentitySha256,revision,quoteHistorySelection(selection)]);
+    const load = () => buildQuoteHistory(client,selection,revision);
+    const data = version ? await historyCache.get(key,load) : await load();
     return refresh ? { schemaVersion:'dusk-quote-history-update.v1',request:requested,
       afterRevision:refresh.afterRevision,afterUntil:new Date(refresh.afterUntil).toISOString(),revision,history:data } : data;
   }
 }
 
 export async function listQuoteHistory(query: QuoteHistoryQuery,refresh?: QuoteHistoryRefresh) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const data = await readQuoteHistoryRequest(client,query,refresh,true);
-    await client.query('COMMIT');
-    return data;
-  } catch (error) { clearQuoteHistoryCache(); await client.query('ROLLBACK'); throw error; }
-  finally { client.release(); }
+  return analyticsRead(client => readQuoteHistoryRequest(client,query,refresh,true));
 }

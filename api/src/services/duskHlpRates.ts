@@ -20,7 +20,7 @@ export interface HlpVaultRateInput {
   vault: { hlpSupply: string; mintSupply: string; lastNavNad: string;
     fundingAprEmaNad: string; fundingAprEmaLastSlot: string };
   /** The market preview's post-update state; `null` values are unknown. */
-  state: Partial<Record<'baseHlpFundingDebt' | 'quoteHlpFundingDebt' | 'baseSpotPriceNad' | 'quoteSpotPriceNad'
+  state: Partial<Record<'baseHlpFundingDebt' | 'quoteHlpFundingDebt' | 'baseSpotPriceNad' | 'quoteSpotPriceNad' | 'baseSpotPriceE18' | 'quoteSpotPriceE18'
     | 'baseBorrowAprNad' | 'quoteBorrowAprNad', Amount>>;
   /** The market's recorded srLP rates; `undefined` when they could not be read. */
   srlp: TrailingSrlpRate | undefined;
@@ -71,14 +71,17 @@ export function projectHlpVaultRates(input: HlpVaultRateInput): HlpVaultRates {
   const supply = amount(input.vault.hlpSupply), mintSupply = amount(input.vault.mintSupply);
   const nav = amount(input.vault.lastNavNad);
   const debt = amount(input.state[`${opposite}HlpFundingDebt`]);
-  const price = amount(input.state[`${opposite}SpotPriceNad`]);
+  // The exact 1e18 spot price when the market state carries it (layout 25);
+  // an earlier state carries only the NAD price, scaled up.
+  const exact = amount(input.state[`${opposite}SpotPriceE18`]), nadPrice = amount(input.state[`${opposite}SpotPriceNad`]);
+  const price = exact ?? (nadPrice === null ? null : nadPrice * NAD);
   // An empty vault opens at its target leverage. A held vault is valued from
   // its own inventory; an unreconciled one (external burns) is not valued.
   const empty = supply === 0n;
   const leverageBasis: HlpVaultRates['leverageBasis'] = empty ? 'target' : 'vault';
   const leverageBps = empty ? BigInt(input.targetLeverageBps)
     : supply === null || supply !== mintSupply || nav === null || nav === 0n || debt === null || price === null ? null
-      : (nav + debt * 10n ** (scale - oppositeDecimals) * price / NAD) * BPS / nav;
+      : (nav + debt * 10n ** (scale - oppositeDecimals) * price / (NAD * NAD)) * BPS / nav;
   const emaSlot = amount(input.vault.fundingAprEmaLastSlot);
   const fundingBasis: HlpVaultRates['fundingBasis'] = emaSlot !== null && emaSlot > 0n ? 'ema' : 'current';
   const fundingAprNad = fundingBasis === 'ema'

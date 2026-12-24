@@ -49,7 +49,7 @@ import { listYieldRates } from '../../services/duskYieldRates';
 import { listMarketActivity } from '../../services/duskMarketActivity';
 import { listOrderHistory } from '../../services/duskOrderHistory';
 import { clearEventHistoryCache, listEventHistory } from '../../services/duskEventHistory';
-import { clearQuoteHistoryCache, listQuoteHistory } from '../../services/duskQuoteHistory';
+import { clearQuoteHistoryCache, listQuoteHistory, quoteHistoryFailureClearsCache } from '../../services/duskQuoteHistory';
 import { listArchivedQuoteHistory } from '../../services/duskArchivedQuoteHistory';
 import { openDuskChangeStream } from '../../services/duskChangeStream';
 import { listPortfolioHistory, portfolioSampleSeconds } from '../../services/duskPortfolioSnapshots';
@@ -65,6 +65,7 @@ import { PublicKey } from '@solana/web3.js';
 import { refusePartnerStreams } from '../../utils/corsOrigins';
 
 import { currentLeverageEntryMark } from '../../services/duskSelectedEntry';
+import { currentParkedPayouts } from '../../services/duskParkedPayouts';
 
 const router = Router();
 // Legacy SSE streams share the hubs without a partner budget; see corsOrigins.
@@ -135,6 +136,13 @@ router.get('/owners/:owner/leverage-valuations/:address', asyncRoute(async (req,
   res.json(await currentLeverageValuation(leverageValuationSelection(req.params.owner, req.params.address)));
 }));
 
+/** Leverage payouts the outflow breaker parked, still to withdraw with
+ * `withdraw_parked_payout`: discovered from events, balances read from the accounts. */
+router.get('/owners/:owner/parked-payouts', asyncRoute(async (req, res) => {
+  const owner = displayPublicKey(req.params.owner);
+  res.set('Cache-Control', 'no-store').json(await currentParkedPayouts(owner));
+}));
+
 /** Partner terms and accruals from streamed events, with current transfer fees. */
 router.get('/owners/:owner/referral-partner', asyncRoute(async (req, res) => {
   const authority = displayPublicKey(req.params.owner);
@@ -182,7 +190,7 @@ router.get('/history/quotes/:market', asyncRoute(async (req,res) => {
       if (!Number.isSafeInteger(sourceSlot)) throw new Error('Invalid quote-history source slot');
       return { data,sourceSlot };
     }));
-  } catch (error) { clearQuoteHistoryCache(); throw error; }
+  } catch (error) { if (quoteHistoryFailureClearsCache(error)) clearQuoteHistoryCache(); throw error; }
 }));
 
 router.get('/history/orders', asyncRoute(async (req,res) => {

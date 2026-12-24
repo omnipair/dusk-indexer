@@ -76,7 +76,7 @@ export function parseLeverageMaximumInput(value: unknown, idl: Idl): { input: Le
     return key.toBase58();
   };
   if (String(args.marginAmount) !== v.marginAmount || String(args.multiplierBps) !== (v.size?.multiplierBps ?? '10100') || Number(args.debtAsset) !== (v.debtAsset === 'base' ? 0 : 1)
-    || args.referrer !== null || args.positionOwner !== null || String(args.minCollateralOut) !== '0' || String(args.limitPriceNad) !== '0'
+    || args.referrer !== null || args.positionOwner !== null || String(args.minCollateralOut) !== '0' || String(args.limitPriceE18 ?? args.limitPriceNad) !== '0'
     || named('market') !== v.market || named('owner') !== v.owner || named('payer') !== v.owner) throw new Error('Leverage preview selection mismatch');
   const rawMaximum = idl.constants?.find((constant) => constant.name === 'LEVERAGE_MAX_MULTIPLIER_BPS')?.value;
   if (!rawMaximum || !/^\d+$/.test(rawMaximum)) throw new Error('Missing native leverage limit');

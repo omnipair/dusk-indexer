@@ -204,10 +204,24 @@ pub fn current_deployment() -> Result<DeploymentPin, FoundationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The release interval opens the slot after the later of the two
+    /// deploy slots in the vendored lock, so a re-pinned lock needs no edit.
+    fn locked_first_slot() -> u64 {
+        vendored_protocol_lock()["programs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|program| program["deployment"]["deploySlot"].as_u64().unwrap())
+            .max()
+            .unwrap()
+            + 1
+    }
+
     #[test]
     fn interval_starts_after_both_programs_are_active() {
         let pin = pinned_deployment().unwrap();
-        assert_eq!(pin.first_slot(), 471_276_210);
+        assert_eq!(pin.first_slot(), locked_first_slot());
         let archived: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../protocol/archive/next-2026-10-31-layouts/protocol.lock.json"
         ))
@@ -234,7 +248,8 @@ mod tests {
         let historical = pinned_deployment().unwrap();
         let current = current_deployment().unwrap();
         assert_eq!(historical.revision, current.revision);
-        assert_eq!(historical.first_slot(), 471_276_210);
+        assert_eq!(historical.revision, PROTOCOL_REVISION);
+        assert_eq!(historical.first_slot(), locked_first_slot());
         let metadata: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../protocol/compatible-deployment.json"
         ))
@@ -294,7 +309,12 @@ mod tests {
                 "deploySlot",
                 serde_json::json!(delegate.deployment.deploy_slot - 1),
             ),
-            ("binarySha256", serde_json::json!(dusk.binary.sha256)),
+            // Any digest other than the delegate's own; derived rather than
+            // borrowed from the other program, whose pinned binary may match.
+            (
+                "binarySha256",
+                serde_json::json!(sha256_hex(delegate.binary.sha256.as_bytes())),
+            ),
         ] {
             let mut metadata = original.clone();
             metadata[field] = value;

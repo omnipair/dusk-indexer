@@ -21,7 +21,9 @@ import {
 } from '@solana/web3.js';
 
 import { readDuskOpenEvent } from './duskEntryReceipt';
+import { readAtWalletSlot } from './duskWalletRpc';
 import { duskU64 } from './duskEntryReceipt';
+import { PRICE_SCALE, priceNadFromE18 } from './duskPriceScale';
 
 import type { DuskOrderRow } from './duskOrderCapture';
 import type { Dusk, LeveragePosition, Market } from '@omnipair/dusk-sdk';
@@ -34,11 +36,29 @@ type Entry = DuskOrderRow<'leverageEntryOrder'>;
 export interface DuskEntryOrderMark {
   observedAt: number;
   slot: number;
+  /** `priceE18` floored to NAD, for clients that still read NAD prices. */
   priceNad: bigint;
+  /** The execution price at 1e18, compared exactly with the order's `limit_price_e18`. */
+  priceE18: bigint;
   reached: boolean;
 }
 
-/** Native quote/base execution-price rounding, applied to an actual open receipt. */
+/** An entry order executes only when the open meets both its limit price and
+ * its minimum collateral; either alone is not a reached trigger. */
+export function duskEntryReached(
+  debtAsset: number,
+  priceE18: bigint,
+  limitPriceE18: bigint,
+  collateral: bigint,
+  minCollateralOut: bigint,
+) {
+  if (![0, 1].includes(debtAsset)) throw new Error('Invalid entry debt asset');
+  const price = debtAsset === 0 ? priceE18 >= limitPriceE18 : priceE18 <= limitPriceE18;
+  return price && collateral >= minCollateralOut;
+}
+
+/** Native quote/base execution-price rounding at 1e18 (`require_leverage_entry_limit`),
+ * applied to an actual open receipt: floor when base is sold, ceil when quote is sold. */
 export function duskEntryExecutionPrice(
   debtAsset: number,
   notional: bigint,
@@ -59,13 +79,14 @@ export function duskEntryExecutionPrice(
   const quote = debtAsset === 0 ? collateral : notional;
   const numerator =
     quote *
-    1_000_000_000n *
+    PRICE_SCALE *
     10n ** BigInt(Math.max(0, baseDecimals - quoteDecimals));
   const denominator =
     base * 10n ** BigInt(Math.max(0, quoteDecimals - baseDecimals));
   const price =
     (numerator + (debtAsset === 1 ? denominator - 1n : 0n)) / denominator;
-  return duskU64(price.toString());
+  if (price >= 1n << 128n) throw new Error('Entry execution price exceeds u128');
+  return price;
 }
 
 /** Only decoded, same-bank evidence can supply an order's current price. */
@@ -168,7 +189,6 @@ export async function readDuskEntryOrderReceipt(
     margin > BigInt(order.marginAmount.toString()) ||
     collateral <= 0n ||
     collateral > BigInt(event.swap.amountOut.toString()) ||
-    collateral < BigInt(order.minCollateralOut.toString()) ||
     !escrow.isInitialized ||
     escrow.isFrozen ||
     !escrow.owner.equals(new PublicKey(row.address)) ||
@@ -192,19 +212,24 @@ export async function readDuskEntryOrderReceipt(
       BigInt(amm.launchRateLimitDurationSeconds.toString())
   )
     throw new Error('Entry delegate is restricted during this market launch');
-  const priceNad = duskEntryExecutionPrice(
+  const priceE18 = duskEntryExecutionPrice(
     order.debtAsset,
     notional,
     collateral,
     market.baseSide.assetDecimals,
     market.quoteSide.assetDecimals,
   );
+  const limit = BigInt(order.limitPriceE18.toString());
   return {
-    priceNad,
-    reached:
-      order.debtAsset === 0
-        ? priceNad >= BigInt(order.limitPriceNad.toString())
-        : priceNad <= BigInt(order.limitPriceNad.toString()),
+    priceNad: priceNadFromE18(priceE18),
+    priceE18,
+    reached: duskEntryReached(
+      order.debtAsset,
+      priceE18,
+      limit,
+      collateral,
+      BigInt(order.minCollateralOut.toString()),
+    ),
   };
 }
 
@@ -232,8 +257,10 @@ export async function previewDuskEntryOrder(
     collateralMint: order.collateralMint,
     marginAmount: order.marginAmount.toString(),
     multiplierBps: order.multiplierBps.toString(),
-    minCollateralOut: order.minCollateralOut.toString(),
-    limitPriceNad: 0,
+    // The mark is the current open, met or not. The order's own minimum is
+    // part of `reached`; enforcing it here would hide every unreached mark.
+    minCollateralOut: '0',
+    limitPriceE18: 0,
   });
   const idl = dusk.program.idl.instructions.find(
     (i) => i.name === 'openLeverage',
@@ -304,25 +331,29 @@ export async function previewDuskEntryOrder(
       ],
     }).compileToV0Message(),
   );
-  const result = await dusk.program.provider.connection.simulateTransaction(
-    tx,
-    {
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      commitment: 'confirmed',
-      minContextSlot: floor,
-      innerInstructions: true,
-      accounts: {
-        encoding: 'base64',
-        addresses: [
-          row.address,
-          order.market.toBase58(),
-          order.position.toBase58(),
-          fundingVault.toBase58(),
-          SYSVAR_CLOCK_PUBKEY.toBase58(),
-        ],
-      },
-    },
+  // The order was read at `floor`; a simulation replica a slot behind it is
+  // retried like every other wallet simulation, never treated as no mark.
+  const result = await readAtWalletSlot(
+    { readKind: 'entry-simulation', rpcMethod: 'simulateTransaction', minimumSlot: floor },
+    () =>
+      dusk.program.provider.connection.simulateTransaction(tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: 'confirmed',
+        minContextSlot: floor,
+        innerInstructions: true,
+        accounts: {
+          encoding: 'base64',
+          addresses: [
+            row.address,
+            order.market.toBase58(),
+            order.position.toBase58(),
+            fundingVault.toBase58(),
+            SYSVAR_CLOCK_PUBKEY.toBase58(),
+          ],
+        },
+      }),
+    signal,
   );
   if (
     !Number.isSafeInteger(result.context.slot) ||

@@ -32,7 +32,7 @@ async function fixture() {
     );
     Object.assign(account, {
       owner, market, positionId: displayKey(100 + orderId), debtMint: quote, collateralMint: base, orderId: new BN(orderId),
-      debtAsset: 1, marginAmount: new BN(2_000_000), multiplierBps: new BN(30_000), limitPriceNad: new BN(1_250_000_000),
+      debtAsset: 1, marginAmount: new BN(2_000_000), multiplierBps: new BN(30_000), limitPriceE18: new BN('1250000000000000000'),
       expiryUnixTimestamp: new BN((state.now + 60n).toString()), bump, ...changes,
     });
     account.position = f.dusk.get.pda.leveragePosition(market, owner, account.positionId, address)[0];
@@ -77,7 +77,7 @@ test('book orders keep live, unexpired orders at or after the book bank and drop
   assert.deepEqual(result.orders.map((row) => row.address).sort(), [live, sell].sort());
   assert.deepEqual(result.orders.find((row) => row.address === live), {
     address: live, owner: displayKey(81).toBase58(), debtAsset: 1, marginAmount: '2000000', multiplierBps: '30000',
-    limitPriceNad: '1250000000', expiryUnixTimestamp: '1790000060',
+    limitPriceNad: '1250000000', limitPriceE18: '1250000000000000000', expiryUnixTimestamp: '1790000060',
   });
   assert.equal(f.state.requests[0].minContextSlot, 1490);
   assert.equal(f.state.requests[0].keys.at(-1), SYSVAR_CLOCK_PUBKEY.toBase58());

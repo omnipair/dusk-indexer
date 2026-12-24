@@ -9,7 +9,8 @@ test('exit marks use the current-slot collateral/debt EMA and validate simulatio
   const key = new PublicKey(Buffer.alloc(32, 7));
   const expected = { version: marketLayoutVersion(), srlpMint: key, paramsHash: Array(32).fill(4),
     baseSide: { assetMint: key }, quoteSide: { assetMint: key },
-    risk: { lastSnapshotSlot: 100, basePriceEmaNad: 2_000_000_000n, quotePriceEmaNad: 500_000_000n } } as unknown as Market;
+    // Layout 25 stores the EMAs at 1e18; the mark keeps them exact and floors only its NAD view.
+    risk: { lastSnapshotSlot: 100, basePriceEmaE18: 2_000_000_000_123_456_789n, quotePriceEmaE18: 500_000_000_987_654_321n } } as unknown as Market;
   let returned = expected;
   const result = { context: { slot: 100 }, value: { err: null as unknown,
     accounts: [{ executable: false, owner: key.toBase58(), data: [Buffer.from('market').toString('base64'), 'base64'] }] } };
@@ -20,7 +21,9 @@ test('exit marks use the current-slot collateral/debt EMA and validate simulatio
     } } } } as unknown as Dusk;
   const mark = (side = 1) => previewDuskExitOrderMark(dusk, key, expected, side, key.toBase58(), 100);
   assert.equal((await mark(1))?.priceNad, 2_000_000_000n);
+  assert.equal((await mark(1))?.priceE18, 2_000_000_000_123_456_789n);
   assert.equal((await mark(0))?.priceNad, 500_000_000n);
+  assert.equal((await mark(0))?.priceE18, 500_000_000_987_654_321n);
   returned = { ...expected, risk: { ...expected.risk, lastSnapshotSlot: 99 } } as unknown as Market;
   await assert.rejects(mark(), /snapshot changed/);
   returned = expected;

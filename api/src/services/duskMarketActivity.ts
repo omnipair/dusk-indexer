@@ -171,7 +171,8 @@ export async function readMarketActivity(client: PoolClient,options: MarketActiv
           const projected = projectObservedPrices({ pin: loadPinnedProtocol(),observation: row.price_payload,
             blockTime: row.price_time.toISOString(),references });
           basis = { capture: { id: row.price_key,slot: Number(row.price_slot),blockTime: row.price_time.toISOString() },
-            bound: projected.bound,prices: projected.prices,spotPrices: projected.spotPrices,stablecoins: projected.stablecoins };
+            bound: projected.bound,prices: projected.prices,spotPrices: projected.spotPrices,
+            spotPricesE18: projected.spotPricesE18,stablecoins: projected.stablecoins };
           prices.set(row.price_key,basis);
         }
       } else if (row.market_created) {

@@ -1,6 +1,7 @@
 import { PublicKey } from '@solana/web3.js';
 import { formatUsd, usdUnits } from './duskPortfolioMath';
 import { multiplyPriceRatio } from './duskPriceMath';
+import { NAD_SCALE, PRICE_SCALE } from './duskPriceScale';
 
 export const ACTIVITY_EVENTS = [
   'SwapExecuted', 'LeveragePositionOpened', 'LeveragePositionUpdated',
@@ -133,6 +134,8 @@ export interface ActivityPriceBasis {
   capture: { id: string; slot: number; blockTime: string } | null;
   bound: { baseMint: string; quoteMint: string; baseDecimals: number; quoteDecimals: number };
   spotPrices?: { base: string; quote: string };
+  /** The same quotes at 1e18. Derived prices use these when present. */
+  spotPricesE18?: { base: string; quote: string };
   prices: { mint: string; decimals: number; priceUsd: string; quality: string; observationId?: string }[];
   /** The market's mints that the dated reference policy marks as USD stablecoins. */
   stablecoins?: string[];
@@ -164,8 +167,9 @@ export function activityPriceBasis(basis: ActivityPriceBasis,external: ActivityE
     const quoted = (price: { mint: string; decimals: number }) => price.mint === otherMint && price.decimals === otherDecimals;
     const other = stablecoins.has(mint) ? undefined
       : valid.find(quoted) ?? (stablecoins.has(otherMint) ? basis.prices.find(quoted) : undefined);
-    const spot = BigInt(basis.spotPrices?.[side] ?? '0');
-    if (other && spot>0n) return [{ mint,decimals,priceUsd: multiplyPriceRatio(other.priceUsd,spot,1_000_000_000n),
+    const exact = basis.spotPricesE18 !== undefined;
+    const spot = BigInt((exact ? basis.spotPricesE18?.[side] : basis.spotPrices?.[side]) ?? '0');
+    if (other && spot>0n) return [{ mint,decimals,priceUsd: multiplyPriceRatio(other.priceUsd,spot,exact ? PRICE_SCALE : NAD_SCALE),
       quality: 'derived-reference',observationId: other.observationId }];
     return basis.prices.filter((price) => price.mint === mint);
   });
@@ -184,7 +188,7 @@ export function valueActivityAmounts(amounts: ActivityAmount[],price: ActivityPr
   if (capture && (!Number.isSafeInteger(capture.slot) || capture.slot>=eventSlot || capture.slot<0
     || !Number.isFinite(Date.parse(capture.blockTime)) || Date.parse(capture.blockTime)>Date.parse(eventTime)))
     throw new Error('Native activity price is outside the event-time boundary');
-  if (price && !capture && (price.spotPrices || price.prices.some((quote) => quote.quality === 'derived-reference')))
+  if (price && !capture && (price.spotPrices || price.spotPricesE18 || price.prices.some((quote) => quote.quality === 'derived-reference')))
     throw new Error('Native activity price derives from a missing snapshot');
   const mintOf = (asset: ActivityAmount['asset']) => 'mint' in asset ? asset.mint : price
     ? asset.side === 0 ? price.bound.baseMint : price.bound.quoteMint : null;
