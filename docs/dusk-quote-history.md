@@ -72,9 +72,21 @@ Zero quotes do not create zero-price candles, and empty buckets are not filled.
 about uncaptured historical banks. The response also includes a SHA-256 digest
 of the normalized selection, output, and coverage.
 
+## Executed volume (`volumeRaw`)
+
+Each active candle includes the raw traded amount of the token selected by
+`side` as an unsigned decimal string. Divide by 10 raised to that token’s
+decimals from the market binding. Every canonical `SwapExecuted` in the
+bucket contributes the selected token’s `amount_in` or `amount_out` once,
+including multiple fills in one slot. Each bucket counts distinct slots for
+its price samples. Fills from the same slot on opposite sides of a time
+boundary contribute to their respective buckets. An absent or null amount
+means volume is unavailable, as on archived price-only candles. The amount
+is in token units with no USD conversion.
+
 ## Pre-trade open (`openStart`)
 
-Live candles sample `SwapExecuted` snapshots (`streamed_market_snapshots`),
+Live candles sample the same `SwapExecuted` events as `streamed_market_snapshots`,
 whose prices are post-swap, so a bucket's `open` already includes its first
 swap's move. When no earlier sample precedes the bucket, as on a market's first
 swap, the response does not show where that move started: on devnet market
@@ -92,10 +104,9 @@ spot 1019035720 on that market).
 
 `openStart` is `null` when the bucket's opening sample carries no start price,
 when that price is zero on the requested side, and on archived reads: saved
-preview captures have no start price. The snapshot view does not expose
-`start_price_nad`, so the read takes it from the opening sample's own event
-observation, one primary-key lookup per bucket, and no migration is needed. The
-field is additive: `schemaVersion` stays `dusk-quote-history.v1`, `basis` stays
+preview captures have no start price. The query reads the opening price and
+executed amounts directly from the streamed event payloads. No migration is
+needed. The fields are additive. `schemaVersion` stays `dusk-quote-history.v1`, `basis` stays
 `sampled-program-spot-quotes.v1`, and `open`, `high`, `low` and `close` keep
 their meaning. The payload stream's `candles` frames carry the same candles.
 

@@ -23,6 +23,24 @@ const query = { market: observedMarket.market,side: 'base' as const,since: '2026
 const observe = (client: PoolClient,slot: number,time: string,baseSpotNad: bigint,extra: Parameters<typeof streamedSwapSnapshot>[1] extends infer O ? Partial<O> : never = {}) =>
   streamedSwapSnapshot(client,{ slot,time,baseSpotNad,...extra });
 
+test('volume counts every execution including same-slot fills, on the requested side and in its own bucket',()=>transaction(async client=>{
+  const common = { quoteSpotNad: 400_000_000n };
+  await observe(client,900_600_001,'2026-09-02T00:00:10Z',2_500_000_000n,
+    { ...common,amountIn: 9007199254740993n,amountOut: 12n });
+  await observe(client,900_600_001,'2026-09-02T00:00:10Z',2_500_000_000n,
+    { ...common,inputSide: 1,amountIn: 24n,amountOut: 8n });
+  // The same slot can straddle a clock boundary in the stream.
+  await observe(client,900_600_001,'2026-09-02T00:01:00Z',2_500_000_000n,
+    { ...common,inputSide: 1,amountIn: 18n,amountOut: 6n });
+  const base = await readQuoteHistory(client,query);
+  assert.deepEqual(base.candles.map(c=>[c.samples,c.volumeRaw]),[['1','9007199254741001'],['1','6']]);
+  const inverse = await readQuoteHistory(client,{...query,side:'quote'});
+  assert.deepEqual(inverse.candles.map(c=>c.volumeRaw),['36','18']);
+  const merged = await readQuoteHistory(client,{...query,side:'quote',resolutionSeconds:300});
+  assert.deepEqual(merged.candles.map(c=>c.volumeRaw),['54']);
+  assert.equal(merged.candles[0].samples,'1');
+}));
+
 test('candles take OHLC from swap snapshots in slot order and leave gaps and zero quotes unfilled',() => transaction(async client => {
   await observe(client,900_600_003,'2026-09-02T00:00:40Z',2_000_000_000n);
   await observe(client,900_600_001,'2026-09-02T00:00:10Z',2_500_000_000n);

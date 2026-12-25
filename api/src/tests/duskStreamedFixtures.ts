@@ -59,6 +59,7 @@ export const observedMarket = { market: checkpointFixture().source().market,base
 export async function streamedSwapSnapshot(client: PoolClient,options: {
   time: string; slot?: number; market?: string; baseMint?: string; quoteMint?: string; srlp?: string;
   baseSpotNad?: bigint; quoteSpotNad?: bigint; baseEmaNad?: bigint; quoteEmaNad?: bigint; startPriceNad?: bigint;
+  inputSide?: 0 | 1; amountIn?: bigint; amountOut?: bigint;
   srlpSupply?: bigint; baseReserve?: bigint; quoteReserve?: bigint;
   baseSwapIndex?: bigint; baseInterestIndex?: bigint; quoteSwapIndex?: bigint; quoteInterestIndex?: bigint;
 }) {
@@ -72,8 +73,9 @@ export async function streamedSwapSnapshot(client: PoolClient,options: {
     quoteMint: options.quoteMint ?? observedMarket.quoteMint,srlp: options.srlp ?? observedMarket.srlp,
     baseHlp: key(115),quoteHlp: key(116) },options.slot === undefined ? undefined : options.slot-1);
   return streamedEvent(client,'SwapExecuted',{ market,slot: String(options.slot ?? 0),trader: key(117),
-    asset_in_side: '0',fee_asset_side: '0',amount_in: '1',amount_out: '0',gross_amount_out: '0',
-    amount_in_after_fee: '1',base_fee: '0',divergence_fee: '0',volatility_fee: '0',retained_fee: '0',compounded_fee: '0',
+    asset_in_side: String(options.inputSide ?? 0),fee_asset_side: '0',amount_in: String(options.amountIn ?? 1n),
+    amount_out: String(options.amountOut ?? 0n),gross_amount_out: String(options.amountOut ?? 0n),
+    amount_in_after_fee: String(options.amountIn ?? 1n),base_fee: '0',divergence_fee: '0',volatility_fee: '0',retained_fee: '0',compounded_fee: '0',
     srlp_supply: (options.srlpSupply ?? 1_000_000n).toString(),
     base_live_reserve: (options.baseReserve ?? 0n).toString(),quote_live_reserve: (options.quoteReserve ?? 0n).toString(),
     ...(options.startPriceNad === undefined ? {} : { start_price_nad: options.startPriceNad.toString() }),
