@@ -3,8 +3,8 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { PoolClient } from 'pg';
 import pool from '../config/database';
-import { readQuoteHistory, readQuoteHistoryRequest } from '../services/duskQuoteHistory';
-import { key, observedMarket, streamedIdentity, streamedSwapSnapshot } from './duskStreamedFixtures';
+import { observedQuoteRevision, readQuoteHistory, readQuoteHistoryRequest } from '../services/duskQuoteHistory';
+import { key, observedMarket, streamedEvent, streamedIdentity, streamedSwapSnapshot } from './duskStreamedFixtures';
 
 if (process.env.DUSK_ALLOW_DISPOSABLE_DB_TESTS !== 'true' || !process.env.DATABASE_URL)
   throw new Error('A disposable DATABASE_URL is required');
@@ -99,11 +99,51 @@ test('incremental refresh widens to a late observation\'s bucket and rejects a r
   await assert.rejects(readQuoteHistoryRequest(client,query,{ afterRevision: (BigInt(update.revision)+1n).toString(),afterUntil: query.until }),/regressed/);
 }));
 
+test('the newest eligible observation agrees with the canonical view even past incomplete or orphaned fills',()=>transaction(async client=>{
+  const check = async () => {
+    const expected = await client.query(`SELECT COALESCE(max(observation_id),0)::text AS revision
+      FROM dusk_ingestion.streamed_market_snapshots
+      WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND market=$5`,
+    [...streamedIdentity,query.market]);
+    const revision = await observedQuoteRevision(client,query.market);
+    assert.equal(revision,expected.rows[0].revision);
+    return revision;
+  };
+  const time = '2026-09-02T00:00:20Z';
+  await streamedEvent(client,'SwapExecuted',{market:query.market,srlp_supply:'1',base:{},quote:{}},900_600_030,time);
+  assert.equal(await check(),'0'); // No MarketCreated yet.
+  await observe(client,900_600_032,time,2_000_000_000n);
+  const first = await check();
+  assert.notEqual(first,'0');
+  await observe(client,900_600_033,time,3_000_000_000n,{market:key(167)});
+  await streamedEvent(client,'SwapExecuted',{market:query.market,base:{},quote:{}},900_600_034,time);
+  const orphan = await observe(client,900_600_035,time,4_000_000_000n);
+  await client.query('DELETE FROM dusk_ingestion.canonical_events WHERE event_key=$1',[orphan.eventKey]);
+  assert.equal(await check(),first);
+  const late = await observe(client,900_600_031,time,5_000_000_000n);
+  assert.notEqual(await check(),first);
+  await client.query('DELETE FROM dusk_ingestion.event_stream WHERE event_key=$1',[late.eventKey]);
+  assert.equal(await check(),first);
+}));
+
+test('an unchanged revision still reloads the partial bucket without scanning for late rows',()=>transaction(async client=>{
+  await observe(client,900_610_031,'2026-09-02T00:02:10Z',2_000_000_000n);
+  const first = await readQuoteHistory(client,query);
+  const counted={query:(sql:string,values:unknown[])=>{
+    assert.doesNotMatch(sql,/min\(time\) AS earliest/);
+    return client.query(sql,values);
+  }} as unknown as PoolClient;
+  const update = await readQuoteHistoryRequest(counted,query,{ afterRevision:first.revision,afterUntil:query.until });
+  assert.ok('history' in update);
+  assert.equal(update.history.window.since,'2026-09-02T00:02:00.000Z');
+  assert.deepEqual(update.history.candles,first.candles);
+}));
+
 test('the revision and candles share a snapshot and invalidate on late arrivals',()=>transaction(async client=>{
   await observe(client,900_610_020,'2026-09-02T00:02:10Z',2_000_000_000n);
   let lookups=0;
   const counted={query:(sql:string,values:unknown[])=>{
-    if (sql.includes('AS revision FROM') || sql.includes('AS revision\n')) lookups++;
+    if (/\bAS revision\b/.test(sql)) lookups++;
     return client.query(sql,values);
   }} as unknown as PoolClient;
   const read=()=>readQuoteHistoryRequest(counted,query,undefined,true);
