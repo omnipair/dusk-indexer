@@ -90,15 +90,32 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
   const window = quoteHistorySelection(query),pin = loadPinnedProtocol();
   const witness = (value: { id: string; hash: string; price: string; time: string; slot: string }) =>
     ({ captureId: value.id,sourceHash: value.hash,price: nadPrice(value.price),time: new Date(value.time).toISOString(),sourceSlot: value.slot });
-  const selection = await timedClientQuery(client,'quotes.candles',`WITH selected AS MATERIALIZED (
-    SELECT observation_id,slot,time AS block_time,payload_hash,
+  // Use the same pinned SwapExecuted rows as streamed_market_snapshots, with
+  // the two executed amounts still present. A slot can contain many fills.
+  const selection = await timedClientQuery(client,'quotes.candles',`WITH swaps AS MATERIALIZED (
+    SELECT e.observation_id,e.slot,e.time AS block_time,e.payload_hash,e.payload,
+      m.base_mint,m.quote_mint,m.base_decimals,m.quote_decimals
+    FROM dusk_ingestion.streamed_events e
+    JOIN dusk_ingestion.streamed_markets m ON (m.cluster,m.program_id,m.idl_hash,m.protocol_revision,m.market)=
+      (e.cluster,e.program_id,e.idl_hash,e.protocol_revision,e.payload->>'market')
+    WHERE e.cluster=$1 AND e.program_id=$2 AND e.idl_hash=$3 AND e.protocol_revision=$4
+      AND m.market=$5 AND e.time>=$7::timestamptz AND e.time<$8::timestamptz AND e.slot>=$9
+      AND e.event_name='SwapExecuted' AND e.payload ?& ARRAY['srlp_supply','base','quote']
+  ), selected AS MATERIALIZED (
+    SELECT observation_id,slot,block_time,payload_hash,base_mint,quote_mint,base_decimals,quote_decimals,
+      extract(epoch FROM dusk_ingestion.quote_bucket(block_time,$10::int))::bigint AS bucket,
       COALESCE(div((payload->$6::text->>'spot_price_e18')::numeric,1000000000),(payload->$6::text->>'spot_price_nad')::numeric) AS price,
       COALESCE(div((payload->$6::text->>'price_ema_e18')::numeric,1000000000),(payload->$6::text->>'price_ema_nad')::numeric) AS oracle,
-      payload->'base'->>'asset_mint' AS base_mint,payload->'quote'->>'asset_mint' AS quote_mint,
-      (payload->'base'->>'asset_decimals')::int AS base_decimals,(payload->'quote'->>'asset_decimals')::int AS quote_decimals
-    FROM dusk_ingestion.streamed_market_snapshots
-    WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
-      AND market=$5 AND time>=$7::timestamptz AND time<$8::timestamptz AND slot>=$9
+      COALESCE(payload->>'start_price_e18',((payload->>'start_price_nad')::numeric*1000000000)::text) AS start_e18,
+      CASE payload->>'asset_in_side'
+        WHEN '0' THEN (payload->>CASE WHEN $6='base' THEN 'amount_in' ELSE 'amount_out' END)::numeric
+        WHEN '1' THEN (payload->>CASE WHEN $6='quote' THEN 'amount_in' ELSE 'amount_out' END)::numeric
+      END AS amount
+    FROM swaps
+  ), volumes AS (
+    SELECT bucket AS time,
+      CASE WHEN count(amount)=count(*) THEN sum(amount)::text END AS volume_raw
+    FROM selected GROUP BY 1
   ), coverage AS (
     SELECT count(*)::text AS captures,min(slot)::text AS first_slot,max(slot)::text AS last_slot,
       min(block_time) AS first_time,max(block_time) AS last_time,COALESCE(max(observation_id),0)::text AS watermark,
@@ -106,7 +123,10 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
       (array_agg(json_build_object('baseMint',base_mint,'quoteMint',quote_mint,'baseDecimals',base_decimals,'quoteDecimals',quote_decimals)))[1] AS binding
     FROM selected
   ), samples AS MATERIALIZED (
-    SELECT DISTINCT ON(slot) observation_id,slot,block_time,price,oracle,payload_hash FROM selected ORDER BY slot,observation_id
+    -- Two fills in one slot can be timestamped on opposite sides of a minute.
+    -- Keep a price witness in each bucket so neither volume disappears.
+    SELECT DISTINCT ON(bucket,slot) bucket,observation_id,slot,block_time,price,oracle,payload_hash,start_e18
+    FROM selected ORDER BY bucket,slot,observation_id
   ), counts AS (
     SELECT count(*)::text AS samples,count(*) FILTER(WHERE price=0)::text AS unavailable FROM samples
   ), witnesses AS (
@@ -114,21 +134,17 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
       json_build_object('id',observation_id::text,'hash',payload_hash,'price',oracle::text,'time',block_time,'slot',slot::text) AS ema
     FROM samples WHERE price>0
   ), buckets AS (
-    SELECT extract(epoch FROM dusk_ingestion.quote_bucket(block_time,$10::int))::bigint AS time,
+    SELECT bucket AS time,
       count(*)::text AS samples,min(slot)::text AS first_slot,max(slot)::text AS last_slot,
       (array_agg(spot ORDER BY block_time,slot))[1] AS open,
+      (array_agg(start_e18 ORDER BY block_time,slot))[1] AS open_start_e18,
       (array_agg(spot ORDER BY block_time DESC,slot DESC))[1] AS close,
       (array_agg(ema ORDER BY block_time DESC,slot DESC))[1] AS oracle_close,
       (array_agg(spot ORDER BY price DESC,block_time,slot))[1] AS high,
       (array_agg(spot ORDER BY price,block_time,slot))[1] AS low
     FROM witnesses GROUP BY 1
   ), candles AS (
-    -- The snapshot payload omits the start price. Read it from the open's own
-    -- observation, one primary-key lookup per bucket (1e18 since layout 25, at NAD floored).
-    SELECT buckets.*,(SELECT COALESCE(o.decoded_payload->>'start_price_e18',
-        ((o.decoded_payload->>'start_price_nad')::numeric*1000000000)::text) FROM dusk_ingestion.event_observations o
-        WHERE o.observation_id=(buckets.open->>'id')::bigint) AS open_start_e18
-    FROM buckets
+    SELECT buckets.*,volumes.volume_raw FROM buckets JOIN volumes USING(time)
   ) SELECT row_to_json(coverage) AS coverage,row_to_json(counts) AS counts,
       COALESCE((SELECT json_agg(candles ORDER BY time) FROM candles),'[]'::json) AS buckets
     FROM coverage CROSS JOIN counts`,
@@ -137,10 +153,12 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
   const { coverage,counts,buckets } = selection.rows[0];
   if (coverage.bindings>1) throw new Error('FINALIZED_INVARIANT: market quote bindings changed');
   const candles = (buckets as { time: string; samples: string; first_slot: string; last_slot: string; open: never; high: never;
-    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_e18: string | null }[]).map(row => {
+    low: never; close: never; oracle_close: { price: string } & Parameters<typeof witness>[0]; open_start_e18: string | null;
+    volume_raw: string | null }[]).map(row => {
     // openStart describes the same capture as open, at the swap's pre-trade price.
     const open = witness(row.open),start = sideStartPriceNad(row.open_start_e18,query.side);
     return { time: Number(row.time),samples: row.samples,firstSourceSlot: row.first_slot,lastSourceSlot: row.last_slot,
+      volumeRaw: row.volume_raw,
       open,openStart: start === null ? null : { ...open,price: nadPrice(start) },
       high: witness(row.high),low: witness(row.low),close: witness(row.close),
       oracleClose: row.oracle_close.price !== '0' ? witness(row.oracle_close) : null };
