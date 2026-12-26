@@ -243,7 +243,7 @@ export async function captureWalletSnapshot(
     const p = dusk.program.coder.accounts.decode<LeveragePosition>('leveragePosition', Buffer.from(row.data,'base64'));
     return p.collateralAmount.isZero() ? [] : [{address:row.address,market:p.market.toBase58(),
       openedSlot:Number(p.openedSlot.toString()),marginRaw:p.marginAmount.toString(),
-      collateralRaw:p.collateralAmount.toString(),debtShares:p.debtShares.toString()}];
+      collateralRaw:p.collateralAmount.toString(),debtShares:p.debtShares.toString(),parkedRaw:p.parkedPayout.toString()}];
   });
   const cashFlows = await perfMetrics.measure('wallet.db.cash-flows', () => deps.cashFlows(owner,cashFlowPositions,deployment.sourceSlot)).catch(() =>
     cashFlowPositions.map(p => ({address:p.address,market:p.market,openedSlot:p.openedSlot,

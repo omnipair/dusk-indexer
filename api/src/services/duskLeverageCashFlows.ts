@@ -5,7 +5,7 @@ import { readStreamCursor } from './duskHistoryCoverage';
 
 export interface LeverageCashFlowPosition {
   address: string; market: string; openedSlot: number;
-  marginRaw: string; collateralRaw: string; debtShares: string;
+  marginRaw: string; collateralRaw: string; debtShares: string; parkedRaw: string;
 }
 export interface LeverageCashFlowEvent {
   eventName: string; slot: number; payload: Record<string, unknown>;
@@ -16,17 +16,25 @@ function amount(value: unknown, max = U64): bigint {
     throw new Error('Invalid leverage cash-flow amount');
   return BigInt(value);
 }
+function change(value: unknown): bigint {
+  return typeof value === 'string' && value.startsWith('-') && value !== '-0' ? -amount(value.slice(1),U128) : amount(value,U128);
+}
 function fields(value: unknown): Record<string,unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Missing leverage cash-flow state');
   return value as Record<string,unknown>;
 }
 
 /** Total position PnL = marked equity + owner withdrawals - contributed capital.
- * Keep the program's original entry-margin basis (credited opening margin).
- * Later updates report actual gross owner debits and net owner credits. This is
- * position PnL in debt tokens, not a wallet return including network/order fees.
- * Sums are independent of transaction arrival order. The on-chain opened slot
- * separates reused PDAs; ambiguous same-slot reuse remains explicitly unknown. */
+ * Contributed capital starts at the opening event's credited margin. The account's
+ * `margin_amount` is no substitute: the program releases it in proportion to every
+ * collateral debit (decrease, partial close, partial liquidation) and adds each
+ * increase's margin. Later updates report actual gross owner debits and net owner
+ * credits. This is position PnL in debt tokens, not a wallet return including
+ * network/order fees.
+ * Sums are independent of transaction arrival order. The collateral and parked
+ * payout they add up to must be the account's, so a missing, late or uncounted
+ * event leaves the history unknown rather than a wrong total. The on-chain opened
+ * slot separates reused PDAs; ambiguous same-slot reuse remains explicitly unknown. */
 export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowPosition,
   events: LeverageCashFlowEvent[], sourceSlot: number) {
   const unavailable = () => ({address:position.address,market:position.market,openedSlot:position.openedSlot,
@@ -34,10 +42,9 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
   try {
     const rows = events.filter(row => row.payload.position === position.address && row.slot>=position.openedSlot);
     const openings = rows.filter(row => row.eventName === 'LeveragePositionOpened');
-    if (sourceSlot<position.openedSlot || openings.length!==1 || openings[0].slot!==position.openedSlot
-      || amount(openings[0].payload.margin_amount)!==amount(position.marginRaw)) return unavailable();
+    if (sourceSlot<position.openedSlot || openings.length!==1 || openings[0].slot!==position.openedSlot) return unavailable();
     const initial = openings[0].payload;
-    let contributed = amount(position.marginRaw), withdrawn = 0n;
+    let contributed = amount(initial.margin_amount), withdrawn = 0n, collateral = 0n, parked = 0n;
     let lastSlot = -1, states: {collateral:bigint;shares:bigint}[] = [];
     for (const row of rows) {
       // A payout the outflow breaker parked reaches the owner later; count it
@@ -45,11 +52,15 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
       if (row.eventName === 'ParkedPayoutWithdrawn') {
         const p = row.payload;
         // A withdrawal that closed the account ended an earlier life of this
-        // address: the open position being valued cannot have closed.
-        if (p.closed === true) continue;
+        // address: the open position being valued cannot have closed. Any other
+        // event in that slot could belong to either life.
+        if (p.closed === true) {
+          if (rows.some(other => other!==row && other!==openings[0] && other.slot===row.slot)) return unavailable();
+          continue;
+        }
         if (!Number.isSafeInteger(row.slot) || p.market!==position.market || p.owner!==owner || row.slot>sourceSlot
           || p.debt_asset_mint!==initial.debt_asset_mint) return unavailable();
-        withdrawn += amount(p.received);
+        withdrawn += amount(p.received); parked -= amount(p.received);
         if (withdrawn>U128) return unavailable();
         continue;
       }
@@ -60,9 +71,13 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
       if (!settlement && (p.debt_asset_mint!==initial.debt_asset_mint || p.collateral_asset_mint!==initial.collateral_asset_mint)) return unavailable();
       if (row.eventName === 'LeveragePositionUpdated') {
         contributed += amount(p.owner_debit); withdrawn += amount(p.owner_credit);
-      } else if (row.eventName === 'FlashLiquidationSettled') withdrawn += amount(p.owner_surplus);
-      else if (row.eventName === 'EmergencyLiquidationSettled') withdrawn += amount(fields(p.quote).owner_credit);
-      else if (row.eventName !== 'LeveragePositionOpened') return unavailable();
+        collateral += change(p.collateral_delta); parked += amount(p.parked);
+      } else if (row.eventName === 'FlashLiquidationSettled') {
+        withdrawn += amount(p.owner_surplus); collateral -= amount(p.collateral_debit);
+      } else if (row.eventName === 'EmergencyLiquidationSettled') {
+        withdrawn += amount(fields(p.quote).owner_credit); collateral -= amount(fields(p.quote).collateral_debit);
+      } else if (row.eventName === 'LeveragePositionOpened') collateral += amount(p.collateral_amount);
+      else return unavailable();
       if (contributed>U128 || withdrawn>U128) return unavailable();
       const post = { collateral:amount(state[settlement?'leverage_collateral_amount':'collateral_amount']),
         shares:amount(state[settlement?'leverage_debt_shares':'debt_shares'],U128) };
@@ -70,6 +85,10 @@ export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowP
       else if (row.slot===lastSlot) states.push(post);
     }
     if (!states.some(state => state.collateral===amount(position.collateralRaw) && state.shares===amount(position.debtShares,U128))) return unavailable();
+    // Every atom of margin the account holds was contributed. A transfer fee on a
+    // parked payout leaves it unreconciled, and so unknown.
+    if (collateral!==amount(position.collateralRaw) || parked!==amount(position.parkedRaw)
+      || amount(position.marginRaw)>contributed) return unavailable();
     return {address:position.address,market:position.market,openedSlot:position.openedSlot,sourceSlot,
       status:'available' as const,basis:'entry-margin-owner-flows.v1' as const,
       contributedRaw:contributed.toString(),withdrawnRaw:withdrawn.toString()};
@@ -96,7 +115,7 @@ export async function readLeverageCashFlows(owner: string, positions: LeverageCa
         AND payload->>'position'=ANY($5::text[]) AND slot BETWEEN $6 AND $7
         AND event_name IN ('LeveragePositionOpened','LeveragePositionUpdated','LeveragePositionClosed',
           'LeveragePositionLiquidated','DebtFreePositionClosed','FlashLiquidationSettled','EmergencyLiquidationSettled',
-          'ParkedPayoutWithdrawn')
+          'ParkedPayoutWithdrawn','RepaidLeveragePartlyWithdrawn')
       LIMIT 10001`,[pin.cluster,pin.dusk.programId,pin.dusk.idlCanonicalSha256,pin.revision,
       positions.map(p=>p.address),Math.min(...positions.map(p=>p.openedSlot)),sourceSlot]);
     const events = rows.rows.length>10000 || new Set(rows.rows.map(row=>row.event_key)).size!==rows.rows.length

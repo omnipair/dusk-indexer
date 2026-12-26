@@ -75,7 +75,8 @@ shut down. Paths are the same on both.
 ## Not covered yet
 
 - The open-position views ignore `RepaidLeveragePartlyWithdrawn` (a partial
-  withdrawal of repaid leverage collateral); the account read stays exact.
+  withdrawal of repaid leverage collateral); the account read stays exact, and
+  the position's cash flows read as unavailable.
 - `/history/events` does not list `ParkedPayoutWithdrawn`, `OutflowCapUpdated`
   or `RepaidLeveragePartlyWithdrawn`.
 - The unpriced remainder a write-off leaves (refilled from swap fees) is not

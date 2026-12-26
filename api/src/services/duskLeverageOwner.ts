@@ -118,6 +118,7 @@ export async function currentLeverageOwner(address: string) {
                     marginRaw: p.marginAmount.toString(),
                     collateralRaw: p.collateralAmount.toString(),
                     debtShares: p.debtShares.toString(),
+                    parkedRaw: p.parkedPayout.toString(),
                   },
                 ];
           });

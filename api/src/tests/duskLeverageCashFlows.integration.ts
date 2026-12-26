@@ -18,8 +18,8 @@ test('canonical contributions reconcile to the account and roll back with a reje
     const base={owner,position:address,market,debt_asset_mint:key(206),collateral_asset_mint:key(207),
       margin_amount:'100',collateral_amount:'300',debt_shares:'200'};
     await streamedEvent(client,'LeveragePositionOpened',base,900_100_100);
-    const added=await streamedEvent(client,'LeveragePositionUpdated',{...base,owner_debit:'50',owner_credit:'0',debt_shares:'150'},900_100_110);
-    const ref={address,market,openedSlot:900_100_100,marginRaw:'100',collateralRaw:'300',debtShares:'150'};
+    const added=await streamedEvent(client,'LeveragePositionUpdated',{...base,owner_debit:'50',owner_credit:'0',collateral_delta:'0',parked:'0',debt_shares:'150'},900_100_110);
+    const ref={address,market,openedSlot:900_100_100,marginRaw:'100',collateralRaw:'300',debtShares:'150',parkedRaw:'0'};
     let [flow]=await readLeverageCashFlows(owner,[ref],900_100_100,client);
     assert.equal(flow.status,'available');
     assert.equal('contributedRaw' in flow && flow.contributedRaw,'150');
