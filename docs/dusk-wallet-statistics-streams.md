@@ -85,8 +85,9 @@ Wallet snapshots add `cashFlows` for each positive-collateral leverage position,
 including debt-free positions. Canonical opening/update/liquidation events are
 read under one database snapshot and pinned protocol identity. The account's
 `openedSlot` identifies its generation; latest event post-state must match the
-observed account, and the events' collateral changes and parked payouts must add
-up to the collateral and parked payout it holds. Missing/lagging history,
+observed account, and the events' collateral changes, principal changes and
+parked payouts must add up to the collateral, principal (within one atom per
+repayment or liquidation) and parked payout it holds. Missing/lagging history,
 ambiguous same-slot reuse, contradictory state and collateral withdrawn from a
 repaid position (`RepaidLeveragePartlyWithdrawn`, paid in the collateral token)
 yield `status: "unavailable"` without hiding the position.
