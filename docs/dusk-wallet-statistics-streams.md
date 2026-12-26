@@ -85,13 +85,21 @@ Wallet snapshots add `cashFlows` for each positive-collateral leverage position,
 including debt-free positions. Canonical opening/update/liquidation events are
 read under one database snapshot and pinned protocol identity. The account's
 `openedSlot` identifies its generation; latest event post-state must match the
-observed account. Missing/lagging history, ambiguous same-slot reuse and
-contradictory state yield `status: "unavailable"` without hiding the position.
+observed account, and the events' collateral changes, principal changes and
+parked payouts must add up to the collateral, principal (within one atom per
+repayment or liquidation) and parked payout it holds. Beyond that rounding,
+missing/lagging history, ambiguous same-slot reuse, contradictory state and
+collateral withdrawn from a repaid position (`RepaidLeveragePartlyWithdrawn`,
+paid in the collateral token) yield `status: "unavailable"` without hiding the
+position.
 No browser chain reads or new program accounts are needed.
 
-The `entry-margin-owner-flows.v1` basis starts at credited opening margin, adds
-subsequent gross `owner_debit`, and totals net `owner_credit` plus liquidation
-owner surplus. Keeper rewards are not owner capital flows. Marked equity plus
+The `entry-margin-owner-flows.v1` basis starts at the opening event's credited
+margin, adds subsequent gross `owner_debit`, and totals net `owner_credit` plus
+liquidation owner surplus. The account's current `margin_amount` is not that
+basis: the program releases it in proportion to every collateral debit and adds
+each increase's margin, so it only bounds the contributions from below. Keeper
+rewards are not owner capital flows. Marked equity plus
 withdrawals minus contributions is lifetime position PnL in debt tokens; it
 excludes network/order fees and does not alter the account's entry margin,
 liquidation health or protocol debt. The legacy oracle `pnlRaw` remains its
