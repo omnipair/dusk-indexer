@@ -90,17 +90,21 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
   const window = quoteHistorySelection(query),pin = loadPinnedProtocol();
   const witness = (value: { id: string; hash: string; price: string; time: string; slot: string }) =>
     ({ captureId: value.id,sourceHash: value.hash,price: nadPrice(value.price),time: new Date(value.time).toISOString(),sourceSlot: value.slot });
-  // Use the same pinned SwapExecuted rows as streamed_market_snapshots, with
-  // the two executed amounts still present. A slot can contain many fills.
-  const selection = await timedClientQuery(client,'quotes.candles',`WITH swaps AS MATERIALIZED (
-    SELECT e.observation_id,e.slot,e.time AS block_time,e.payload_hash,e.payload,
-      m.base_mint,m.quote_mint,m.base_decimals,m.quote_decimals
+  // Resolve MarketCreated once. Inlining the market view in this join can
+  // repeat its ordered lookup for every fill. OFFSET 0 keeps PostgreSQL
+  // from pushing JSON predicates below the time filter and expanding the
+  // normalization function at every use, without storing all the payloads.
+  const selection = await timedClientQuery(client,'quotes.candles',`WITH market AS MATERIALIZED (
+    SELECT market,base_mint,quote_mint,base_decimals,quote_decimals
+    FROM dusk_ingestion.streamed_markets
+    WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4 AND market=$5
+  ), swaps AS (
+    SELECT e.observation_id,e.slot,e.time AS block_time,e.payload_hash,e.payload
     FROM dusk_ingestion.streamed_events e
-    JOIN dusk_ingestion.streamed_markets m ON (m.cluster,m.program_id,m.idl_hash,m.protocol_revision,m.market)=
-      (e.cluster,e.program_id,e.idl_hash,e.protocol_revision,e.payload->>'market')
     WHERE e.cluster=$1 AND e.program_id=$2 AND e.idl_hash=$3 AND e.protocol_revision=$4
-      AND m.market=$5 AND e.time>=$7::timestamptz AND e.time<$8::timestamptz AND e.slot>=$9
-      AND e.event_name='SwapExecuted' AND e.payload ?& ARRAY['srlp_supply','base','quote']
+      AND e.time>=$7::timestamptz AND e.time<$8::timestamptz AND e.slot>=$9
+      AND e.event_name='SwapExecuted'
+    OFFSET 0
   ), selected AS MATERIALIZED (
     SELECT observation_id,slot,block_time,payload_hash,base_mint,quote_mint,base_decimals,quote_decimals,
       extract(epoch FROM dusk_ingestion.quote_bucket(block_time,$10::int))::bigint AS bucket,
@@ -111,7 +115,8 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
         WHEN '0' THEN (payload->>CASE WHEN $6='base' THEN 'amount_in' ELSE 'amount_out' END)::numeric
         WHEN '1' THEN (payload->>CASE WHEN $6='quote' THEN 'amount_in' ELSE 'amount_out' END)::numeric
       END AS amount
-    FROM swaps
+    FROM swaps JOIN market m ON m.market=swaps.payload->>'market'
+    WHERE payload ?& ARRAY['srlp_supply','base','quote']
   ), volumes AS (
     SELECT bucket AS time,
       CASE WHEN count(amount)=count(*) THEN sum(amount)::text END AS volume_raw
@@ -181,9 +186,20 @@ async function buildQuoteHistory(client: PoolClient, query: QuoteHistoryQuery,re
 /** Every observation arrival advances the revision, including a replayed
  * older one, so a client refresh can widen to its bucket. */
 export async function observedQuoteRevision(client: PoolClient,market: string,pin = loadPinnedProtocol()) {
-  const result = await timedClientQuery<{ revision: string }>(client,'quotes.revision',`SELECT COALESCE(max(observation_id),0)::text AS revision
-    FROM dusk_ingestion.streamed_market_snapshots WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
-      AND market=$5`,[...protocolIdentity(pin),market]);
+  // Walk observations newest first. Probe the canonical view for
+  // each candidate so an orphan, missing stream row or incomplete payload
+  // cannot advance the revision. A max over the joined view scans all fills.
+  const result = await timedClientQuery<{ revision: string }>(client,'quotes.revision',`SELECT COALESCE((
+    SELECT o.observation_id FROM dusk_ingestion.event_observations o
+    CROSS JOIN LATERAL (
+      SELECT 1 FROM dusk_ingestion.streamed_market_snapshots s
+      WHERE s.cluster=$1 AND s.program_id=$2 AND s.idl_hash=$3 AND s.protocol_revision=$4
+        AND s.market=$5 AND s.observation_id=o.observation_id LIMIT 1
+    ) canonical
+    WHERE o.cluster=$1 AND o.program_id=$2 AND o.idl_hash=$3 AND o.protocol_revision=$4
+      AND o.event_name='SwapExecuted' AND o.decoded_payload->>'market'=$5
+    ORDER BY o.observation_id DESC LIMIT 1
+  ),0)::text AS revision`,[...protocolIdentity(pin),market]);
   return result.rows[0].revision;
 }
 
@@ -305,7 +321,7 @@ export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHis
     let since = requested.since;
     if (refresh) {
       if (BigInt(refresh.afterRevision)>BigInt(revision)) throw Object.assign(new Error('Quote history revision regressed'),{ status:409 });
-      const changes = await client.query<{ earliest: Date | null }>(`
+      const changes = refresh.afterRevision === revision ? null : await client.query<{ earliest: Date | null }>(`
         SELECT min(time) AS earliest FROM dusk_ingestion.streamed_market_snapshots
         WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
           AND market=$5 AND observation_id>$6 AND time<$8::timestamptz AND time>=$7::timestamptz`,
@@ -313,7 +329,7 @@ export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHis
       // Always include the previously partial last bucket. This covers samples
       // already ingested beyond the previous exclusive `until`, even with no
       // revision change. Late backfills widen this suffix to their oldest bucket.
-      const earliest = Math.min(Date.parse(refresh.afterUntil)-1,changes.rows[0].earliest?.getTime() ?? Infinity);
+      const earliest = Math.min(Date.parse(refresh.afterUntil)-1,changes?.rows[0].earliest?.getTime() ?? Infinity);
       since = new Date(Math.max(Date.parse(requested.since),
         Math.floor(earliest/1000/query.resolutionSeconds)*query.resolutionSeconds*1000)).toISOString();
     }
@@ -326,6 +342,19 @@ export async function readQuoteHistoryRequest(client: PoolClient,query: QuoteHis
   }
 }
 
+// Share only the wait for a connection and BEGIN. Once the first read can
+// take its snapshot, later callers must check for intervening commits.
+const pendingQuotes = new Map<string,ReturnType<typeof readQuoteHistoryRequest>>();
 export async function listQuoteHistory(query: QuoteHistoryQuery,refresh?: QuoteHistoryRefresh) {
-  return analyticsRead(client => readQuoteHistoryRequest(client,query,refresh,true));
+  const key = JSON.stringify([protocolIdentity(),query.deploymentIdentitySha256,quoteHistorySelection(query),
+    refresh ? [refresh.afterRevision,refresh.afterUntil] : null]);
+  const existing = pendingQuotes.get(key);
+  if (existing) return existing;
+  const operation = analyticsRead(client => {
+    pendingQuotes.delete(key);
+    return readQuoteHistoryRequest(client,query,refresh,true);
+  });
+  pendingQuotes.set(key,operation);
+  try { return await operation; }
+  finally { if (pendingQuotes.get(key) === operation) pendingQuotes.delete(key); }
 }

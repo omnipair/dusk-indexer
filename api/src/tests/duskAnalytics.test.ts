@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import pool from '../config/database';
 import { analyticsRead } from '../services/duskAnalytics';
+import { listQuoteHistory } from '../services/duskQuoteHistory';
+import { observedMarket } from './duskStreamedFixtures';
 import { listYieldRates } from '../services/duskYieldRates';
 
 test('the ninth distinct analytics read is rejected before checkout, and errors return capacity',async t=>{
@@ -31,6 +33,48 @@ test('matching windows share a pool checkout but failures, other markets and dep
   assert.equal(connect.mock.callCount(),4);
   await assert.rejects(listYieldRates(options),/test checkout failed/);
   assert.equal(connect.mock.callCount(),5);
+});
+
+test('only identical pending chart requests share a checkout and a failure never sticks',async t=>{
+  const connect=t.mock.method(pool,'connect',async()=>{throw new Error('test checkout failed');});
+  const query={market:observedMarket.market,side:'base' as const,resolutionSeconds:900,
+    deploymentIdentitySha256:'1'.repeat(64),since:'2026-09-01',until:'2026-09-02'};
+  const refresh={afterRevision:'1',afterUntil:'2026-09-01T23:00:00Z'};
+  const calls=[listQuoteHistory(query),listQuoteHistory({...query}),
+    listQuoteHistory({...query,side:'quote'}),listQuoteHistory({...query,resolutionSeconds:60}),
+    listQuoteHistory({...query,deploymentIdentitySha256:'2'.repeat(64)}),
+    listQuoteHistory({...query,since:'2026-09-01T00:01:00Z'}),
+    listQuoteHistory(query,refresh),listQuoteHistory(query,refresh),
+    listQuoteHistory(query,{...refresh,afterRevision:'2'})];
+  await Promise.all(calls.map(call=>assert.rejects(call,/test checkout failed/)));
+  assert.equal(connect.mock.callCount(),7);
+  await assert.rejects(listQuoteHistory(query),/test checkout failed/);
+  assert.equal(connect.mock.callCount(),8);
+});
+
+test('a chart request after the first snapshot starts gets its own snapshot',async t=>{
+  let started!:()=>void,release!:()=>void;
+  const reading=new Promise<void>(resolve=>{started=resolve;});
+  const wait=new Promise<void>(resolve=>{release=resolve;});
+  const connect=t.mock.method(pool,'connect',async()=>({
+    async query(sql:string) {
+      if (sql.includes('event_history_state')) {
+        started();
+        await wait;
+        throw new Error('test snapshot ended');
+      }
+      return {rows:[]};
+    },
+    release() {},
+  }));
+  const query={market:observedMarket.market,side:'base' as const,resolutionSeconds:900,
+    deploymentIdentitySha256:'1'.repeat(64),since:'2026-09-01',until:'2026-09-02'};
+  const first=listQuoteHistory(query);
+  await reading;
+  const second=listQuoteHistory(query);
+  release();
+  await Promise.all([first,second].map(call=>assert.rejects(call,/test snapshot ended/)));
+  assert.equal(connect.mock.callCount(),2);
 });
 
 test('a task may lower its pool size, never raise it past 50 or to garbage', async () => {
