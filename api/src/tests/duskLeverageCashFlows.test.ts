@@ -93,13 +93,19 @@ test('a missing event is unknown even when a later one matches the account', () 
   }
 });
 
-test('interest is not principal, and each repayment may round by one atom', () => {
+test('interest is not principal, and each repayment or liquidation may round by one atom', () => {
   const read = (principalRaw: string,rows: LeverageCashFlowEvent[]) =>
     foldLeverageCashFlows('owner',{...position,debtShares:'150',principalRaw},[opened,...rows],110).status;
   const repaid = update(101,{owner_debit:'60',debt_delta:'-60',interest_paid:'10',debt_shares:'150'});
   for (const principal of ['149','150','151']) assert.equal(read(principal,[repaid]),'available',principal);
   for (const principal of ['148','152']) assert.equal(read(principal,[repaid]),'unavailable',principal);
-  // Nothing rounds without a repayment.
+  // So may a liquidation.
+  const settled: LeverageCashFlowEvent = {eventName:'FlashLiquidationSettled',slot:101,payload:{market:'market',position:'position',leverage:true,
+    owner_surplus:'0',collateral_debit:'0',loss:repaidLoss('30','20'),
+    position_state:{owner:'owner',closed:false,leverage_collateral_amount:'300',leverage_debt_shares:'150'}}};
+  for (const principal of ['149','150','151']) assert.equal(read(principal,[settled]),'available',principal);
+  for (const principal of ['148','152']) assert.equal(read(principal,[settled]),'unavailable',principal);
+  // Nothing rounds without either.
   const idle = update(101,{debt_shares:'150'});
   assert.equal(read('200',[idle]),'available');
   for (const principal of ['199','201']) assert.equal(read(principal,[idle]),'unavailable',principal);

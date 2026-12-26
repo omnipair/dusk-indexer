@@ -32,10 +32,11 @@ function fields(value: unknown): Record<string,unknown> {
  * credits. This is position PnL in debt tokens, not a wallet return including
  * network/order fees.
  * Sums are independent of transaction arrival order. The collateral, borrowed
- * principal and parked payout they add up to must be the account's: every owner
- * payment changes at least one of them, so a missing, late or uncounted event
- * leaves the history unknown rather than a wrong total. The on-chain opened slot
- * separates reused PDAs; ambiguous same-slot reuse remains explicitly unknown. */
+ * principal and parked payout they add up to must be the account's, so a missing,
+ * late or uncounted event leaves the history unknown rather than a wrong total.
+ * Only a repayment too small to show in the principal beyond rounding can still go
+ * unnoticed. The on-chain opened slot separates reused PDAs; ambiguous same-slot
+ * reuse remains explicitly unknown. */
 export function foldLeverageCashFlows(owner: string, position: LeverageCashFlowPosition,
   events: LeverageCashFlowEvent[], sourceSlot: number) {
   const unavailable = () => ({address:position.address,market:position.market,openedSlot:position.openedSlot,
