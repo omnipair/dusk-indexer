@@ -178,8 +178,9 @@ never touches the original fleet or the database host.
 
 ## Known gaps (follow-ups)
 
-- V2 has no CloudWatch alert wiring and no automatic API release yet; release
-  V2 images with `cdk deploy --exclusively` of the V2 stacks, as in L5.
+- V2 API releases use [dedicated release gates and roles](../deploy/aws/infra/README.md#one-time-setup-for-the-release-workflows).
+  After setup, eligible API merges roll the API and its four shared-image workers.
+  Pager wiring remains separate. Release the V2 indexer and gRPC manually as in L5.
 - The nightly logical backup covers `dusk_mainnet` and the keeper database only;
   `dusk_mainnet_v2` is covered by the volume's AWS Backup snapshot.
 - Vercel preview origins for V2 need their own webhook registration.

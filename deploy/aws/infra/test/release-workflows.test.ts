@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { parse } from 'yaml';
+import { V2_API_RELEASE } from '../lib/api-release.js';
 
 // Structural checks on the workflows that can reach production. A change that
 // loosens who can release, from where, or with which role fails CI here.
@@ -33,18 +34,20 @@ test('images publish only after main CI passes for the exact commit', () => {
 test('the automatic API release decides read-only, then deploys in aws-production one at a time', () => {
   const plan = publish.jobs['plan-api-release'];
   assert.equal(plan.needs, 'release');
-  assert.equal(plan.if, "vars.DUSK_AUTO_DEPLOY_API == 'true'");
+  assert.equal(plan.if, "vars.DUSK_AUTO_DEPLOY_API == 'true' && vars.DUSK_AWS_API_RELEASE_ROLE_V2 != ''");
   assert.equal(plan.environment, undefined);
-  assert.equal(step(plan, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_RELEASE_ROLE }}');
+  assert.equal(step(plan, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_RELEASE_ROLE_V2 }}');
   assert.match(runs(plan), /--auto-deploy --decide-only/);
 
   const deploy = publish.jobs['release-api'];
   assert.deepEqual(deploy.needs, ['release', 'plan-api-release']);
   assert.equal(deploy.if, "vars.DUSK_AUTO_DEPLOY_API == 'true' && needs.plan-api-release.outputs.action == 'deploy'");
   assert.equal(deploy.environment.name, 'aws-production');
+  assert.equal(deploy.environment.url, V2_API_RELEASE.statusUrl);
+  assert.equal(deploy.environment.url, 'https://api.v2.dusk.omnipair.fi/api/dusk/v1/status');
   assert.deepEqual(deploy.concurrency, { group: 'release-api-production', 'cancel-in-progress': false });
   assert.deepEqual(deploy.permissions, { contents: 'read', 'id-token': 'write' });
-  assert.equal(step(deploy, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_DEPLOY_ROLE }}');
+  assert.equal(step(deploy, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_DEPLOY_ROLE_V2 }}');
   assert.match(runs(deploy), /--auto-deploy/);
   assert.doesNotMatch(runs(deploy), /--decide-only|--smoke-url|--monitor-seconds|--poll-seconds|--change-set-name/, 'production uses the built-in gates');
 
@@ -77,7 +80,8 @@ test('the manual change-set workflow still only prepares', () => {
   assert.deepEqual(Object.keys(prepare.on), ['workflow_dispatch']);
   const job = prepare.jobs.prepare;
   assert.equal(job.if, "github.ref == 'refs/heads/main'");
+  assert.equal(step(job, 'actions/checkout').with['fetch-depth'], 0, 'verify the lock for an earlier published baseline');
   assert.equal(job.environment, undefined);
-  assert.equal(step(job, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_RELEASE_ROLE }}');
+  assert.equal(step(job, 'aws-actions/configure-aws-credentials').with['role-to-assume'], '${{ vars.DUSK_AWS_API_RELEASE_ROLE_V2 }}');
   assert.doesNotMatch(runs(job), /--auto-deploy/);
 });

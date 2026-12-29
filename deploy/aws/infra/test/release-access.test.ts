@@ -4,17 +4,17 @@ import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { RegistryStack } from '../lib/services.js';
-import { RELEASE_ALARM_NAMES } from '../lib/api-release.js';
+import { V2_API_RELEASE } from '../lib/api-release.js';
 import { DUSK_INDEXER_MAIN_SUBJECT, DUSK_INDEXER_PRODUCTION_SUBJECT, ReleaseAccessStack } from '../lib/release-access.js';
 
 const config = JSON.parse(readFileSync(new URL('../release.config.example.json', import.meta.url), 'utf8'));
 const env = { account: config.account, region: config.primaryRegion };
 const asList = (value: unknown) => (Array.isArray(value) ? value : [value]) as any[];
-const SERVICES_STACK = 'arn:aws:cloudformation:ap-southeast-1:009853298730:stack/DuskServicesSingapore/*';
+const SERVICES_STACK = 'arn:aws:cloudformation:ap-southeast-1:009853298730:stack/DuskServicesSingaporeV2/*';
 
-function synthesize() {
+function synthesize(v2 = true) {
   const app = new App();
-  const access = new ReleaseAccessStack(app, 'Access', { env });
+  const access = new ReleaseAccessStack(app, 'Access', { env, v2 });
   const registry = new RegistryStack(app, 'Registry', { env });
   return { access: Template.fromStack(access).toJSON(), registry: Template.fromStack(registry).toJSON() };
 }
@@ -35,6 +35,18 @@ const PREPARE = [
   'cloudformation:CreateChangeSet', 'cloudformation:DeleteChangeSet', 'cloudformation:DescribeChangeSet',
   'cloudformation:DescribeStacks', 'cloudformation:GetTemplate', 'ecr:DescribeImages', 's3:GetObject', 's3:PutObject', 'ssm:GetParameters',
 ];
+
+test('V2 and original release access never grant each other stack or template access', () => {
+  const original = synthesize(false).access;
+  const v2 = synthesize().access;
+  assert.doesNotMatch(JSON.stringify(original), /SingaporeV2|api-release-v2|DuskV2ApiRelease/);
+  assert.doesNotMatch(JSON.stringify(v2), /DuskServicesSingapore\/|api-release\/|DuskApiRelease/);
+  for (const prefix of ['ApiReleasePreparer', 'ApiReleaseDeployer']) {
+    assert.equal(role(original, prefix).find('cloudformation:CreateChangeSet').Resource, SERVICES_STACK.replace('SingaporeV2', 'Singapore'));
+    assert.equal(role(v2, prefix).find('cloudformation:CreateChangeSet').Resource, SERVICES_STACK);
+    assert.deepEqual(role(v2, prefix).allowedActions, role(original, prefix).allowedActions);
+  }
+});
 
 test('the preparer trusts main and the deployer trusts only the aws-production environment', () => {
   const { access, registry } = synthesize();
@@ -67,10 +79,10 @@ test('the preparer can prepare service change sets but never deploy them', () =>
   assert.equal(create.Resource, SERVICES_STACK);
   assert.equal(create.Condition.StringLike['cloudformation:ChangeSetName'], 'api-release-*');
   for (const url of asList(create.Condition.StringLike['cloudformation:TemplateUrl']))
-    assert.match(JSON.stringify(url), /cdk-hnb659fds-assets-009853298730-ap-southeast-1\.s3\..*api-release\/\*/);
+    assert.match(JSON.stringify(url), /cdk-hnb659fds-assets-009853298730-ap-southeast-1\.s3\..*api-release-v2\/\*/);
   assert.equal(preparer.find('cloudformation:DeleteChangeSet').Condition.StringLike['cloudformation:ChangeSetName'], 'api-release-*');
   const writes = preparer.allowed.filter(s => asList(s.Action).includes('s3:PutObject')).flatMap(s => asList(s.Resource));
-  assert.deepEqual(writes.map(r => JSON.stringify(r)).filter(r => !r.includes('/api-release/*')), [], 'templates go under api-release/ only');
+  assert.deepEqual(writes.map(r => JSON.stringify(r)).filter(r => !r.includes('/api-release-v2/*')), [], 'templates go under api-release-v2/ only');
   for (const action of ['cloudformation:ExecuteChangeSet', 'cloudformation:CancelUpdateStack', 'cloudformation:UpdateStack',
     'cloudformation:DeleteStack', 'iam:PassRole', 'ecs:UpdateService', 'ecs:RunTask'])
     assert.ok(preparer.denied.includes(action), `${action} must be explicitly denied`);
@@ -92,7 +104,8 @@ test('the deployer can execute only api-release change sets on the service stack
   assert.equal(execute.Resource, SERVICES_STACK);
   assert.deepEqual(execute.Condition, { StringLike: { 'cloudformation:ChangeSetName': 'api-release-*' } });
   assert.equal(deployer.find('cloudformation:CancelUpdateStack').Resource, SERVICES_STACK);
-  assert.match(JSON.stringify(deployer.find('cloudwatch:DescribeAlarms').Resource), /:alarm:DuskApiRelease\*/);
+  assert.deepEqual(deployer.find('cloudwatch:DescribeAlarms').Resource,
+    Object.values(V2_API_RELEASE.alarms).map(name => `arn:aws:cloudwatch:${env.region}:${env.account}:alarm:${name}`));
   assert.match(JSON.stringify(deployer.find('ecs:ListTasks').Condition.ArnEquals['ecs:cluster']), /:cluster\//);
   for (const resource of asList(deployer.find('ecs:DescribeServices').Resource))
     assert.match(JSON.stringify(resource), /:(service|task)\/",\{"Ref":"ServicesClusterName"\},"\/\*"/);
@@ -105,12 +118,12 @@ test('the deployer can execute only api-release change sets on the service stack
 test('release gate alarms watch the dusk-api target group with measured thresholds', () => {
   const { access } = synthesize();
   const alarms = Object.values<any>(access.Resources).filter(r => r.Type === 'AWS::CloudWatch::Alarm').map(r => r.Properties);
-  assert.deepEqual(alarms.map(a => a.AlarmName).sort(), Object.values(RELEASE_ALARM_NAMES).sort());
+  assert.deepEqual(alarms.map(a => a.AlarmName).sort(), Object.values(V2_API_RELEASE.alarms).sort());
   const byName = (name: string) => alarms.find(a => a.AlarmName === name);
-  const unhealthy = byName(RELEASE_ALARM_NAMES.unhealthyTargets);
+  const unhealthy = byName(V2_API_RELEASE.alarms.unhealthyTargets);
   assert.deepEqual([unhealthy.MetricName, unhealthy.Statistic, unhealthy.Threshold, unhealthy.EvaluationPeriods, unhealthy.TreatMissingData],
     ['UnHealthyHostCount', 'Maximum', 1, 2, 'breaching']);
-  const errors = byName(RELEASE_ALARM_NAMES.serverErrors);
+  const errors = byName(V2_API_RELEASE.alarms.serverErrors);
   assert.deepEqual([errors.MetricName, errors.Statistic, errors.Threshold, errors.EvaluationPeriods, errors.TreatMissingData],
     ['HTTPCode_Target_5XX_Count', 'Sum', 10, 2, 'notBreaching']);
   for (const alarm of alarms) {

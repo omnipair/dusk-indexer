@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 
-// API-only image releases for the live DuskServicesSingapore stack. The plan
+// API-only image releases for the live DuskServicesSingaporeV2 stack. The plan
 // starts from the deployed template, changes only the apiImageDigest parameter
 // and proves that AWS's change set rolls only the tasks built from that image.
 
@@ -11,8 +11,13 @@ export type ApiImage = { digest: string; commit: string; tags: string[]; pushedA
 export type ApiReleasePlan = ReturnType<typeof prepareApiRelease>;
 
 export const API_DIGEST_PARAMETER = 'apiImageDigest';
-/** Alarms in DuskReleaseAccessSingapore that gate and watch automatic releases. */
-export const RELEASE_ALARM_NAMES = { unhealthyTargets: 'DuskApiReleaseUnhealthyTargets', serverErrors: 'DuskApiRelease5xx' } as const;
+/** A release has one fixed destination. Never fall back to the original fleet. */
+export const V2_API_RELEASE = {
+  stack: 'DuskServicesSingaporeV2',
+  statusUrl: 'https://api.v2.dusk.omnipair.fi/api/dusk/v1/status',
+  templatePrefix: 'api-release-v2',
+  alarms: { unhealthyTargets: 'DuskV2ApiReleaseUnhealthyTargets', serverErrors: 'DuskV2ApiRelease5xx' },
+} as const;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 export const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 // publish-aws-images.yml tags each push <commit>-<run id>-<run attempt>.
@@ -217,7 +222,7 @@ export function validateApiChangeSet(plan: ApiReleasePlan, changeSet: any, previ
 export function renderApiReleaseMarkdown(summary: any): string {
   const short = (digest: string) => `\`${digest.slice(0, 19)}…\``;
   const lines = [
-    `### API release for \`${summary.image.commit}\``, '',
+    `### V2 API release for \`${summary.image.commit}\``, '',
     `- **apiImageDigest:** ${short(summary.apiImageDigest.from)} → \`${summary.apiImageDigest.to}\``,
     `- **Rolls:** ${summary.rolling.tasks.length} task definitions and ${summary.rolling.services.length} services (the API and its workers)`,
     `- **Untouched:** ${summary.untouchedKeepers.length} keeper resources, \`indexerCommit\` and every other parameter (UsePreviousValue)`,
@@ -271,17 +276,31 @@ const UNRELATED_FILES = [
  */
 export function protocolReleaseProblem(lockText: string | null, live?: Record<string, unknown>): string | null {
   if (lockText === null) return 'The protocol lock of this image commit cannot be read, so its programs cannot be checked. Release it by hand after checking out that commit.';
-  let lock: { status?: unknown; revision?: unknown; programs?: { name?: unknown; programId?: unknown; idl?: { canonicalSha256?: unknown } }[] };
+  let lock: { status?: unknown; revision?: unknown; cluster?: { name?: unknown }; programs?: { name?: unknown; programId?: unknown; idl?: { canonicalSha256?: unknown } }[] };
   try { lock = JSON.parse(lockText); }
   catch { return 'The protocol lock of this image commit is not valid JSON.'; }
+  if (!lock || typeof lock !== 'object') return 'Missing protocol identity in the image lock.';
   if (lock.status !== 'deployed')
     return `The image pins protocol ${String(lock.revision)} with status ${String(lock.status)}: its programs are not verified on chain. Promote the pin (api/scripts/pin-dusk-release.mjs promote) and release that commit.`;
   // An API-only release keeps the live identity variables. An image pinning
   // another identity would refuse them: that move is a protocol cutover.
-  const dusk = Array.isArray(lock.programs) ? lock.programs.find(program => program.name === 'dusk') : undefined;
-  const pinned = { DUSK_PROTOCOL_REVISION: lock.revision, DUSK_PROGRAM_ID: dusk?.programId, DUSK_IDL_HASH: dusk?.idl?.canonicalSha256 };
+  const dusk = Array.isArray(lock.programs) ? lock.programs.find(program => program?.name === 'dusk') : undefined;
+  const pinned = { DUSK_CLUSTER: lock.cluster?.name, DUSK_PROTOCOL_REVISION: lock.revision, DUSK_PROGRAM_ID: dusk?.programId, DUSK_IDL_HASH: dusk?.idl?.canonicalSha256 };
+  if (pinned.DUSK_CLUSTER !== 'mainnet-beta' || Object.values(pinned).some(value => typeof value !== 'string' || !value))
+    return 'The image lock does not contain a complete mainnet Dusk identity.';
   if (live && Object.entries(pinned).some(([name, value]) => live[name] !== value))
-    return `The image pins ${String(pinned.DUSK_PROTOCOL_REVISION)} (${String(pinned.DUSK_PROGRAM_ID)}) but the live services run ${String(live.DUSK_PROTOCOL_REVISION)} (${String(live.DUSK_PROGRAM_ID)}). That identity runs in its own fleet (the V2 stacks), never as an API-only release of these services.`;
+    return `The image and ${V2_API_RELEASE.stack} differ in cluster, protocol revision, program ID or IDL hash. A protocol cutover needs a coordinated release.`;
+  return null;
+}
+
+/** An HTTP 200 from the frozen hostname or a different program cannot pass the V2 watch. */
+export function statusProblem(body: any, live: Record<string, unknown>): string | null {
+  const data = body?.data;
+  if (body?.success !== true || !data || data.deploymentError !== null)
+    return 'V2 API status did not report a healthy deployment';
+  if (data.cluster !== live.DUSK_CLUSTER || data.protocolRevision !== live.DUSK_PROTOCOL_REVISION
+    || data.programs?.dusk !== live.DUSK_PROGRAM_ID)
+    return 'V2 API status disagrees with the service stack identity';
   return null;
 }
 
@@ -339,10 +358,10 @@ export function assertReadyToExecute(stack: { StackStatus: string }, changeSets:
 /** Problems with the release gate alarms: missing, or already firing. */
 export function alarmProblems(alarms: { AlarmName: string; StateValue: string }[]): string[] {
   const problems: string[] = [];
-  for (const name of Object.values(RELEASE_ALARM_NAMES)) {
+  for (const name of Object.values(V2_API_RELEASE.alarms)) {
     const alarm = alarms.find(a => a.AlarmName === name);
     if (!alarm) problems.push(`release gate ${name} is missing`);
-    else if (alarm.StateValue === 'ALARM') problems.push(`${name} is in ALARM`);
+    else if (alarm.StateValue !== 'OK') problems.push(`${name} is in ${alarm.StateValue}`);
   }
   return problems;
 }

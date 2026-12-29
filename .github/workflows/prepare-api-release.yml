@@ -1,5 +1,5 @@
 name: Prepare API release change set
-# Creates a CloudFormation change set for DuskServicesSingapore that changes only
+# Creates a CloudFormation change set for DuskServicesSingaporeV2 that changes only
 # apiImageDigest. It never executes it: a human reviews and executes it in the
 # AWS console. The role is denied ExecuteChangeSet, stack updates and ECS writes.
 # Use it when an automatic release (publish-aws-images.yml) holds or is turned off.
@@ -25,6 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # An explicit baseline digest can point to an earlier main commit.
+          # Read its protocol lock even if main advanced after image publication.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -35,9 +38,9 @@ jobs:
         working-directory: deploy/aws/infra
       - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
-          role-to-assume: ${{ vars.DUSK_AWS_API_RELEASE_ROLE }}
+          role-to-assume: ${{ vars.DUSK_AWS_API_RELEASE_ROLE_V2 }}
           aws-region: ap-southeast-1
-      - name: Create the API change set (not executed)
+      - name: Prepare the V2 API change set for review
         working-directory: deploy/aws/infra
         env:
           API_DIGEST: ${{ inputs.api-digest }}

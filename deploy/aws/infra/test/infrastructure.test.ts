@@ -7,6 +7,7 @@ import { NetworkStack, PeeringStack, WestRoutesStack } from '../lib/network.js';
 import { DatabaseStack } from '../lib/database.js';
 import { RegistryStack, RuntimeSecretsStack, ServicesStack } from '../lib/services.js';
 import { AlertsStack } from '../lib/alerts.js';
+import { prepareApiRelease, protocolReleaseProblem, V2_API_RELEASE } from '../lib/api-release.js';
 import { FRESH_DATABASE, FRESH_KEEPER_DATABASE, freshRuntimeSecret } from '../lib/fresh-fleet.js';
 import { assertDeployableProtocol, browserOriginsFor, FRESH_FLEET_NAMESPACE, FROZEN_PROTOCOL_LOCK, loadParity, loadProtocolIdentity, validateConfig, type ReleaseConfig } from '../lib/config.js';
 
@@ -342,6 +343,27 @@ function freshKeeperFleet(fleetKms?: typeof freshKms) {
     protocol: loadProtocolIdentity(), fleet: { namespace: FRESH_FLEET_NAMESPACE, apiHostname: 'api.v2.dusk.omnipair.fi',
       grpcHostname: 'grpc.v2.dusk.omnipair.fi', certificateArn, browserOrigins: ['https://v2.omnipair.fi'], kms: fleetKms, hlpRecoveryMarket: freshMarket } });
 }
+
+test('V2 API release rolls only the API and its four workers, preserving every keeper mode', () => {
+  const template = Template.fromStack(freshKeeperFleet(freshKms)).toJSON() as Parameters<typeof prepareApiRelease>[0];
+  const parameters = Object.keys(template.Parameters!).map(ParameterKey => ({
+    ParameterKey, ParameterValue: ParameterKey === 'apiImageDigest' ? 'sha256:' + 'a'.repeat(64) : 'retained',
+  }));
+  const plan = prepareApiRelease(template, parameters, 'sha256:' + 'b'.repeat(64));
+  assert.deepEqual(Object.values(plan.imageContainers).flat().sort(),
+    ['dusk-api', 'dusk-market-activity', 'dusk-portfolio-snapshots', 'dusk-prices', 'dusk-yield-claims']);
+  assert.equal(Object.keys(plan.services).length, 5);
+  assert.equal(plan.keepers.length, 12);
+  assert.equal(plan.parameters.filter(p => p.ParameterKey.startsWith('KeeperMode') && p.UsePreviousValue).length, 6);
+  assert.deepEqual(plan.parameters.filter(p => !p.UsePreviousValue).map(p => p.ParameterKey), ['apiImageDigest']);
+  const container = template.Resources[plan.apiTask].Properties.ContainerDefinitions.find((c: any) => c.Name === 'dusk-api');
+  const live = Object.fromEntries(container.Environment.map((v: any) => [v.Name, v.Value]));
+  const pin = readFileSync(new URL('../../../../protocol/protocol.lock.json', import.meta.url), 'utf8');
+  const problem = protocolReleaseProblem(pin, live);
+  if (loadProtocolIdentity().status === 'deployed') assert.equal(problem, null);
+  else assert.match(problem!, /not verified/);
+  assert.ok(JSON.stringify(template).includes(new URL(V2_API_RELEASE.statusUrl).hostname));
+});
 
 test('fresh fleet keepers sign only with their own wallets, each profile switched on its own', () => {
   const template = Template.fromStack(freshKeeperFleet(freshKms)), text = JSON.stringify(template.toJSON());
