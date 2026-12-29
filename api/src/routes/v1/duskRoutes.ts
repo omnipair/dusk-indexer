@@ -12,7 +12,7 @@ import { currentLeverageMaximum } from '../../services/duskLeverageMaximum';
 
 import { Router } from 'express';
 
-import { deploymentSnapshot, marketPreviewStatus } from '../../services/duskMarketSurface';
+import { cachedMarket, deploymentSnapshot, marketPreviewStatus } from '../../services/duskMarketSurface';
 import { openDuskPayloadStream } from '../../services/duskPayloadStream';
 import { currentBorrowRisk, currentOwnerAccounts, currentLeverageValuation } from '../../services/duskDisplayState';
 import { ownerAccountsSelection } from '../../services/duskOwnerAccounts';
@@ -289,6 +289,9 @@ router.get(
       return;
     }
     res.json(await withDeploymentRead(async (deployment) => {
+      // A new or uncached address still gets the original targeted read.
+      const cached = cachedMarket(deployment, address.toBase58());
+      if (cached) return { data: cached, sourceSlot: marketPayloadSourceSlot(cached) };
       const { account, sourceSlot } = await fetchMarket(address);
       const [projected, creations] = await Promise.all([
         marketPayload(address, account, sourceSlot, deployment),

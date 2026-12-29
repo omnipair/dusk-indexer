@@ -105,7 +105,8 @@ export const payloadLifetime = (selection: PayloadSelection) =>
 export async function capturePayload(
   selection: PayloadSelection,
 ): Promise<PayloadEnvelope> {
-  const observedAt = Date.now();
+  let observedAt = Date.now();
+  let marketCapture: { sourceSlot: number; revision: string } | undefined;
   const result = await withDeploymentRead<unknown>(async (deployment) => {
     if (selection.kind === 'wallet' || selection.kind === 'wallet-assets' || selection.kind === 'statistics') {
       const { dusk, boundary } = await displayRuntime();
@@ -143,8 +144,11 @@ export async function capturePayload(
       }
     }
     if (selection.kind === 'markets') {
-      const { config, projected, sourceSlot } =
-        await deploymentSnapshot(deployment);
+      const snapshot = await deploymentSnapshot(deployment);
+      // A new delivery envelope must not renew an existing capture.
+      marketCapture = snapshot;
+      observedAt = snapshot.observedAt;
+      const { config, projected, sourceSlot } = snapshot;
       return {
         data: {
           configuration: config,
@@ -205,10 +209,10 @@ export async function capturePayload(
     data: {
       schemaVersion: 'dusk-payload.v1',
       selection,
-      revision: randomUUID(),
+      revision: marketCapture?.revision ?? randomUUID(),
       observedAt,
       expiresAt,
-      sourceSlot: result.deployment.sourceSlot,
+      sourceSlot: marketCapture?.sourceSlot ?? result.deployment.sourceSlot,
       payload: result.data,
     },
   };

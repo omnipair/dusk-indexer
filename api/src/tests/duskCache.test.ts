@@ -25,3 +25,18 @@ test('zero TTL coalesces concurrent requests without retaining the assembled res
   assert.equal(calls, 1);
   assert.equal(cache.get('dusk:deployment_surface:test'), null);
 });
+
+test('a detached refresh failure cannot evict the new generation', async () => {
+  const cache = new SimpleCache();
+  const key = 'dusk:deployment_surface:test';
+  cache.set(key, 'old');
+  let fail!: (error: Error) => void;
+  const pending = cache.getOrSetWithMeta(key, 5_000,
+    () => new Promise<string>((_, reject) => { fail = reject; }), { refresh: true });
+  assert.equal(cache.get(key), 'old');
+  cache.deleteByPrefix('dusk:deployment_surface:');
+  await cache.getOrSet(key, 5_000, async () => 'current');
+  fail(new Error('detached'));
+  await assert.rejects(pending, /detached/);
+  assert.equal(cache.get(key), 'current');
+});

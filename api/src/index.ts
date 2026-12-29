@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { createDuskSocketServer } from './services/duskSocket';
 import { stopDuskChangeStreams } from './services/duskChangeStream';
 import { stopDuskSnapshotStreams } from './services/duskSnapshotStream';
+import { startMarketSnapshots, stopMarketSnapshots } from './services/duskMarketSurface';
 import app from './app';
 import pool from './config/database';
 import { startActivityInvalidationListener, stopActivityInvalidationListener } from './services/activityInvalidationService';
@@ -29,6 +30,7 @@ poolMetrics.unref();
 const gracefulShutdown = async (signal: string) => {
   console.log(`${signal} received, shutting down gracefully`);
   clearInterval(poolMetrics);
+  stopMarketSnapshots();
   perfMetrics.stopReporting();
   socketServer.disconnectSockets(true);
   socketServer.engine.close();
@@ -63,6 +65,8 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 server.listen(PORT, async () => {
   console.log(`Server running on port ${PORT}`);
+  // The listener's initial resync enables reuse after LISTEN succeeds.
+  if (process.env.ENABLE_DUSK_ROUTES !== 'false') startMarketSnapshots(false);
   try {
     await startDuskInvalidationListener();
   } catch (error) {
@@ -82,6 +86,7 @@ server.listen(PORT, async () => {
 
 process.on('unhandledRejection', (err: any) => {
   console.error('Unhandled Promise Rejection:', err);
+  stopMarketSnapshots();
   socketServer.disconnectSockets(true);
   socketServer.engine.close();
   stopDuskChangeStreams();

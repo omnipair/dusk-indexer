@@ -1,5 +1,62 @@
 # Shared market display snapshots
 
+## Background market inventory
+
+Each Dusk API process starts one market inventory producer after the database
+listener connects. It targets two seconds between capture starts and waits at
+least 250 ms after a slow capture. The producer refreshes even without readers,
+so check RPC usage per replica during quiet periods. No additional worker,
+migration or webapp change is required.
+
+The market list, configuration, status preview check and market stream share
+the assembled projection in memory. An individual market read can use its
+entry or fall back to the targeted RPC read. A cold list read and the producer
+join the same capture. A warm reader can use the previous projection while the
+next one runs. Each projection is keyed by deployment identity and checked
+again before publication. The five-second reuse window starts when capture
+begins. Slow captures can finish for waiting callers without extending that
+window. Market stream revisions, observation times and source slots stay
+attached to the capture, including the original 15-second payload expiry.
+
+The existing database notifications evict the projection and detach pending
+work. Loss of the listener suspends background work and reuse until resync.
+A failed refresh evicts its previous result. The status route still checks
+ingestion, deployment, authority and preview failures. Watch the API metrics
+log for `markets.capture` work and `markets.surface` cache outcomes.
+
+### Local HTTP benchmark, 2026-12-29
+
+Run `npm run build` in `api/`, then use the same script against both builds.
+For the baseline, copy the script into `api/scripts/` on commit `2e5e361`.
+
+```sh
+node scripts/benchmark-market-snapshots.cjs --live
+node scripts/benchmark-market-snapshots.cjs --live --changes
+```
+
+The benchmark uses the actual Express routes on loopback. Each capture reads
+one public v2 `/markets/state` response in place of local RPC discovery and
+projection. Database, genesis and authority checks use local fixtures. This
+includes a network trip to v2 on a miss and excludes browser-to-API latency
+and production database time. Each run starts with one cold market request,
+then alternates 40 market and 40 status requests over 20 seconds. The second
+scenario injects four valid cache invalidations at five-second intervals.
+
+| Scenario | Route | Median before | Median after | p95 before | p95 after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Warm | `/markets/state` | 522.7 ms | 3.4 ms | 1,124.8 ms | 4.6 ms |
+| Warm | `/status` | 515.3 ms | 3.0 ms | 1,041.1 ms | 4.4 ms |
+| With changes | `/markets/state` | 537.2 ms | 3.8 ms | 1,107.9 ms | 891.0 ms |
+| With changes | `/status` | 510.3 ms | 3.9 ms | 1,058.2 ms | 639.6 ms |
+
+Capture starts during the measured runs fell from 19 to 10 and from 21 to 12
+respectively. Readers observed 11 and 9 distinct market slots after the change.
+Cold requests still took 1.5–1.6 seconds on the new build. The first callers
+after invalidation may also wait for a full capture. Measure end-to-end timing,
+refresh failures and RPC load again after rollout.
+
+## Virtual order book
+
 The virtual order book is computed once per deployment, market and grouping,
 then delivered to every subscriber by the API. It uses the same reviewed Dusk
 SDK 2.10.0 as dusk-webapp, including the program's size-dependent swap surcharge
@@ -73,7 +130,7 @@ into unbounded shared-cache keys.
 | Domain | Current source | Next use of this pattern |
 | --- | --- | --- |
 | VOB, concentration and size-dependent fees | Shared native preview batches | Implemented here |
-| Spot/EMA prices, APR, utilization, debt health | `duskMarketService` already produces native market previews with a short per-process cache | Publish one shared market snapshot and migrate market-list consumers together |
+| Spot/EMA prices, APR, utilization, debt health | Background inventory per API process | Monitor reuse and RPC cost per replica |
 | Pool TVL and aggregate displays | Market projection plus indexed/public price inputs | Share by deployment/market; preserve independent source timestamps |
 | Candle and transaction history | Durable indexer projections | Stream committed revisions; keep pagination and coverage checks |
 | Balances/position valuation | Owner-scoped RPC/previews | Share only within the same owner/position identity and freshness policy |

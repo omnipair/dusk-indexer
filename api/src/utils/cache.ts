@@ -79,9 +79,12 @@ export class SimpleCache {
   async getOrSetWithMeta<T>(
     key: string,
     ttlMs: number,
-    fetcher: () => Promise<T>
+    fetcher: () => Promise<T>,
+    options: { refresh?: boolean } = {},
   ): Promise<{ data: T; cacheStatus: CacheLookupStatus }> {
-    const cached = this.get(key);
+    // Refresh ahead of expiry. Readers can still use the unexpired entry
+    // while the replacement is pending, then join it once the entry expires.
+    const cached = options.refresh ? null : this.get(key);
     if (cached !== null) {
       this.trackLookup(key, 'hit');
       return { data: cached as T, cacheStatus: 'hit' };
@@ -105,6 +108,12 @@ export class SimpleCache {
           this.set(key, data, remainingTtl);
         }
         return data;
+      })
+      .catch((error) => {
+        // A failed health check must not leave a previous success visible.
+        // A detached refresh no longer owns this key.
+        if (options.refresh && this.inflight.get(key) === promise) this.cache.delete(key);
+        throw error;
       })
       .finally(() => {
         if (this.inflight.get(key) === promise) this.inflight.delete(key);

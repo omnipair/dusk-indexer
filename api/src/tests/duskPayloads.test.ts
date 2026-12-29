@@ -1,13 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  capturePayload,
   currentPayload,
   payloadDependencies,
   payloadSelection,
   PayloadEnvelope,
 } from '../services/duskPayloads';
+import * as deployments from '../services/duskDeploymentService';
+import * as markets from '../services/duskMarketSurface';
 import type { DuskDeploymentEnvelope } from '../services/duskDeploymentService';
 const market = '11111111111111111111111111111111';
+
+test('market payload delivery keeps the original capture time, slot, expiry and revision', async t => {
+  const observedAt = Date.now() - 3_000;
+  const deployment = { sourceSlot: 200 } as DuskDeploymentEnvelope;
+  t.mock.method(deployments, 'withDeploymentRead', async (read: Parameters<typeof deployments.withDeploymentRead>[0]) =>
+    ({ success: true, deployment, data: (await read(deployment)).data }));
+  t.mock.method(markets, 'deploymentSnapshot', async () => ({
+    observedAt, revision: 'same-capture', sourceSlot: 195, projected: [], config: {},
+  }));
+  const first = await capturePayload({ kind: 'markets' });
+  const second = await capturePayload({ kind: 'markets' });
+  assert.deepEqual(second.data, first.data);
+  assert.equal(first.data.revision, 'same-capture');
+  assert.equal(first.data.observedAt, observedAt);
+  assert.equal(first.data.expiresAt, observedAt + 15_000);
+  assert.equal(first.data.sourceSlot, 195);
+  assert.equal(first.deployment.sourceSlot, 200);
+});
+
 test('payload selections reject ambiguous fields, noncanonical markets and unbounded history', () => {
   assert.deepEqual(payloadSelection({ kind: 'markets' }), { kind: 'markets' });
   assert.deepEqual(payloadSelection({ kind: 'wallet', owner: market }), {

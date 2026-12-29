@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { duskApiConfig, loadPinnedProtocol } from '../config/duskProtocol';
-import { DuskDeploymentEnvelope } from './duskDeploymentService';
+import { deploymentEnvelope, DuskDeploymentEnvelope } from './duskDeploymentService';
+import { subscribeDuskReadChanges } from './duskChangeBus';
 import { discoverMarkets, marketPayload, marketPayloadSourceSlot } from './duskMarketService';
 import { marketCreations, withMarketCreation } from './duskReadModel';
 import { cache } from '../utils/cache';
+import { perfMetrics } from '../utils/perfMetrics';
 
 /**
  * The deployment's market surface, as the read boundary expects it: the
@@ -102,18 +105,99 @@ async function deploymentPayload(deployment: DuskDeploymentEnvelope) {
   };
 }
 
-type DeploymentSnapshot = Awaited<ReturnType<typeof deploymentPayload>>;
+const REFRESH_MS = 2_000;
+const REUSE_MS = 5_000;
+const PREFIX = 'dusk:deployment_surface:';
+type DeploymentSnapshot = Awaited<ReturnType<typeof deploymentPayload>> & {
+  observedAt: number;
+  revision: string;
+};
 
-/** Coalesce concurrent requests; never keep a fully assembled live surface. */
-export async function deploymentSnapshot(
-  deployment: DuskDeploymentEnvelope,
-): Promise<DeploymentSnapshot> {
-  return cache.getOrSet(
-    `dusk:deployment_surface:${deployment.deploymentIdentitySha256}`,
-    0,
-    () => deploymentPayload(deployment),
-  );
+/** One producer per API process. The existing invalidation listener evicts
+ * this prefix on committed changes, detaching any pre-change capture too. */
+export function createMarketSnapshots(
+  capture = deploymentPayload,
+  envelope: typeof deploymentEnvelope = floor => deploymentEnvelope(floor),
+) {
+  let ready = false;
+  let timer: NodeJS.Timeout | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let running = false;
+
+  const key = (deployment: DuskDeploymentEnvelope) => PREFIX + deployment.deploymentIdentitySha256;
+
+  async function read(deployment: DuskDeploymentEnvelope, refresh = false): Promise<DeploymentSnapshot> {
+    // SimpleCache deducts capture time from the reuse window. A slow read
+    // can finish for its original callers without starting a fresh TTL.
+    const result = await cache.getOrSetWithMeta(key(deployment), ready ? REUSE_MS : 0,
+      () => perfMetrics.measure('markets.capture', async () => {
+        const observedAt = Date.now();
+        const snapshot = await capture(deployment);
+        // A background capture has no enclosing HTTP read. Verify the whole
+        // assembly before publishing, including the highest capacity slot.
+        const after = await envelope(Math.max(deployment.sourceSlot, snapshot.sourceSlot));
+        if (after.deploymentIdentitySha256 !== deployment.deploymentIdentitySha256)
+          throw new Error('Deployment changed during market snapshot');
+        return { ...snapshot, observedAt, revision: randomUUID() };
+      }), { refresh });
+    if (!refresh) perfMetrics.recordCacheLookup('markets.surface', result.cacheStatus);
+    return result.data;
+  }
+
+  async function tick() {
+    if (!ready || running) return;
+    running = true;
+    const started = Date.now();
+    try {
+      const deployment = await envelope();
+      if (ready) await read(deployment, true);
+    } catch {
+      // Each read still requires a live envelope. Provider errors may contain
+      // private RPC URLs, so keep them out of logs.
+      console.warn('Dusk market snapshot refresh failed');
+    } finally {
+      running = false;
+      if (ready) {
+        timer = setTimeout(tick, Math.max(250, REFRESH_MS - (Date.now() - started)));
+        timer.unref();
+      }
+    }
+  }
+
+  function setReady(value: boolean) {
+    ready = value;
+    clearTimeout(timer);
+    cache.deleteByPrefix(PREFIX);
+    if (ready) void tick();
+  }
+
+  return {
+    start(listenerReady = true) {
+      if (unsubscribe) return;
+      unsubscribe = subscribeDuskReadChanges(({ kind }) => {
+        if (kind !== 'change') setReady(kind === 'resync');
+      });
+      setReady(listenerReady);
+    },
+    stop() {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      setReady(false);
+    },
+    read,
+    market(deployment: DuskDeploymentEnvelope, address: string) {
+      const snapshot = cache.get(key(deployment)) as DeploymentSnapshot | null;
+      return snapshot?.projected.find(market => market.marketAddress === address);
+    },
+  };
 }
+
+export const {
+  start: startMarketSnapshots,
+  stop: stopMarketSnapshots,
+  read: deploymentSnapshot,
+  market: cachedMarket,
+} = createMarketSnapshots();
 
 export interface MarketPreviewStatus {
   /** Markets the surface carries. */
