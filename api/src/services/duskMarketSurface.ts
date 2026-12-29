@@ -106,6 +106,9 @@ async function deploymentPayload(deployment: DuskDeploymentEnvelope) {
 }
 
 const REFRESH_MS = 2_000;
+const IDLE_AFTER_MS = 30_000;
+const IDLE_REFRESH_MS = 10_000;
+const STOP_AFTER_MS = 120_000;
 const REUSE_MS = 5_000;
 const PREFIX = 'dusk:deployment_surface:';
 type DeploymentSnapshot = Awaited<ReturnType<typeof deploymentPayload>> & {
@@ -123,10 +126,11 @@ export function createMarketSnapshots(
   let timer: NodeJS.Timeout | undefined;
   let unsubscribe: (() => void) | undefined;
   let running = false;
+  let lastDemand = -Infinity;
 
   const key = (deployment: DuskDeploymentEnvelope) => PREFIX + deployment.deploymentIdentitySha256;
 
-  async function read(deployment: DuskDeploymentEnvelope, refresh = false): Promise<DeploymentSnapshot> {
+  async function load(deployment: DuskDeploymentEnvelope, refresh: boolean): Promise<DeploymentSnapshot> {
     // SimpleCache deducts capture time from the reuse window. A slow read
     // can finish for its original callers without starting a fresh TTL.
     const result = await cache.getOrSetWithMeta(key(deployment), ready ? REUSE_MS : 0,
@@ -144,23 +148,44 @@ export function createMarketSnapshots(
     return result.data;
   }
 
+  function schedule(started: number) {
+    const now = Date.now();
+    const quiet = now - lastDemand;
+    if (!ready || running || quiet >= STOP_AFTER_MS) return;
+    const interval = quiet >= IDLE_AFTER_MS ? IDLE_REFRESH_MS : REFRESH_MS;
+    timer = setTimeout(tick, Math.max(250, interval - (now - started)));
+    timer.unref();
+  }
+
+  // Only foreground reads count. Repeated hits must not postpone an active
+  // refresh, and neither a timer nor a listener reconnect can wake an idle API.
+  function demand(deployment: DuskDeploymentEnvelope) {
+    if (!unsubscribe) return;
+    const now = Date.now();
+    const waking = now - lastDemand >= IDLE_AFTER_MS;
+    lastDemand = now;
+    if (!ready || !waking || running) return;
+    clearTimeout(timer);
+    // On a miss the caller starts the live read immediately. On a hit serve
+    // the fresh entry while replacing it, without waiting for the idle timer.
+    if (cache.get(key(deployment))) void tick();
+    else schedule(now);
+  }
+
   async function tick() {
-    if (!ready || running) return;
-    running = true;
     const started = Date.now();
+    if (!ready || running || started - lastDemand >= STOP_AFTER_MS) return;
+    running = true;
     try {
       const deployment = await envelope();
-      if (ready) await read(deployment, true);
+      if (ready && Date.now() - lastDemand < STOP_AFTER_MS) await load(deployment, true);
     } catch {
       // Each read still requires a live envelope. Provider errors may contain
       // private RPC URLs, so keep them out of logs.
       console.warn('Dusk market snapshot refresh failed');
     } finally {
       running = false;
-      if (ready) {
-        timer = setTimeout(tick, Math.max(250, REFRESH_MS - (Date.now() - started)));
-        timer.unref();
-      }
+      schedule(started);
     }
   }
 
@@ -182,10 +207,15 @@ export function createMarketSnapshots(
     stop() {
       unsubscribe?.();
       unsubscribe = undefined;
+      lastDemand = -Infinity;
       setReady(false);
     },
-    read,
+    read(deployment: DuskDeploymentEnvelope) {
+      demand(deployment);
+      return load(deployment, false);
+    },
     market(deployment: DuskDeploymentEnvelope, address: string) {
+      demand(deployment);
       const snapshot = cache.get(key(deployment)) as DeploymentSnapshot | null;
       return snapshot?.projected.find(market => market.marketAddress === address);
     },

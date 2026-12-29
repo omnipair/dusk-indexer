@@ -2,11 +2,26 @@
 
 ## Background market inventory
 
-Each Dusk API process starts one market inventory producer after the database
-listener connects. It targets two seconds between capture starts and waits at
-least 250 ms after a slow capture. The producer refreshes even without readers,
-so check RPC usage per replica during quiet periods. No additional worker,
-migration or webapp change is required.
+Each Dusk API process waits for the first market read before starting its
+inventory producer. The database listener must be connected for background
+refresh and reuse. No additional worker, migration or webapp change is required.
+
+| Time since the last market read | Background refresh |
+| --- | --- |
+| Less than 30 seconds | Every 2 seconds |
+| 30 seconds to under 2 minutes | Every 10 seconds |
+| 2 minutes or more, or no reads since startup | Stopped |
+
+The producer measures intervals between capture starts and waits at least
+250 ms after a slow capture. Reads of the inventory or a single market count
+even on cache hits. This includes market stream captures, full configuration
+reads and the preview check in `/status`. Regular polling of `/status` keeps
+the producer active. Process probes on `/healthz`, envelope-only configuration
+requests and database notifications do not count as demand.
+
+A returning reader starts or joins a live read immediately on a cache miss.
+If the projection is still fresh during the slower interval, it can be served
+while a refresh starts. The active cadence resumes in either case.
 
 The market list, configuration, status preview check and market stream share
 the assembled projection in memory. An individual market read can use its
@@ -24,10 +39,67 @@ A failed refresh evicts its previous result. The status route still checks
 ingestion, deployment, authority and preview failures. Watch the API metrics
 log for `markets.capture` work and `markets.surface` cache outcomes.
 
-### Local HTTP benchmark, 2026-12-29
+### Adaptive refresh benchmark
+
+Compare the fixed two-second scheduler at `c51aaa9` with the adaptive version.
+Copy `api/scripts/benchmark-adaptive-refresh.cjs` into the older checkout and
+run the following from `api/` on each revision.
+
+```sh
+npm run build
+node scripts/benchmark-adaptive-refresh.cjs
+```
+
+The script runs the Express routes and Solana client on loopback. It counts
+JSON-RPC requests received by a local server using a single layout-25 market
+fixture and a 100 ms delay per response. The fixture returns a market preview
+and program rejections for the four capacity simulations. Database reads,
+provider prices and independent outlook and funding jobs are stubbed. The
+result covers the inventory and status paths. Production provider credits and
+browser network time are outside this measurement.
+
+The script primes one market read, waits three minutes with no requests and
+times the next read. It then alternates 40 market and 40 status requests over
+20 seconds, first without changes and then with four database invalidations.
+Use `--smoke` for just the initial read.
+
+| Idle time after the first response | Fixed RPC calls | Adaptive RPC calls |
+| --- | ---: | ---: |
+| 0–30 s | 120 | 120 |
+| 30–120 s | 360 | 64 |
+| 120–180 s | 240 | 0 |
+| Total | 720 | 184 |
+
+The adaptive scheduler avoided 536 calls (74.4%) in three minutes. Each
+capture used one program scan, one account read, five simulations and one
+block read. The first process read also checked genesis, making nine calls
+on each build (850.9 ms fixed, 842.0 ms adaptive). The first request after
+the idle period took 8.3 ms with a warm projection on the fixed scheduler
+and 709.8 ms for one new eight-call capture on the adaptive scheduler.
+
+| 20 s workload | Scheduler | RPC calls | Markets median / p95 | Status median / p95 |
+| --- | --- | ---: | ---: | ---: |
+| Steady | Fixed | 81 | 2.4 / 4.2 ms | 3.3 / 4.8 ms |
+| Steady | Adaptive | 81 | 2.6 / 5.6 ms | 4.2 / 9.4 ms |
+| Four invalidations | Fixed | 113 | 3.1 / 683.9 ms | 3.7 / 434.2 ms |
+| Four invalidations | Adaptive | 105 | 2.5 / 503.9 ms | 4.3 / 253.1 ms |
+
+The steady runs each included ten captures and one authority check. Both
+invalidation runs performed 14 program scans. The adaptive run issued 62
+simulations versus 70 for fixed. Concurrent captures can share capacity
+simulations at the same slot, so this difference depends on timing. Budget
+for the same active cadence on both builds.
+
+As a separate check, `node scripts/benchmark-market-snapshots.cjs --live`
+used public v2 market data on both builds. Both started ten captures in
+20 seconds. Median local response times were 3.7 ms fixed and 3.8 ms adaptive
+for markets, and 3.0 ms fixed and 3.4 ms adaptive for status.
+
+### Original background refresh benchmark, 2026-12-29
 
 Run `npm run build` in `api/`, then use the same script against both builds.
-For the baseline, copy the script into `api/scripts/` on commit `2e5e361`.
+For the baseline, copy the script from `c51aaa9` into `api/scripts/` on
+commit `2e5e361`. The after results below are for `c51aaa9`.
 
 ```sh
 node scripts/benchmark-market-snapshots.cjs --live

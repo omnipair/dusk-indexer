@@ -46,12 +46,13 @@ function harness(t: TestContext) {
   };
 }
 
-test('startup, cold readers and status share one capture, then serve it during refresh', async t => {
+test('cold readers and status share one capture, then serve it during refresh', async t => {
   const h = harness(t);
   const finish = h.hold();
   h.start();
   h.start();
   await flush();
+  assert.equal(h.calls(), 0, 'startup waits for demand');
   const readers = Promise.all(Array.from({ length: 20 }, () => h.read(deployment)));
   const status = marketPreviewStatus(deployment, h.read);
   assert.equal(h.calls(), 1);
@@ -59,7 +60,7 @@ test('startup, cold readers and status share one capture, then serve it during r
   const [first, ...rest] = await readers;
   assert.deepEqual(await status, { total: 1, failing: [], error: null });
   assert.ok(rest.every(snapshot => snapshot === first));
-  assert.deepEqual(h.floors, [0, 111]);
+  assert.deepEqual(h.floors, [111]);
   assert.equal(h.market(deployment, 'A'), first.projected[0]);
   assert.equal(h.market(deployment, 'unknown'), undefined);
   assert.equal(h.market(other, 'A'), undefined);
@@ -85,7 +86,7 @@ test('startup, cold readers and status share one capture, then serve it during r
 test('a hit never renews age and an expired entry joins the pending replacement', async t => {
   const h = harness(t);
   h.start();
-  await flush();
+  await h.read(deployment);
   const finish = h.hold();
   await h.tick(2_000);
   await h.tick(2_999);
@@ -101,7 +102,7 @@ test('a hit never renews age and an expired entry joins the pending replacement'
 test('a committed change detaches an old capture and its late result cannot replace the new one', async t => {
   const h = harness(t);
   h.start();
-  await flush();
+  await h.read(deployment);
   const finish = h.hold();
   await h.tick(2_000);
   const pin = loadPinnedProtocol();
@@ -125,6 +126,8 @@ test('a disconnected listener or shutdown disables reuse and resync restarts pro
   assert.equal(h.calls(), 0);
   publishDuskReadChange({ kind: 'resync', sourceSlot: 0 });
   await flush();
+  assert.equal(h.calls(), 0);
+  await h.read(deployment);
   assert.ok(h.market(deployment, 'A'));
   publishDuskReadChange({ kind: 'unavailable', sourceSlot: 0 });
   assert.equal(h.market(deployment, 'A'), undefined);
@@ -146,7 +149,7 @@ test('a disconnected listener or shutdown disables reuse and resync restarts pro
 test('refresh failure evicts a prior success and reaches the status check', async t => {
   const h = harness(t);
   h.start();
-  await flush();
+  await h.read(deployment);
   h.fail();
   await h.tick(2_000);
   assert.equal(h.market(deployment, 'A'), undefined);
@@ -173,4 +176,101 @@ test('an identity change or overlong capture cannot publish', async t => {
   assert.equal(late.observedAt, Date.now() - 5_000);
   assert.equal(h.market(other, 'A'), undefined);
   assert.equal((await h.read(other)).sourceSlot, 113);
+});
+
+test('idle refresh slows at 30s, stops at 120s and stays stopped through resync until a reader returns', async t => {
+  const h = harness(t);
+  h.start();
+  await h.read(deployment);
+  for (let i = 0; i < 15; i++) await h.tick(2_000);
+  assert.equal(h.calls(), 16);
+  await h.tick(9_999);
+  assert.equal(h.calls(), 16);
+  await h.tick(1);
+  assert.equal(h.calls(), 17);
+  for (let i = 0; i < 7; i++) await h.tick(10_000);
+  assert.equal(h.calls(), 24);
+  const envelopeReads = h.floors.length;
+  await h.tick(10_000);
+  publishDuskReadChange({ kind: 'unavailable', sourceSlot: 0 });
+  publishDuskReadChange({ kind: 'resync', sourceSlot: 0 });
+  await h.tick(120_000);
+  assert.equal(h.calls(), 24);
+  assert.equal(h.floors.length, envelopeReads, 'no idle envelope polling');
+
+  const finish = h.hold();
+  const status = marketPreviewStatus(deployment, h.read);
+  const readers = Promise.all(Array.from({ length: 20 }, () => h.read(deployment)));
+  assert.equal(h.calls(), 25);
+  finish();
+  assert.equal((await status).total, 1);
+  assert.ok((await readers).every(row => row.sourceSlot === 135));
+  await h.tick(2_000);
+  assert.equal(h.calls(), 26);
+  for (let i = 0; i < 4; i++) await h.tick(2_000);
+  assert.equal(h.calls(), 30);
+});
+
+test('a targeted cache hit during cooldown wakes the producer immediately and cancels the slow timer', async t => {
+  const h = harness(t);
+  h.start();
+  await h.read(deployment);
+  for (let i = 0; i < 15; i++) await h.tick(2_000);
+  await h.tick(3_000);
+  const finish = h.hold();
+  assert.ok(h.market(deployment, 'A'));
+  await flush();
+  assert.equal(h.calls(), 17);
+  assert.equal((await h.read(deployment)).sourceSlot, 126);
+  finish();
+  await flush();
+  for (let i = 0; i < 3; i++) await h.tick(2_000);
+  assert.equal(h.calls(), 20);
+  await h.tick(1_000);
+  assert.equal(h.calls(), 20, 'the old 40s timer must not fire');
+});
+
+test('a returning reader in the idle cache gap gets a live snapshot without waiting for the next tick', async t => {
+  const h = harness(t);
+  h.start();
+  await h.read(deployment);
+  for (let i = 0; i < 15; i++) await h.tick(2_000);
+  await h.tick(6_000);
+  const live = await h.read(deployment);
+  assert.equal(live.sourceSlot, 127);
+  assert.equal(live.observedAt, Date.now());
+  await h.tick(2_000);
+  assert.equal(h.calls(), 18);
+});
+
+test('steady foreground hits keep the two-second cadence without postponing refreshes', async t => {
+  const h = harness(t);
+  h.start();
+  await h.read(deployment);
+  for (let i = 0; i < 130; i++) {
+    await h.tick(1_000);
+    if (i % 2) assert.ok(h.market(deployment, 'A'));
+    else await h.read(deployment);
+  }
+  assert.equal(h.calls(), 66);
+});
+
+test('demand during an idle refresh keeps that producer and resumes the active cadence', async t => {
+  const h = harness(t);
+  h.start();
+  await h.read(deployment);
+  for (let i = 0; i < 15; i++) await h.tick(2_000);
+  const finish = h.hold();
+  await h.tick(10_000);
+  const waiting = h.read(deployment);
+  assert.equal(h.calls(), 17);
+  finish();
+  assert.equal((await waiting).sourceSlot, 127);
+  await flush();
+  await h.tick(2_000);
+  assert.equal(h.calls(), 18);
+  h.stop();
+  h.start();
+  await h.tick(10_000);
+  assert.equal(h.calls(), 18, 'previous process demand cannot restart capture');
 });
