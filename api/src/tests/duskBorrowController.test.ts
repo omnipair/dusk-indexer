@@ -40,7 +40,27 @@ test('junior backing is LP principal: credited and protocol interest are exclude
   assert.equal(value.totalCoveredDebtValueNad,'190000000000');
   assert.equal(value.base.coveredDebtRaw,'33000000');
   assert.equal(value.quote.coveredDebtRaw,'157000000');
-  assert.equal(value.base.signalNad,'273884210');
+  // Both sides cover hLP funding, but only public debt uses cash.
+  // Base utilization floors 30 / (30 + 80) to 2727 bps. Quote is 150 / 300.
+  assert.equal(value.base.signalNad,'281350263');
+  assert.equal(value.quote.signalNad,'193421052');
+});
+test('hLP-only borrowing keeps a coverage signal with zero public utilization',()=>{
+  const market=fixture();
+  market.debt.fixedBaseShares=market.debt.isolatedBaseShares=n(0);
+  const value=projectBorrowController(market,123)!;
+  assert.equal(value.base.coveredDebtRaw,'3000000');
+  assert.equal(value.totalCoveredDebtValueNad,'160000000000');
+  // With all base cash idle, the full junior/debt ratio applies (73.5 / 160).
+  assert.equal(value.base.signalNad,'459375000');
+});
+test('without hLP funding the full debt on each side still sets utilization',()=>{
+  const market=fixture();
+  market.quoteHlpVault.debtShares=market.baseHlpVault.debtShares=n(0);
+  const value=projectBorrowController(market,123)!;
+  assert.equal(value.totalCoveredDebtValueNad,'180000000000');
+  assert.equal(value.base.signalNad,'296980833');
+  assert.equal(value.quote.signalNad,'204166666');
 });
 test('no junior backing produces zero coverage for indebted assets, while no debt holds',()=>{
   const market=fixture();market.tranches.juniorReserveShares=n(0);
