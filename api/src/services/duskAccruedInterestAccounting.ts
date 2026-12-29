@@ -47,7 +47,8 @@ export function projectBorrowController(input: unknown, sourceSlot: number) {
     const fixed = n(index === 0 ? debt.fixedBaseShares : debt.fixedQuoteShares)*borrowIndex/nad;
     const isolated = n(index === 0 ? debt.isolatedBaseShares : debt.isolatedQuoteShares)*borrowIndex/nad;
     const hlp = n(index === 0 ? market.quoteHlpVault.debtShares : market.baseHlpVault.debtShares)*borrowIndex/nad;
-    return { debt: fixed+isolated+hlp,cash: n(side.reserves.cashReserve),funded: curveReserve(side) };
+    // Junior backs hLP funding too, but it does not consume public lending cash.
+    return { debt: fixed+isolated+hlp,hlp,cash: n(side.reserves.cashReserve),funded: curveReserve(side) };
   });
   const totalDebt = inputs.reduce((sum,side,index) => sum+value(side.debt,index),0n);
   const funded = inputs.reduce((sum,side,index) => sum+value(side.funded,index),0n);
@@ -58,7 +59,8 @@ export function projectBorrowController(input: unknown, sourceSlot: number) {
     const input = inputs[index];
     return { coveredDebtRaw: input.debt.toString(),cashRaw: input.cash.toString(),
       coveredDebtValueNad: value(input.debt,index).toString(),cashValueNad: value(input.cash,index).toString(),
-      signalNad: input.debt === 0n ? null : juniorShares === 0n ? '0' : totalDebt === 0n ? null : riskCoverageSignalNad(junior,totalDebt,input.debt,input.cash)?.toString() ?? null };
+      signalNad: input.debt === 0n ? null : juniorShares === 0n ? '0' : totalDebt === 0n ? null
+        : riskCoverageSignalNad(junior,totalDebt,input.debt,input.cash,input.hlp)?.toString() ?? null };
   };
   return { schemaVersion: 'dusk-borrow-controller.v1',basis: 'funded-junior-covered-debt.v1',sourceSlot,
     fundedJuniorValueNad: junior.toString(),totalCoveredDebtValueNad: totalDebt.toString(),base: side(0),quote: side(1) };
