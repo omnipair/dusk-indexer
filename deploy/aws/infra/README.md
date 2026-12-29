@@ -111,12 +111,11 @@ npm run deploy -- --profile dusk-mainnet -c services=true \
 
 ## API releases
 
-The live `DuskServicesSingapore` stack is changed only by narrow change sets.
-**Never use `npm run deploy` for an API release:** a `main` synthesis differs
-from the live template, so it would replace the database host and all twelve
-task definitions, including live keepers. Changing `indexerCommit` changes
-`DUSK_BUILD_REVISION`, the deployment identity, which requires redeploying the
-Oregon indexer first, so an API release keeps it.
+Automatic and manual API releases target **`DuskServicesSingaporeV2`**.
+The original fleet remains frozen. Use the live CloudFormation template for
+each release. A full CDK service deployment can roll hosts and keepers.
+An API release preserves `indexerCommit` and therefore `DUSK_BUILD_REVISION`,
+which must agree with the Oregon indexer.
 
 ### Automatic releases after a merge
 
@@ -128,9 +127,11 @@ So a merge is the only way code reaches `main`, and every merge was reviewed.
 1. Merge to `main`. `dusk.yml` runs.
 2. When it passes, **Publish reviewed AWS images** re-checks CI for that exact
    commit and pushes the API, indexer and gRPC images with its ECR-only role.
-3. If the repository variable `DUSK_AUTO_DEPLOY_API` is `true`, `plan-api-release`
-   decides, with the read-only preparer role, whether this merge may release the
-   API by itself. It compares the commit with the **live** API image's commit:
+3. With `DUSK_AUTO_DEPLOY_API=true` and [V2 access configured](#one-time-setup-for-the-release-workflows),
+   `plan-api-release` uses the V2 preparer role for a read-only decision.
+   Without the V2 preparer variable, publishing still runs and reports a hold.
+   The deployed lock must match the V2 cluster, revision, program ID and IDL hash.
+   The planner compares the commit with the **live** V2 API image's commit.
    - **deploy** when files copied into the API image changed and every other
      changed file cannot affect it (`indexer/`, `grpc/`, docs, workflows, tests);
    - **hold** when anything that has to ship with a human release changed too:
@@ -142,15 +143,17 @@ So a merge is the only way code reaches `main`, and every merge was reviewed.
    only, one release at a time) with the deployer role. It:
    - builds the change set from the live template and checks it exactly as below;
    - refuses while the stack is busy, another change set waits for review, or a
-     release gate alarm (`DuskApiReleaseUnhealthyTargets`, `DuskApiRelease5xx`) fires;
+     release gate alarm (`DuskV2ApiReleaseUnhealthyTargets`, `DuskV2ApiRelease5xx`)
+     is missing or outside `OK`;
    - executes it, and cancels the update if a gate fires before it finishes;
    - verifies every running task has the expected task definition and digest.
      When the tasks already match but ECS is still finishing the deployment
      or removing an empty old deployment, it polls for up to three minutes.
      It requires one completed deployment per service before continuing. The
      same convergence check applies when restoring the previous digest.
-   - watches both gates and `https://api.dusk.omnipair.fi/api/dusk/v1/status` for
-     10 minutes (3 failed checks in a row count as a failure); and
+   - watches both gates and `https://api.v2.dusk.omnipair.fi/api/dusk/v1/status` for
+     10 minutes. The status response must be healthy and match the V2 cluster,
+     revision and program ID. Three consecutive failed probes trigger rollback.
    - on any failure, rolls back to the previous digest through the same checks
      and fails the run.
 
@@ -176,18 +179,18 @@ there, because the next comparison starts from that commit. Set
    definitions (`dusk-api` and the market-activity, portfolio-snapshots, prices and
    yield-claims workers, which share the API image) to be replaced, and their five
    services modified without replacement. Execute the change set in the console.
-3. Watch the five services stabilize and check `https://api.dusk.omnipair.fi/api/dusk/v1/status`.
+3. Watch the five services stabilize and check `https://api.v2.dusk.omnipair.fi/api/dusk/v1/status`.
    The circuit breaker rolls a failing service back.
 
 What `scripts/prepare-api-release.mjs` guarantees, by hand or automatically:
 
 - It starts from `get-template --template-stage Original` and uploads that exact
-  template to the CDKToolkit bucket under `api-release/<sha256>.json`. It refuses a
+  template to the CDKToolkit bucket under `api-release-v2/<sha256>.json`. It refuses a
   template change outside the `dusk-api` task definition, and within it keeps
   `DUSK_PARTNER_ORIGINS`, `DUSK_BUILD_REVISION` and the image reference exactly
   as live. Partner origin changes are not API releases.
 - Only `apiImageDigest` changes. Every other parameter, including `indexerCommit`,
-  `KeeperMode` and the keeper and gRPC digests, is `UsePreviousValue`.
+  all `KeeperMode*` parameters and the keeper and gRPC digests, is `UsePreviousValue`.
 - The digest must be in the registry's API repository with a tag written by the
   main publish workflow, so the summary names its source commit. `--commit`
   picks the newest such image for that commit.
@@ -216,42 +219,56 @@ production overrides of the gates, or a release from anything but the tested com
 
 ### One-time setup for the release workflows
 
-`DuskReleaseAccessSingapore` holds both release roles and the two release gate
-alarms. It is a separate stack, so creating it changes no deployed stack.
+`DuskReleaseAccessSingaporeV2` holds the two V2 release roles and two release
+alarms. It has no service dependencies. Keep the original release access
+stack and role variables unchanged. The workflow has no fallback to them.
 
-- **Preparer** (`DUSK_AWS_API_RELEASE_ROLE`): trusts `main`. Prepares
-  `api-release-*` change sets; denied `ExecuteChangeSet` and every other write.
-- **Deployer** (`DUSK_AWS_API_DEPLOY_ROLE`): trusts only the `aws-production`
+- The preparer (`DUSK_AWS_API_RELEASE_ROLE_V2`) trusts `main`. It stages
+  V2 templates and prepares `api-release-*` change sets. It cannot execute them.
+- The deployer (`DUSK_AWS_API_DEPLOY_ROLE_V2`) trusts only the `aws-production`
   environment, whose deployment branch policy admits `main` alone. Can also execute
   and cancel `api-release-*` change sets on the service stack and read its ECS
   services, tasks and the gate alarms. Denied stack create/update/delete,
   `iam:PassRole`, ECS writes and `kms:Sign`; CloudFormation applies the checked
   change set with the stack's own service role.
 
-1. Synthesize it: `npm run synth -- --no-lookups --quiet DuskReleaseAccessSingapore`.
-2. Create its change set, review that it adds two roles, two policies and two
-   alarms, then execute it:
+1. In `deploy/aws/infra`, run `npm ci` and
+   `npm run synth -- --no-lookups --quiet DuskReleaseAccessSingaporeV2`
+   using the reviewed configuration. Keep `DUSK_AUTO_DEPLOY_API` off during setup.
+2. Create the access stack's change set. Verify the V2 cluster, load balancer
+   and API target group, then review and execute the change set. Expect two
+   roles, two policies and two alarms in addition to CDK metadata.
 
    ```sh
    aws cloudformation create-change-set --profile dusk-mainnet --region ap-southeast-1 \
-     --stack-name DuskReleaseAccessSingapore --change-set-name release-access --change-set-type CREATE \
-     --template-body file://cdk.out/DuskReleaseAccessSingapore.template.json --capabilities CAPABILITY_IAM \
+     --stack-name DuskReleaseAccessSingaporeV2 --change-set-name release-access --change-set-type CREATE \
+     --template-body file://cdk.out/DuskReleaseAccessSingaporeV2.template.json --capabilities CAPABILITY_IAM \
      --parameters ParameterKey=ApiRepositoryName,ParameterValue=REPOSITORY \
        ParameterKey=ServicesClusterName,ParameterValue=CLUSTER \
        ParameterKey=ApiLoadBalancerFullName,ParameterValue=app/NAME/ID \
        ParameterKey=ApiTargetGroupFullName,ParameterValue=targetgroup/NAME/ID
    aws cloudformation update-termination-protection --profile dusk-mainnet --region ap-southeast-1 \
-     --stack-name DuskReleaseAccessSingapore --enable-termination-protection
+     --stack-name DuskReleaseAccessSingaporeV2 --enable-termination-protection
    ```
 
    `REPOSITORY` is the `DuskRegistry` `apiRepository` output after the registry
-   host. `CLUSTER` is the `DuskServicesSingapore` `ClusterName` output. In that
+   host. `CLUSTER` is the `DuskServicesSingaporeV2` `ClusterName` output. In that
    stack's resources, `app/NAME/ID` is the `LoadBalancer...` ARN after
    `loadbalancer/`, and `targetgroup/NAME/ID` is the `LoadBalancerHttpsApiGroup...`
    ARN after its last colon. Run the second command after executing the change set.
-3. Store `ApiReleasePreparerRoleArn` as `DUSK_AWS_API_RELEASE_ROLE` and
-   `ApiReleaseDeployerRoleArn` as `DUSK_AWS_API_DEPLOY_ROLE`, then set
-   `DUSK_AUTO_DEPLOY_API` to `true`.
+3. Set the repository variables from the outputs of `DuskReleaseAccessSingaporeV2`.
+   Set `DUSK_AWS_API_DEPLOY_ROLE_V2` to `ApiReleaseDeployerRoleArn`, then
+   `DUSK_AWS_API_RELEASE_ROLE_V2` to `ApiReleasePreparerRoleArn`. Confirm both
+   alarms report `OK` and `aws-production` allows only `main`.
+4. Establish the initial baseline with a [reviewed V2 API release](#releasing-by-hand)
+   of a published main commit containing this infrastructure change. The planner
+   deliberately holds infrastructure changes since the live digest. Check the
+   change set for unrelated changes, including an AMI refresh. If it contains
+   any, resolve them separately before proceeding.
+5. Set `DUSK_AUTO_DEPLOY_API=true`. The next eligible API merge runs without
+   a manual execution step. Check the **release-api** job and its summary.
+   Publishing alone does not confirm a deployment. Set the switch to `false`
+   to pause future automatic releases without interrupting a rollout.
 
 ## Custody, operation and recovery
 

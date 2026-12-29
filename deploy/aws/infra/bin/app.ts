@@ -29,8 +29,9 @@ const mainServices = parity.services.filter(s => !['timescaledb', 'dusk-indexer'
 const indexerServices = parity.services.filter(s => s.name === 'dusk-indexer');
 const mainSecrets = new RuntimeSecretsStack(app, 'DuskSecretsSingapore', { ...common, env: primaryEnv, services: mainServices });
 const westSecrets = new RuntimeSecretsStack(app, 'DuskSecretsOregon', { ...common, env: westEnv, services: indexerServices });
-// Standalone: creating it updates no deployed stack. Prepares API change sets only.
+// Separate access stacks keep release roles and alarms scoped to one fleet.
 new ReleaseAccessStack(app, 'DuskReleaseAccessSingapore', { ...common, env: primaryEnv });
+new ReleaseAccessStack(app, 'DuskReleaseAccessSingaporeV2', { ...common, env: primaryEnv, v2: true });
 
 // Foundation creation and secret/image preparation precede task creation.
 // Runtime custody and protocol checks remain enforced by the keeper binary.

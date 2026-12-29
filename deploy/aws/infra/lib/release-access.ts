@@ -2,14 +2,19 @@ import { CfnOutput, CfnParameter, DefaultStackSynthesizer, Duration, Stack, type
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import type { Construct } from 'constructs';
-import { RELEASE_ALARM_NAMES } from './api-release.js';
+import { V2_API_RELEASE } from './api-release.js';
 
 const SUBJECT_PREFIX = 'repo:omnipair@205608207/dusk-indexer@1335315149';
 /** Same immutable subject as the dusk-indexer image publisher: workflows on main only. */
 export const DUSK_INDEXER_MAIN_SUBJECT = `${SUBJECT_PREFIX}:ref:refs/heads/main`;
 /** Jobs in the aws-production environment, whose deployment branch policy admits main only. */
 export const DUSK_INDEXER_PRODUCTION_SUBJECT = `${SUBJECT_PREFIX}:environment:aws-production`;
-export const SERVICES_STACK = 'DuskServicesSingapore';
+// Preserve the original stack's template and role grants exactly.
+const ORIGINAL_API_RELEASE = {
+  stack: 'DuskServicesSingapore',
+  templatePrefix: 'api-release',
+  alarms: { unhealthyTargets: 'DuskApiReleaseUnhealthyTargets', serverErrors: 'DuskApiRelease5xx' },
+} as const;
 
 /**
  * A separate stack, so rolling it out creates new IAM resources and alarms
@@ -24,19 +29,20 @@ export const SERVICES_STACK = 'DuskServicesSingapore';
  * write to ECS or sign with KMS.
  */
 export class ReleaseAccessStack extends Stack {
-  constructor(scope: Construct, id: string, props: StackProps) {
+  constructor(scope: Construct, id: string, props: StackProps & { v2?: boolean }) {
     super(scope, id, props);
+    const target = props.v2 ? V2_API_RELEASE : ORIGINAL_API_RELEASE;
     const repositoryName = new CfnParameter(this, 'ApiRepositoryName', {
       type: 'String', allowedPattern: '^[a-z0-9][a-z0-9._/-]*$',
       description: 'DuskRegistry apiRepository output without the registry host; the roles read only this repository\'s image metadata',
     });
     const clusterName = new CfnParameter(this, 'ServicesClusterName', {
       type: 'String', allowedPattern: '^[A-Za-z0-9_-]+$',
-      description: 'DuskServicesSingapore ClusterName output; the deployer reads only this cluster\'s services and tasks',
+      description: `${target.stack} ClusterName output; the deployer reads only this cluster's services and tasks`,
     });
     const loadBalancer = new CfnParameter(this, 'ApiLoadBalancerFullName', {
       type: 'String', allowedPattern: '^app/[A-Za-z0-9-]+/[0-9a-f]+$',
-      description: 'Load balancer full name (app/<name>/<id>) of the DuskServicesSingapore load balancer',
+      description: `Load balancer full name (app/<name>/<id>) of the ${target.stack} load balancer`,
     });
     const targetGroup = new CfnParameter(this, 'ApiTargetGroupFullName', {
       type: 'String', allowedPattern: '^targetgroup/[A-Za-z0-9-]+/[0-9a-f]+$',
@@ -50,7 +56,7 @@ export class ReleaseAccessStack extends Stack {
       dimensionsMap: { LoadBalancer: loadBalancer.valueAsString, TargetGroup: targetGroup.valueAsString },
     });
     new cloudwatch.Alarm(this, 'ApiReleaseUnhealthyTargets', {
-      alarmName: RELEASE_ALARM_NAMES.unhealthyTargets,
+      alarmName: target.alarms.unhealthyTargets,
       metric: metric('UnHealthyHostCount', 'Maximum'),
       threshold: 1, evaluationPeriods: 2, datapointsToAlarm: 2,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
@@ -59,7 +65,7 @@ export class ReleaseAccessStack extends Stack {
     });
     // Measured before adding: 55 target 5xx in 14 days, at most 12 in one hour.
     new cloudwatch.Alarm(this, 'ApiRelease5xx', {
-      alarmName: RELEASE_ALARM_NAMES.serverErrors,
+      alarmName: target.alarms.serverErrors,
       metric: metric('HTTPCode_Target_5XX_Count', 'Sum'),
       threshold: 10, evaluationPeriods: 2, datapointsToAlarm: 2,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
@@ -73,7 +79,7 @@ export class ReleaseAccessStack extends Stack {
       StringEquals: { 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com', 'token.actions.githubusercontent.com:sub': subject },
     });
     const stackArn = (name: string) => `arn:aws:cloudformation:${this.region}:${this.account}:stack/${name}/*`;
-    const services = stackArn(SERVICES_STACK);
+    const services = stackArn(target.stack);
     const bucket = `cdk-${DefaultStackSynthesizer.DEFAULT_QUALIFIER}-assets-${this.account}-${this.region}`;
     const apiReleaseName = { StringLike: { 'cloudformation:ChangeSetName': 'api-release-*' } };
     const prepare = () => [
@@ -95,8 +101,8 @@ export class ReleaseAccessStack extends Stack {
           StringLike: {
             ...apiReleaseName.StringLike,
             'cloudformation:TemplateUrl': [
-              `https://${bucket}.s3.${this.region}.amazonaws.com/api-release/*`,
-              `https://${bucket}.s3.amazonaws.com/api-release/*`,
+              `https://${bucket}.s3.${this.region}.amazonaws.com/${target.templatePrefix}/*`,
+              `https://${bucket}.s3.amazonaws.com/${target.templatePrefix}/*`,
             ],
           },
         },
@@ -111,7 +117,7 @@ export class ReleaseAccessStack extends Stack {
       new iam.PolicyStatement({
         sid: 'StageApiReleaseTemplates',
         actions: ['s3:PutObject', 's3:GetObject'],
-        resources: [`arn:aws:s3:::${bucket}/api-release/*`],
+        resources: [`arn:aws:s3:::${bucket}/${target.templatePrefix}/*`],
       }),
       new iam.PolicyStatement({
         sid: 'FindPublishedApiImages',
@@ -139,7 +145,7 @@ export class ReleaseAccessStack extends Stack {
     const preparer = new iam.Role(this, 'ApiReleasePreparer', {
       assumedBy: github(DUSK_INDEXER_MAIN_SUBJECT),
       maxSessionDuration: Duration.hours(1),
-      description: 'GitHub main: prepare API image change sets for DuskServicesSingapore; never execute them',
+      description: `GitHub main: prepare API image change sets for ${target.stack}; never execute them`,
     });
     for (const statement of prepare()) preparer.addToPolicy(statement);
     preparer.addToPolicy(new iam.PolicyStatement({
@@ -153,7 +159,7 @@ export class ReleaseAccessStack extends Stack {
       assumedBy: github(DUSK_INDEXER_PRODUCTION_SUBJECT),
       // Release, 10 minutes of watching and a possible rollback.
       maxSessionDuration: Duration.hours(2),
-      description: 'GitHub aws-production: execute checked API image change sets on DuskServicesSingapore, watch them, roll back',
+      description: `GitHub aws-production: execute checked API image change sets on ${target.stack}, watch them, roll back`,
     });
     for (const statement of prepare()) deployer.addToPolicy(statement);
     const clusterArn = `arn:aws:ecs:${this.region}:${this.account}:cluster/${clusterName.valueAsString}`;
@@ -177,7 +183,8 @@ export class ReleaseAccessStack extends Stack {
     deployer.addToPolicy(new iam.PolicyStatement({
       sid: 'ReadReleaseGates',
       actions: ['cloudwatch:DescribeAlarms'],
-      resources: [`arn:aws:cloudwatch:${this.region}:${this.account}:alarm:DuskApiRelease*`],
+      resources: (props.v2 ? Object.values(target.alarms) : ['DuskApiRelease*'])
+        .map(name => `arn:aws:cloudwatch:${this.region}:${this.account}:alarm:${name}`),
     }));
     deployer.addToPolicy(new iam.PolicyStatement({
       sid: 'ReadApiServices',
