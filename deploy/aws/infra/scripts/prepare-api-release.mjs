@@ -1,4 +1,4 @@
-// API-only image releases for DuskServicesSingapore. Starts from the LIVE
+// API-only image releases for DuskServicesSingaporeV2. Starts from the LIVE
 // template, changes only the apiImageDigest parameter, keeps every other
 // parameter (indexerCommit, KeeperMode, ...) as UsePreviousValue and refuses any
 // change set that would touch more than the API image tasks and their services.
@@ -20,15 +20,14 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  COMMIT_PATTERN, DIGEST_PATTERN, RELEASE_ALARM_NAMES, alarmProblems, assertReadyToExecute, decideApiAutoDeploy,
+  COMMIT_PATTERN, DIGEST_PATTERN, V2_API_RELEASE, alarmProblems, assertReadyToExecute, decideApiAutoDeploy,
   prepareApiRelease, protocolReleaseProblem, publishedCommit, renderApiReleaseMarkdown, renderAutoDeployMarkdown, rolloutProblems, selectApiImage,
-  summarizeChangeSet, validateApiChangeSet,
+  statusProblem, summarizeChangeSet, validateApiChangeSet,
 } from '../lib/api-release.ts';
 
 const ACCOUNT = '009853298730';
 const REGION = 'ap-southeast-1';
-const STACK = 'DuskServicesSingapore';
-const SMOKE_URL = 'https://api.dusk.omnipair.fi/api/dusk/v1/status';
+const STACK = V2_API_RELEASE.stack;
 const { values } = parseArgs({ options: {
   profile: { type: 'string' },
   'api-digest': { type: 'string' },
@@ -64,7 +63,7 @@ const seconds = (name, fallback) => {
 };
 const monitorSeconds = seconds('monitor-seconds', 600);
 const pollSeconds = Math.max(1, seconds('poll-seconds', 30));
-const smokeUrl = values['smoke-url'] ?? SMOKE_URL;
+const smokeUrl = values['smoke-url'] ?? V2_API_RELEASE.statusUrl;
 
 const directory = resolve(values['output-dir']);
 mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -182,7 +181,7 @@ function createCheckedChangeSet(release, name, prefix, previousParameters) {
   const parameterFile = save(`${prefix}api-release-parameters.json`, release.parameters);
   const toolkit = aws('cloudformation', 'describe-stacks', '--stack-name', 'CDKToolkit').Stacks[0];
   const outputs = Object.fromEntries(toolkit.Outputs.map(o => [o.OutputKey, o.OutputValue]));
-  const key = `api-release/${templateSha256}.json`;
+  const key = `${V2_API_RELEASE.templatePrefix}/${templateSha256}.json`;
   aws('s3api', 'put-object', '--bucket', outputs.BucketName, '--key', key, '--body', templateFile,
     '--server-side-encryption', 'AES256', '--content-type', 'application/json');
   const description = `API image ${short(release.apiImageDigest.from)} -> ${short(release.apiImageDigest.to)}${prefix ? ' (rollback)' : ''}. `
@@ -246,7 +245,7 @@ if (!auto || process.exitCode) { output('outcome', summary.autoDeploy?.outcome ?
 // Deliberately no UpdateStack, UpdateService or RunTask: CloudFormation applies
 // exactly the change set checked above, with the stack's own service role.
 const { steps, problems } = summary.autoDeploy;
-const gates = () => alarmProblems(aws('cloudwatch', 'describe-alarms', '--alarm-names', ...Object.values(RELEASE_ALARM_NAMES)).MetricAlarms ?? []);
+const gates = () => alarmProblems(aws('cloudwatch', 'describe-alarms', '--alarm-names', ...Object.values(V2_API_RELEASE.alarms)).MetricAlarms ?? []);
 const physicalId = id => aws('cloudformation', 'describe-stack-resource', '--stack-name', STACK, '--logical-resource-id', id).StackResourceDetail.PhysicalResourceId;
 
 /** Execute a checked change set and wait for CloudFormation to finish. */
@@ -300,8 +299,9 @@ function rollout(release, digest, restoring = false) {
 
 async function smoke() {
   try {
-    const response = await fetch(smokeUrl, { signal: AbortSignal.timeout(10000), headers: { 'user-agent': 'dusk-api-release' } });
-    return response.status === 200 ? null : `HTTP ${response.status}`;
+    const response = await fetch(smokeUrl, { redirect: 'error', signal: AbortSignal.timeout(10000), headers: { 'user-agent': 'dusk-api-release' } });
+    if (response.status !== 200) return `HTTP ${response.status}`;
+    return statusProblem(await response.json(), liveApiEnvironment);
   } catch (error) { return error.message; }
 }
 
@@ -378,6 +378,6 @@ try {
   }
 }
 if (summary.autoDeploy.outcome !== 'released') process.exitCode = 1;
-if (summary.autoDeploy.outcome === 'failed') problems.push('A human must check DuskServicesSingapore and the API now.');
+if (summary.autoDeploy.outcome === 'failed') problems.push(`A human must check ${STACK} and the API now.`);
 output('outcome', summary.autoDeploy.outcome);
 finish();

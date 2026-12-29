@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  RELEASE_ALARM_NAMES, alarmProblems, assertReadyToExecute, classifyChangedFiles, decideApiAutoDeploy, prepareApiRelease, protocolReleaseProblem,
+  V2_API_RELEASE, alarmProblems, assertReadyToExecute, classifyChangedFiles, decideApiAutoDeploy, prepareApiRelease, protocolReleaseProblem, statusProblem,
   publishedCommit, renderAutoDeployMarkdown, rolloutProblems,
 } from '../lib/api-release.js';
 
@@ -72,9 +72,10 @@ test('execution waits for an idle stack, no pending reviews and quiet release ga
   assert.throws(() => assertReadyToExecute({ StackStatus: 'UPDATE_IN_PROGRESS' }, [mine], 'api-release-x'), /busy/);
   assert.throws(() => assertReadyToExecute({ StackStatus: 'UPDATE_COMPLETE' }, [mine,
     { ChangeSetName: 'keeper-activation', Status: 'CREATE_COMPLETE', ExecutionStatus: 'AVAILABLE' }], 'api-release-x'), /keeper-activation/);
-  const ok = Object.values(RELEASE_ALARM_NAMES).map(AlarmName => ({ AlarmName, StateValue: 'OK' }));
+  const ok = Object.values(V2_API_RELEASE.alarms).map(AlarmName => ({ AlarmName, StateValue: 'OK' }));
   assert.deepEqual(alarmProblems(ok), []);
-  assert.deepEqual(alarmProblems(ok.map(a => ({ ...a, StateValue: 'INSUFFICIENT_DATA' }))), []);
+  assert.equal(alarmProblems(ok.map(a => ({ ...a, StateValue: 'INSUFFICIENT_DATA' }))).length, 2);
+  assert.equal(alarmProblems(ok.map(a => ({ ...a, AlarmName: a.AlarmName.replace('V2', '') }))).length, 2);
   assert.deepEqual(alarmProblems([{ ...ok[0], StateValue: 'ALARM' }, ok[1]]), [`${ok[0].AlarmName} is in ALARM`]);
   assert.deepEqual(alarmProblems([ok[0]]), [`release gate ${ok[1].AlarmName} is missing`]);
 });
@@ -133,7 +134,8 @@ test('the automatic release summary says why it held and what a human must relea
 });
 
 test('an image whose protocol pin is not verified on chain is held, and only a deployed pin passes', () => {
-  const lock = (status?: string) => JSON.stringify({ revision: 'mainnet-2026-12-22', ...(status ? { status } : {}) });
+  const lock = (status?: string) => JSON.stringify({ revision: 'mainnet-2026-12-22', cluster: { name: 'mainnet-beta' },
+    programs: [{ name: 'dusk', programId: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', idl: { canonicalSha256: 'c'.repeat(64) } }], status });
   assert.equal(protocolReleaseProblem(lock('deployed')), null);
   for (const text of [lock('candidate'), lock(), '{', null])
     assert.ok(protocolReleaseProblem(text), `must hold ${text}`);
@@ -147,11 +149,23 @@ test('an image whose protocol pin is not verified on chain is held, and only a d
 });
 
 test('an image pinning another identity than the live services is a cutover, not an API release', () => {
-  const lock = JSON.stringify({ revision: 'mainnet-2026-12-22', status: 'deployed',
+  const lock = JSON.stringify({ revision: 'mainnet-2026-12-22', status: 'deployed', cluster: { name: 'mainnet-beta' },
     programs: [{ name: 'dusk', programId: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', idl: { canonicalSha256: 'c'.repeat(64) } }] });
-  const same = { DUSK_PROTOCOL_REVISION: 'mainnet-2026-12-22', DUSK_PROGRAM_ID: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', DUSK_IDL_HASH: 'c'.repeat(64) };
+  const same = { DUSK_CLUSTER: 'mainnet-beta', DUSK_PROTOCOL_REVISION: 'mainnet-2026-12-22', DUSK_PROGRAM_ID: 'Duskgc8p91jVZV5h9BrUitdZmLjqSVFakoWoW4sKTjcr', DUSK_IDL_HASH: 'c'.repeat(64) };
   assert.equal(protocolReleaseProblem(lock, same), null);
-  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_PROGRAM_ID: 'DuskWhswJYrzABDn8GqQD191X9RobRi5jhgGntXEdnKj',
-    DUSK_PROTOCOL_REVISION: 'mainnet-2026-11-19' })!, /its own fleet/);
-  assert.match(protocolReleaseProblem(lock, { ...same, DUSK_IDL_HASH: 'f'.repeat(64) })!, /its own fleet/);
+  for (const key of Object.keys(same)) {
+    assert.match(protocolReleaseProblem(lock, { ...same, [key]: 'different' })!, /protocol cutover/);
+    assert.match(protocolReleaseProblem(lock, { ...same, [key]: undefined })!, /protocol cutover/);
+  }
+  assert.match(protocolReleaseProblem('{"status":"deployed"}', {})!, /complete mainnet/);
+});
+
+test('the V2 watch rejects an unhealthy API or a healthy response from the wrong deployment', () => {
+  const live = { DUSK_CLUSTER: 'mainnet-beta', DUSK_PROTOCOL_REVISION: 'mainnet-2026-12-22', DUSK_PROGRAM_ID: 'v2' };
+  const data = { cluster: live.DUSK_CLUSTER, protocolRevision: live.DUSK_PROTOCOL_REVISION, programs: { dusk: 'v2' }, deploymentError: null };
+  assert.equal(statusProblem({ success: true, data }, live), null);
+  assert.ok(statusProblem({ success: false, data }, live));
+  for (const change of [{ deploymentError: 'unavailable' }, { cluster: 'devnet' },
+    { protocolRevision: 'mainnet-2026-11-19' }, { programs: { dusk: 'original' } }])
+    assert.ok(statusProblem({ success: true, data: { ...data, ...change } }, live));
 });
