@@ -64,6 +64,10 @@ test('failed computations share a cooldown and cannot renew old capture timestam
   };
   await assert.rejects(sharedDuskSnapshot(options), /RPC unavailable/);
   assert.equal(await sharedDuskSnapshot(options), null);
+  assert.equal(await sharedDuskSnapshot({
+    ...options,
+    waitForRefresh: { timeoutMs: 2000, usable: () => true },
+  }), null);
   assert.equal(calls, 1);
   await pool.query(
     'DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1',
@@ -108,6 +112,39 @@ test('a worker that lost its lease returns the replacement and cannot overwrite 
   } finally {
     finish();
     await first;
+    await pool.query('DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1', [key]);
+  }
+});
+
+test('a reader can wait for another replica without serving an expired revision or taking over', async () => {
+  const key = `test:${randomUUID()}`;
+  const selection = { key, identity, intervalMs: 1000 };
+  let start!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const read = (timeoutMs: number) => sharedDuskSnapshot<string>({
+    ...selection,
+    waitForRefresh: { timeoutMs, usable: revision => revision !== 'expired' },
+    compute: async () => { throw new Error('duplicate capture'); },
+  });
+  await sharedDuskSnapshot({ ...selection, compute: async () => 'expired' });
+  await pool.query("UPDATE dusk_ingestion.live_snapshots SET refresh_after=now() WHERE snapshot_key=$1", [key]);
+  const writer = sharedDuskSnapshot({ ...selection, compute: async () => {
+    start();
+    await held;
+    return 'fresh';
+  } });
+  try {
+    await started;
+    assert.equal(await read(25), null);
+    const pending = read(2000);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    finish();
+    assert.equal(await writer, 'fresh');
+    assert.equal(await pending, 'fresh');
+  } finally {
+    finish();
+    await writer;
     await pool.query('DELETE FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1', [key]);
   }
 });

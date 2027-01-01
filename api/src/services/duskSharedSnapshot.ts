@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { setTimeout as delay } from 'node:timers/promises';
 import pool from '../config/database';
 
 /** A refresh reserves its row until this database timestamp. If the worker
@@ -12,6 +13,7 @@ export async function sharedDuskSnapshot<T>(
     identity: string;
     intervalMs: number;
     leaseMs?: number;
+    waitForRefresh?: { timeoutMs: number; usable(payload: T): boolean };
     compute(): Promise<T>;
   },
   database: Pick<Pool, 'query'> = pool,
@@ -25,7 +27,9 @@ export async function sharedDuskSnapshot<T>(
     intervalMs > 60_000 ||
     !Number.isSafeInteger(leaseMs) ||
     leaseMs < 1000 ||
-    leaseMs > 60_000
+    leaseMs > 60_000 ||
+    (options.waitForRefresh && (!Number.isSafeInteger(options.waitForRefresh.timeoutMs) ||
+      options.waitForRefresh.timeoutMs < 1 || options.waitForRefresh.timeoutMs > leaseMs))
   )
     throw new Error('Invalid shared snapshot selection');
 
@@ -56,7 +60,29 @@ export async function sharedDuskSnapshot<T>(
     [key, identity, leaseMs, `live-snapshot:${identity}:${key}`],
   );
   const row = read.rows[0];
-  if (!row?.lease) return row?.payload ?? null;
+  if (!row?.lease) {
+    const wait = options.waitForRefresh;
+    const previous = row?.payload ?? null;
+    if (!wait || (previous !== null && wait.usable(previous))) return previous;
+
+    // A different replica can own the first capture during a rollout. Only
+    // observe its publication. Never claim again or hold a connection asleep.
+    // A completed or failed capture sets refresh_after to at most intervalMs
+    // from now, so a cooldown cannot keep readers waiting for a failed writer.
+    const deadline = performance.now() + wait.timeoutMs;
+    for (let pause = 100; performance.now() < deadline; pause = Math.min(pause * 2, 500)) {
+      await delay(Math.min(pause, deadline - performance.now()));
+      const latest = await database.query<{ payload: T | null; refreshing: boolean }>(
+        `SELECT payload,refresh_after > clock_timestamp() + $3 * interval '1 millisecond' AS refreshing
+         FROM dusk_ingestion.live_snapshots WHERE snapshot_key=$1 AND deployment_identity_sha256=$2`,
+        [key, identity, intervalMs],
+      );
+      const next = latest.rows[0];
+      if (next?.payload != null && wait.usable(next.payload)) return next.payload;
+      if (!next?.refreshing) break;
+    }
+    return null;
+  }
 
   // No connection is checked out while the capture reads PostgreSQL or RPC.
   let payload: T;

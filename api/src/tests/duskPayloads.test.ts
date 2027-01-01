@@ -113,3 +113,36 @@ test('concurrent holdings bootstrap and socket reads share an in-flight capture 
   await currentPayload(selection, deps);
   assert.equal(reads, 2);
 });
+
+test('overlapping statistics reads join only their own range and do not cache the result locally', async () => {
+  const deployment = { deploymentIdentitySha256: 'd'.repeat(64), sourceSlot: 99 } as DuskDeploymentEnvelope;
+  const all = { kind: 'statistics', range: 'all' } as const;
+  const day = { kind: 'statistics', range: '24h' } as const;
+  let start!: () => void, finish!: () => void, reads = 0;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const deps: typeof payloadDependencies = {
+    envelope: async () => deployment,
+    shared: async options => {
+      assert.ok(options.waitForRefresh);
+      reads++;
+      return options.compute();
+    },
+    capture: async selection => {
+      const revision = String(reads);
+      start();
+      await held;
+      return { success: true, deployment,
+        data: { schemaVersion: 'dusk-payload.v1', selection, revision, sourceSlot: 99,
+          observedAt: Date.now(), expiresAt: Date.now() + 60_000, payload: {} } };
+    },
+  };
+  const first = currentPayload(all, deps);
+  await started;
+  const overlapping = [all, day, day, all].map(selection => currentPayload(selection, deps));
+  finish();
+  const results = await Promise.all([first, ...overlapping]);
+  assert.equal(reads, 2);
+  assert.deepEqual(results.map(r => r?.data.revision), ['1', '1', '2', '2', '1']);
+  assert.equal((await currentPayload(all, deps))?.data.revision, '3');
+});

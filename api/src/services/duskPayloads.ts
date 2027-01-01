@@ -100,6 +100,8 @@ export function payloadSelection(
 export const payloadLifetime = (selection: PayloadSelection) =>
   ['markets', 'wallet', 'wallet-assets'].includes(selection.kind) ? 15_000 : 60_000;
 
+const CAPTURE_TIMEOUT_MS = 14_000;
+
 /** Full bounded snapshots recover without a per-subscriber replay log. Older
  * history is still paginated through the existing immutable cursor endpoints. */
 export async function capturePayload(
@@ -110,7 +112,7 @@ export async function capturePayload(
     if (selection.kind === 'wallet' || selection.kind === 'wallet-assets' || selection.kind === 'statistics') {
       const { dusk, boundary } = await displayRuntime();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14_000);
+      const timer = setTimeout(() => controller.abort(), CAPTURE_TIMEOUT_MS);
       try {
         const data =
           selection.kind === 'wallet'
@@ -224,7 +226,7 @@ export async function currentPayload(
 ): Promise<PayloadEnvelope | null> {
   const before = await deps.envelope(0);
   const key = `payload.v1:${before.deploymentIdentitySha256}:${JSON.stringify(selection)}`;
-  const read = () => deps.shared({
+  const read = () => deps.shared<PayloadEnvelope>({
     key,
     identity: before.deploymentIdentitySha256,
     intervalMs:
@@ -234,11 +236,15 @@ export async function currentPayload(
           ? 5000
           : 2000,
     leaseMs: payloadLifetime(selection),
+    waitForRefresh: selection.kind === 'statistics' ? {
+      timeoutMs: CAPTURE_TIMEOUT_MS,
+      usable: payload => payload.data.expiresAt > Date.now(),
+    } : undefined,
     compute: () => deps.capture(selection),
   });
-  // REST bootstrap and the first socket tick may arrive together. Join the
-  // same local holdings read while PostgreSQL arbitrates across replicas.
-  const result = selection.kind === 'wallet-assets'
+  // Share a pending capture across REST and stream readers. Zero TTL keeps
+  // PostgreSQL authoritative for every subsequent read and its expiry.
+  const result = selection.kind === 'wallet-assets' || selection.kind === 'statistics'
     ? await cache.getOrSet(key, 0, read)
     : await read();
   const after = await deps.envelope(
