@@ -92,8 +92,86 @@ function volumeResponse(metrics: ReturnType<typeof emptyMetrics>) {
   return { spot: response.volume,credit: response.creditVolume,margin: response.marginVolume };
 }
 
+type PricedActivity = Omit<ActivitySource,'signature' | 'block_time_exact'> & {
+  price_key: string | null; price_slot: string | null; price_time: Date | null;
+  price_payload: unknown; market_created: unknown; external_prices: ActivityExternalPrice[];
+};
+
+// Sort and price the selection once. A LIMIT on the joined query used to
+// value the entire remaining history before sorting each 500-row page.
+const activityCursor = `
+  DECLARE activity_rows NO SCROLL CURSOR FOR
+  WITH selected AS MATERIALIZED (
+    SELECT event_key,market,slot,block_time FROM dusk_ingestion.market_activity_events
+    WHERE cluster=$1 AND program_id=$2 AND idl_hash=$3 AND protocol_revision=$4
+      AND slot >= $5 AND ($6::timestamptz IS NULL OR block_time>=$6) AND block_time<=$7
+      AND ($8::text IS NULL OR market=$8)
+  ), bounds AS MATERIALIZED (
+    -- A bounded window still needs a price before its first event. Keep the
+    -- last slot eligible for every event, plus all later slots in case of replay.
+    SELECT w.market,w.last_slot,CASE WHEN $6::timestamptz IS NOT NULL THEN (
+      SELECT s.slot FROM dusk_ingestion.streamed_market_snapshots s
+      WHERE s.cluster=$1 AND s.program_id=$2 AND s.idl_hash=$3 AND s.protocol_revision=$4
+        AND s.market=w.market AND s.slot<w.first_slot AND s.time<=w.first_time
+      ORDER BY s.slot DESC LIMIT 1
+    ) END AS seed_slot
+    FROM (SELECT market,min(slot) AS first_slot,max(slot) AS last_slot,min(block_time) AS first_time
+      FROM selected GROUP BY market) w
+  ), snapshots AS MATERIALIZED (
+    -- One unique sequence across markets lets both joins use just seq.
+    SELECT s.market,s.slot,s.time,s.event_key,s.payload,
+      row_number() OVER (ORDER BY s.market,s.slot,s.observation_id) AS seq
+    FROM bounds b JOIN dusk_ingestion.streamed_market_snapshots s ON s.market=b.market
+    WHERE s.cluster=$1 AND s.program_id=$2 AND s.idl_hash=$3 AND s.protocol_revision=$4
+      AND s.slot>=COALESCE(b.seed_slot,0) AND s.slot<b.last_slot AND s.time<=$7
+  ), timeline AS (
+    SELECT market,slot,event_key,block_time,NULL::bigint AS seq FROM selected
+    UNION ALL
+    SELECT market,slot,NULL,NULL,seq FROM snapshots
+  ), prior AS (
+    -- All events in the same slot see the same strictly earlier swaps.
+    SELECT *,max(seq) OVER (PARTITION BY market ORDER BY slot
+      RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_seq
+    FROM timeline
+  ), matched AS MATERIALIZED (
+    -- Replay can put an earlier slot after the event in wall-clock time.
+    -- Only then search back for the last eligible price, at native precision.
+    SELECT e.event_key,CASE WHEN p.time>e.block_time THEN (
+      SELECT max(s.seq) FROM snapshots s
+      WHERE s.market=e.market AND s.seq<e.prior_seq AND s.time<=e.block_time
+    ) ELSE e.prior_seq END AS price_seq
+    FROM prior e LEFT JOIN snapshots p ON p.seq=e.prior_seq
+    WHERE e.event_key IS NOT NULL
+  )
+    SELECT a.event_key,a.observation_id::text,a.slot::text,a.blockhash,a.event_name,a.market,a.block_time,a.payload,
+      p.event_key AS price_key,p.slot::text AS price_slot,p.time AS price_time,
+      p.payload AS price_payload,m.payload AS market_created,COALESCE(external.quotes,'[]'::jsonb) AS external_prices
+    FROM matched e
+    JOIN dusk_ingestion.market_activity_events a ON a.event_key=e.event_key
+      AND a.cluster=$1 AND a.program_id=$2 AND a.idl_hash=$3 AND a.protocol_revision=$4
+    LEFT JOIN snapshots p ON p.seq=e.price_seq
+    LEFT JOIN dusk_ingestion.streamed_markets m
+      ON (m.cluster,m.program_id,m.idl_hash,m.protocol_revision,m.market)=(a.cluster,a.program_id,a.idl_hash,a.protocol_revision,a.market)
+    LEFT JOIN LATERAL (SELECT jsonb_agg(prices) AS quotes FROM (
+      SELECT latest.* FROM (SELECT DISTINCT unnest(ARRAY[m.base_mint,m.quote_mint]) AS mint) assets
+      CROSS JOIN LATERAL (
+      SELECT x.observation_id::text AS "observationId",x.mint,x.decimals,x.price_usd::text AS "priceUsd",
+        (x.cluster<>'mainnet-beta') AS estimated,
+        to_char(x.source_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "sourceTime",
+        to_char(x.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
+      FROM dusk_ingestion.price_observations x
+      WHERE (x.cluster,x.program_id,x.idl_hash,x.protocol_revision)=(a.cluster,a.program_id,a.idl_hash,a.protocol_revision)
+        AND x.mint=assets.mint AND x.quality='external-observation'
+        AND (x.source LIKE 'dusk-provider.v1:jupiter:%' OR x.source LIKE 'dusk-provider.v1:birdeye:%')
+        AND x.source_evidence->>'basis'='dusk-provider.v1' AND x.source_evidence->>'sourceCluster'='mainnet-beta'
+        AND x.source_evidence->>'deploymentIdentitySha256'=ANY($9::text[])
+        AND x.source_time<=a.block_time AND x.observed_at<=a.block_time
+      ORDER BY x.source_time DESC,x.observation_id DESC LIMIT 1) latest) prices) external ON true
+    ORDER BY a.slot,a.event_key`;
+
 /** Caller owns a repeatable-read transaction. Range coverage is the stream's cursor. */
-export async function readMarketActivity(client: PoolClient,options: MarketActivityQuery) {
+export async function readMarketActivity(client: PoolClient,options: MarketActivityQuery,signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const pin = loadPinnedProtocol(),active = identity(pin),swapBasis = activeSwapBasis();
   if (!/^[0-9a-f]{64}$/.test(options.deploymentIdentitySha256) || !Number.isFinite(Date.parse(options.until)) || options.since && (!Number.isFinite(Date.parse(options.since)) || Date.parse(options.since)>Date.parse(options.until)))
     throw new Error('Invalid native activity time range');
@@ -127,42 +205,14 @@ export async function readMarketActivity(client: PoolClient,options: MarketActiv
   const prices = new Map<string,ActivityPriceBasis>();
   const digest = createHash('sha256').update(JSON.stringify([active,options.deploymentIdentitySha256,
     options.since ? new Date(options.since).toISOString() : null,new Date(options.until).toISOString(),options.market ?? null]));
-  let afterSlot = '-1',afterKey = '',count = 0,swaps = 0,firstSourceSlot: string | null = null,lastSourceSlot: string | null = null;
+  let count = 0,swaps = 0,firstSourceSlot: string | null = null,lastSourceSlot: string | null = null;
   const references = activePriceReferences();
-  do {
-    const page = await client.query<ActivitySource & { price_key: string | null; price_slot: string | null; price_time: Date | null;
-      price_payload: unknown; market_created: unknown; external_prices: ActivityExternalPrice[] }>(`
-      SELECT a.*,a.observation_id::text,a.slot::text,p.event_key AS price_key,p.slot::text AS price_slot,p.time AS price_time,
-        p.payload AS price_payload,m.payload AS market_created,COALESCE(external.quotes,'[]'::jsonb) AS external_prices
-      FROM dusk_ingestion.market_activity_events a
-      LEFT JOIN dusk_ingestion.streamed_markets m
-        ON (m.cluster,m.program_id,m.idl_hash,m.protocol_revision,m.market)=(a.cluster,a.program_id,a.idl_hash,a.protocol_revision,a.market)
-      LEFT JOIN LATERAL (SELECT p.event_key,p.slot,p.time,p.payload FROM dusk_ingestion.streamed_market_snapshots p
-        WHERE (p.cluster,p.program_id,p.idl_hash,p.protocol_revision)=(a.cluster,a.program_id,a.idl_hash,a.protocol_revision)
-          AND p.market=a.market
-          AND p.slot<a.slot AND p.time<=a.block_time
-        ORDER BY p.slot DESC,p.observation_id DESC LIMIT 1) p ON true
-      LEFT JOIN LATERAL (SELECT jsonb_agg(prices) AS quotes FROM (
-        SELECT latest.* FROM (SELECT DISTINCT unnest(ARRAY[m.base_mint,m.quote_mint]) AS mint) assets
-        CROSS JOIN LATERAL (
-        SELECT x.observation_id::text AS "observationId",x.mint,x.decimals,x.price_usd::text AS "priceUsd",
-          (x.cluster<>'mainnet-beta') AS estimated,
-          to_char(x.source_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "sourceTime",
-          to_char(x.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
-        FROM dusk_ingestion.price_observations x
-        WHERE (x.cluster,x.program_id,x.idl_hash,x.protocol_revision)=(a.cluster,a.program_id,a.idl_hash,a.protocol_revision)
-          AND x.mint=assets.mint AND x.quality='external-observation'
-          AND (x.source LIKE 'dusk-provider.v1:jupiter:%' OR x.source LIKE 'dusk-provider.v1:birdeye:%')
-          AND x.source_evidence->>'basis'='dusk-provider.v1' AND x.source_evidence->>'sourceCluster'='mainnet-beta'
-          AND x.source_evidence->>'deploymentIdentitySha256'=ANY($11::text[])
-          AND x.source_time<=a.block_time AND x.observed_at<=a.block_time
-        ORDER BY x.source_time DESC,x.observation_id DESC LIMIT 1) latest) prices) external ON true
-      WHERE a.cluster=$1 AND a.program_id=$2 AND a.idl_hash=$3 AND a.protocol_revision=$4
-        AND a.slot >= $5 AND ($6::timestamptz IS NULL OR a.block_time>=$6) AND a.block_time<=$7
-        AND ($8::text IS NULL OR a.market=$8) AND (a.slot,a.event_key)>($9::bigint,$10::text)
-      ORDER BY a.slot,a.event_key LIMIT 500`,[...active,pin.historyFirstSlot,options.since ?? null,options.until,
-        options.market ?? null,afterSlot,afterKey,deployments]);
-    if (!page.rows.length) break;
+  signal?.throwIfAborted();
+  await client.query(activityCursor,[...active,pin.historyFirstSlot,options.since ?? null,options.until,options.market ?? null,deployments]);
+  // The caller rolls back this transaction (and the cursor) on errors.
+  while (!signal?.aborted) {
+    const page = await client.query<PricedActivity>('FETCH FORWARD 500 FROM activity_rows');
+    if (!page.rows.length || signal?.aborted) break;
     for (const row of page.rows) {
       let basis: ActivityPriceBasis | null = null;
       if (row.price_key && row.price_time && row.price_slot) {
@@ -199,11 +249,12 @@ export async function readMarketActivity(client: PoolClient,options: MarketActiv
       if (parsed.hasSwap) { market.swaps++; swaps++; }
       firstSourceSlot ??= row.slot; lastSourceSlot = row.slot;
       digest.update(JSON.stringify([row.event_key,row.observation_id,row.blockhash,row.block_time.toISOString(),metrics]));
-      afterSlot = row.slot; afterKey = row.event_key;
     }
     if (page.rows.length<500) break;
     prices.clear();
-  } while (true);
+  }
+  await client.query('CLOSE activity_rows');
+  signal?.throwIfAborted();
   const created = await client.query<{ market: string; createdAt: string; createdSlot: string }>(`
     SELECT market,created_slot::text AS "createdSlot",
       to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt"
@@ -231,11 +282,12 @@ export async function readMarketActivity(client: PoolClient,options: MarketActiv
   };
 }
 
-export async function listMarketActivity(options: MarketActivityQuery) {
+export async function listMarketActivity(options: MarketActivityQuery,signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const client = await pool.connect();
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const result = await readMarketActivity(client,options);
+    const result = await readMarketActivity(client,options,signal);
     await client.query('COMMIT');
     return result;
   } catch (error) { await client.query('ROLLBACK'); throw error; }
