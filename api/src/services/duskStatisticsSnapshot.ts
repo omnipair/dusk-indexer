@@ -71,7 +71,7 @@ export async function captureStatisticsSnapshot(
       ...request,
       deployment,
       deploymentIdentitySha256: deployment.deploymentIdentitySha256,
-    }),
+    },signal),
     dependencies.exposures(),
   ]);
   signal?.throwIfAborted();

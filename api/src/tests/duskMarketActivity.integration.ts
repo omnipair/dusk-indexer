@@ -347,7 +347,29 @@ test('a prior-slot native snapshot remains usable after more than one quiet hour
   assert.equal((await readMarketActivity(client,query)).metrics.volume.observedUsd,'5');
 }));
 
-test('500-row keyset pages retain every event sharing a slot and expose partial projection coverage',() => transaction(async (client) => {
+test('all-time and bounded activity resolve replayed prices per market at microsecond precision',() => transaction(async client => {
+  const other = key(125),at = (us: number) => `2026-09-02T00:00:10.12345${us}Z`;
+  await source(client,{ time: at(6) });
+  await source(client,{ slot: activitySlot+1,time: at(7) });
+  await source(client,{ time: at(6),fields: { ...activityPayload(),market: other } });
+  assert.equal(await projectMarketActivityBatch(client),3);
+  // These snapshots are canonical even while their activity projection is pending.
+  // The first trade can use the second observation but not the third, one µs later.
+  for (const [us,price] of [[5,1],[6,3],[7,8]]) {
+    await streamedSwapSnapshot(client,{ slot: activitySlot-2,time: at(us),baseSpotNad: BigInt(price)*1_000_000_000n });
+  }
+  await streamedSwapSnapshot(client,{ slot: activitySlot-1,market: other,time: at(5),baseSpotNad: 4_000_000_000n });
+  for (const since of [undefined,at(6)]) {
+    const view = await readMarketActivity(client,{ ...query,market: undefined,since });
+    assert.equal(view.events,3);
+    assert.equal(view.coverage.pendingEvents,'4');
+    assert.equal(view.markets.find(m => m.market===activityMarket)?.metrics.volume.observedUsd,'22');
+    assert.equal(view.markets.find(m => m.market===other)?.metrics.volume.observedUsd,'8');
+    assert.equal(view.metrics.volume.observedUsd,'30');
+  }
+}));
+
+test('500-row pages price one selection and retain same-slot events and partial coverage',() => transaction(async (client) => {
   await priced(client);
   for (let i=0;i<503;i++) await source(client);
   assert.equal(await projectMarketActivityBatch(client),500);
@@ -361,6 +383,33 @@ test('500-row keyset pages retain every event sharing a slot and expose partial 
   assert.equal(view.metrics.volume.observedUsd,'2515');
   assert.equal(view.metrics.swapFees.observedUsd,'65.39');
   assert.equal(view.coverage.projectionComplete,true);
+
+  const original = client.query.bind(client);
+  let valuationQueries = 0;
+  client.query = (async (text: string,values?: unknown[]) => {
+    if (text.includes('dusk_ingestion.price_observations')) valuationQueries++;
+    return original(text,values);
+  }) as typeof client.query;
+  try {
+    const all = await readMarketActivity(client,{ until: query.until,deploymentIdentitySha256: query.deploymentIdentitySha256 });
+    assert.equal(all.events,504); // includes the opening snapshot
+    assert.equal(valuationQueries,1);
+  } finally { client.query = original; }
+}));
+
+test('a cancelled statistics read closes its cursor without returning partial totals',() => transaction(async client => {
+  await source(client);
+  await projectMarketActivityBatch(client);
+  const original = client.query.bind(client),controller = new AbortController();
+  client.query = (async (text: string,values?: unknown[]) => {
+    const result = await original(text,values);
+    if (text.startsWith('FETCH')) controller.abort();
+    return result;
+  }) as typeof client.query;
+  try {
+    await assert.rejects(readMarketActivity(client,query,controller.signal),{ name: 'AbortError' });
+  } finally { client.query = original; }
+  assert.equal((await readMarketActivity(client,query)).events,1);
 }));
 
 /** Register the release as the daemon does and return its registration time. */
